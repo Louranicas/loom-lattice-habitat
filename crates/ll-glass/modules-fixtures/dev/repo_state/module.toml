@@ -1,0 +1,25 @@
+# Dev Glass — Repo State (Bays 3-4, `DESIGN_P1.md` T1.4 row).
+# cadence_ms = 5000 (documentation only; not read by ModuleContract::from_toml_str)
+id = "repo_state"
+title = "Dev Glass — Repo State"
+topic = "lattice://dev/repo_state"
+
+[[alarm]]
+id = "detached_head"
+priority = "critical"
+message = "the repo is in a detached HEAD state"
+
+[[alarm]]
+id = "remote_diverged"
+priority = "high"
+message = "the branch has diverged from a tracked remote"
+
+[[alarm]]
+id = "worktree_dirty"
+priority = "medium"
+message = "the worktree has uncommitted changes"
+
+[[alarm]]
+id = "remote_ahead_far"
+priority = "low"
+message = "the branch is far ahead of a tracked remote (needs push)"

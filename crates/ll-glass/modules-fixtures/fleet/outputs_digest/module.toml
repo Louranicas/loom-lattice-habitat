@@ -1,0 +1,25 @@
+# Fleet Glass — Outputs Digest (Bays 5-7, `DESIGN_P1.md` T1.4 row).
+# cadence_ms = 5000 (documentation only; not read by ModuleContract::from_toml_str)
+id = "outputs_digest"
+title = "Fleet Glass — Outputs Digest"
+topic = "lattice://fleet/outputs_digest"
+
+[[alarm]]
+id = "digest_error_detected"
+priority = "high"
+message = "a digest line matches an error pattern"
+
+[[alarm]]
+id = "seat_output_silent"
+priority = "medium"
+message = "a seat has produced no output within its cadence window"
+
+[[alarm]]
+id = "digest_seat_missing"
+priority = "low"
+message = "a known seat has no digest entry at all"
+
+[[alarm]]
+id = "digest_truncated"
+priority = "journal"
+message = "a digest line was truncated to fit the row budget"

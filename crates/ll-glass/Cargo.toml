@@ -8,6 +8,17 @@ description = "LoomLattice Habitat: ll-glass (build phase P1)"
 publish = false
 
 [dependencies]
+# ll-glass boundary law (DESIGN_P1.md T1.2/§2, ARCHITECTURE_CRATES.md §1-2):
+# render kit is pure `state -> frame` — no IO, no PTY, no HTTP, no clock.
+# ll-core/ll-protocol are consumed (typed receipt id + Event wire shape),
+# never forked (crate-DAG law, DESIGN_P0.md §1: ll-glass depends at most on
+# ll-core/ll-protocol).
+ll-core = { path = "../ll-core" }
+ll-protocol = { path = "../ll-protocol" }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
+toml = "0.8.23"
+thiserror = "2.0.18"
 
 [lints]
 workspace = true

@@ -8,6 +8,12 @@ description = "LoomLattice Habitat: ll-daemon (build phase P1-P2)"
 publish = false
 
 [dependencies]
+# ll-daemon boundary law (ARCHITECTURE_CRATES.md §2/§4): the socket door speaks
+# the ll-protocol v1 envelope/event wire shapes verbatim (consume, do not
+# fork). serde/serde_json build the topic-frame payloads the hub aggregates.
+ll-protocol = { path = "../ll-protocol" }
+serde = { version = "1.0.228", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0.150", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

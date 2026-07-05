@@ -1,0 +1,64 @@
+# ═══════════════════════════════════════════════════════════════════════════
+# scripts/kdl-validate/Cargo.toml — THROWAWAY, out-of-workspace scratch crate
+# ═══════════════════════════════════════════════════════════════════════════
+# LL-GENESIS-20260705 · P1 · T1.5 (layouts+runbooks+scripts fiber, B4 batch).
+#
+# This is its OWN workspace root (`[package]` + an empty `[workspace]` table
+# in the same manifest) — it detaches `scripts/kdl-validate/` from the parent
+# `loom-lattice-habitat` workspace exactly as the T0.7 `spike/` scratch tree
+# already precedents (`spike/Cargo.toml`'s own header: "`[workspace]` ...
+# detaches ... NEVER a workspace member"). Because the parent root
+# `Cargo.toml` lists its 18 members by explicit path (no glob), this directory
+# is never auto-discovered by the parent; this manifest is the belt-and-braces
+# confirmation, same as spike/'s. Not part of the GATE-LL-0 census, never
+# listed in `gates/members.txt` — it is a build-time TOOL, not a shipped
+# LoomLattice Habitat crate.
+#
+# Purpose: the T1.5 fiber's own "KDL validated by parse" acceptance leg
+# (task-brief requirement) for `layouts/*.kdl` — a real, offline, zero-
+# network, zero-zellij-session syntactic + structural KDL validator built on
+# the `kdl` crate (already resolvable from this exact workspace's own
+# `Cargo.lock`, transitively pulled in by `zellij-tile`/`zellij-utils`, so its
+# source is already present in the local cargo registry cache — `--offline`
+# safe, no network fetch). This crate NEVER drives a zellij session (LL-
+# GENESIS BUILD LAW): it parses the KDL text itself, nothing more.
+
+[package]
+name = "ll-kdl-validate"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "LoomLattice Habitat scratch tool (T1.5, throwaway, out-of-workspace): offline KDL syntax + structural validator for layouts/*.kdl — never drives a zellij session."
+
+[workspace]
+
+[[bin]]
+name = "ll-kdl-validate"
+path = "src/main.rs"
+
+[lib]
+name = "ll_kdl_validate"
+path = "src/lib.rs"
+
+[dependencies]
+kdl = "4.7.1"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+semicolon_if_nothing_returned = "deny"
+uninlined_format_args = "deny"
+explicit_iter_loop = "deny"
+redundant_closure_for_method_calls = "deny"
+needless_pass_by_value = "deny"
+items_after_statements = "deny"
+missing_errors_doc = "deny"
+missing_panics_doc = "deny"
+match_wildcard_for_single_variants = "deny"

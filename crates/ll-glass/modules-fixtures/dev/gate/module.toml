@@ -1,0 +1,24 @@
+# Dev Glass — Gate (Bays 3-4, `DESIGN_P1.md` T1.4 row). Pushes on gate events.
+id = "gate"
+title = "Dev Glass — Gate"
+topic = "lattice://dev/gate"
+
+[[alarm]]
+id = "gate_stage_failed"
+priority = "critical"
+message = "a 4-stage gate check failed"
+
+[[alarm]]
+id = "gate_test_regressions"
+priority = "high"
+message = "the test stage reports new failing tests"
+
+[[alarm]]
+id = "gate_receipt_stale"
+priority = "medium"
+message = "the last gate receipt is older than expected"
+
+[[alarm]]
+id = "gate_receipt_missing"
+priority = "journal"
+message = "no gate receipt has been minted yet"

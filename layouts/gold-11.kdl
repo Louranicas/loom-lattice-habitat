@@ -1,0 +1,188 @@
+// layouts/gold-11.kdl — The Gold-11 layout pack (T1.5, DESIGN_P1.md S2 row, B4 batch).
+//
+// LL-GENESIS-20260705 · P1. Owner: T1.5 fiber (layouts/** + docs/runbooks/** + scripts/**,
+// DESIGN_P1.md S3 fiber-ownership table). Authorities (read; G6 clean-room — Zellij is MIT,
+// G6-open; nothing here is Herdr-derived): spine P0 JSON `../loom-lattice/
+// PLAN_loomlattice-habitat_20260705.md` T1.5 row (L113), framework
+// `../loom-lattice/CODEBASE_DEPLOYMENT_FRAMEWORK_LL20260705.md` S7 (the Sidebar amendment: bay
+// skeleton = "side + 3-pane + glass"), `../loom-lattice/specs/TAB_TOPOLOGY_AND_GLASS.md` S1/S5
+// (Universal Spine anatomy + the 11 per-bay module tables), `../loom-lattice/
+// PLAN_LOOMLATTICE_HABITAT_MASTER.md` S4 ("the current session (stellar-bee) defines the
+// topology... the deterministic 3-pane work layout (left/topright/botright)"), this repo's own
+// `bays/*.toml` (the 11 gold bay manifests, T0.5/F6, vendored+frozen — consumed, never edited),
+// and `zellij-habitat-vault/Navigation Patterns.md` ("The 3-Pane Standard": LEFT 50% full height |
+// right column split TOP-RIGHT/BOT-RIGHT 50%/50% — the habitat's own live, established pattern).
+//
+// KDL mechanism (G6-open zellij feature, verified against the vendored `zellij-utils 0.43.1`
+// source `src/kdl/kdl_layout_parser.rs` + its own `input/unit/layout_test.rs` fixtures —
+// `layout_with_default_tab_template`): a single `default_tab_template` supplies the FIVE-slot bay
+// skeleton (side / left / topright / botright / glass) once; each of the 11 `tab` bodies below
+// supplies only its own LEFT-seat name (per that bay's `bays/<id>.toml` `[[looms]] slot="left"`
+// row) plus the topright/botright pair (uniformly named "monitor"/"shell" across all 11 bays,
+// matching every bay manifest byte-for-byte) — the `children` marker in the template is where each
+// tab's two supplied panes are substituted. This keeps the file small, keeps every bay's skeleton
+// provably identical (no per-bay copy-paste drift), and is exactly the pattern the exemplar table
+// names for this task ("zellij-utils/src/kdl/kdl_layout_parser.rs ... the 11-tab topology").
+//
+// Slot anatomy per bay (framework S7 amendment to TAB_TOPOLOGY_AND_GLASS.md S1):
+//   ┌ side (24 cols) ┬──────────── work area ────────────┬ glass (42 cols) ┐
+//   │ lattice-       │ LEFT (50%, full height)  │ TOP-   │ glass-spine     │
+//   │ navigator      │                          │ RIGHT  │ (Universal      │
+//   │ (Sidebar)      │                          ├────────┤  Spine, S1)     │
+//   │                │                          │ BOT-   │                 │
+//   │                │                          │ RIGHT  │                 │
+//   └────────────────┴──────────────────────────┴────────┴─────────────────┘
+// `side` and `glass` are both WASM plugin panes; `left`/`topright`/`botright` are plain shell
+// panes (no command bound) — P1 is Glass-First (read-only spine + dashboards); the Loom Engine
+// that would bind an actual actuator into these seats lands at P2 (DESIGN_P1.md is explicit that
+// no loom-seat automation is wired at P1). Directional-only navigation applies throughout (`Alt+
+// hjkl`/`Alt+arrows`; `Alt+g` then `l/t/b/g` jumps directly to a slot per
+// `specs/NAVIGATION_CONTROL.md` S2) — `focus-next-pane` is never used to reach these panes.
+//
+// Honest gap (recorded, not hidden — flagged to the conductor for a future phase, NOT fixed here:
+// T1.5 owns layouts/runbooks/scripts only, no crate paths): at P1 there is exactly ONE glass WASM
+// plugin binary in the whole crate DAG — `glass-spine` (Universal Spine, 4 lines, topic
+// `lattice://spine`). The bay-specific Command/Dev/Fleet Glass modules T1.4 built
+// (`crates/ll-glass/src/modules/{command,dev,fleet}/*.rs`) are real, tested, hermetic render-model
+// code (fixture snapshot tests) but have NO WASM host binary wired at P1 (DESIGN_P0.md S2's
+// "single-host stance" defers minting that binary; the canonical P1 census is exactly 2 WASM
+// packages: `glass-spine` + `lattice-navigator`). Every bay's `glass` slot below therefore loads
+// `glass-spine` (bay-agnostic, session-wide Universal Spine) — which DOES satisfy the hermetic
+// GATE-LL-1 criterion "glass-spine builds for wasm32-wasip1" and the live criterion "Universal
+// Spine ... live in >=1 bay" (trivially true in all 11here). The live criterion "≥3 bay glasses
+// live" (Command+Dev+Fleet Glass modules rendering their own topics) is NOT achievable with the
+// current crate topology and is recorded as an open finding in this fiber's seal notes, not
+// papered over with a fabricated plugin reference.
+//
+// Absolute plugin paths (this repo is a hermetic single-machine standalone checkout, matching this
+// same repo's own `spike/spike-tab.kdl` precedent, which already uses full absolute `file:` paths
+// rather than relying on `~/.config/zellij/plugins/` or launch-time cwd): built via
+//   RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=./target \
+//     cargo build -p glass-spine -p lattice-navigator --target wasm32-wasip1 --release
+// (see docs/runbooks/burn-in-bring-up.md S "Build the plugins" for the full command + a debug-build
+// alternative). If this checkout is ever relocated, regenerate this file's two `file:` paths (or
+// wait for the P5+ `lattice up` launcher, which is expected to template them at runtime).
+
+layout {
+    default_tab_template {
+        pane split_direction="vertical" {
+            pane size=24 name="side" {
+                plugin location="file:/home/louranicas/claude-code-workspace/loom-lattice-habitat/target/wasm32-wasip1/release/lattice-navigator.wasm"
+            }
+            pane split_direction="vertical" {
+                children
+            }
+            pane size=42 name="glass" {
+                plugin location="file:/home/louranicas/claude-code-workspace/loom-lattice-habitat/target/wasm32-wasip1/release/glass-spine.wasm"
+            }
+        }
+    }
+
+    // Bay 1 — Orchestrator · Lattice Command Glass (bays/orchestrator.toml).
+    // Lattice-wide command seat: dispatch, campaigns, attention triage across every bay.
+    tab name="orchestrator" focus=true {
+        pane size="50%" name="conductor"
+        pane split_direction="horizontal" size="50%" {
+            pane size="50%" name="monitor"
+            pane size="50%" name="shell"
+        }
+    }
+
+    // Bay 2 — Watcher · Warden Glass (bays/watcher.toml).
+    // Structurally read-only seat: invariants, consent audit, anomaly feed, boundary.
+    tab name="watcher" {
+        pane size="50%" name="warden"
+        pane split_direction="horizontal" size="50%" {
+            pane size="50%" name="monitor"
+            pane size="50%" name="shell"
+        }
+    }
+
+    // Bay 3 — Workspace 1 · Dev Glass (bays/workspace-1.toml).
+    // Primary development workspace: repo state, gate receipts, build stream, diff pulse.
+    tab name="workspace-1" {
+        pane size="50%" name="primary"
+        pane split_direction="horizontal" size="50%" {
+            pane size="50%" name="monitor"
+            pane size="50%" name="shell"
+        }
+    }
+
+    // Bay 4 — Workspace 2 · Dev Glass (bays/workspace-2.toml).
+    // Secondary development workspace, own repo context.
+    tab name="workspace-2" {
+        pane size="50%" name="primary"
+        pane split_direction="horizontal" size="50%" {
+            pane size="50%" name="monitor"
+            pane size="50%" name="shell"
+        }
+    }
+
+    // Bay 5 — Fleet-ALPHA · Fleet Glass (bays/fleet-alpha.toml).
+    // Stacked-pane seat list for the fleet-ALPHA wing; task assignment + outputs digest.
+    tab name="fleet-alpha" {
+        pane size="50%" name="wing"
+        pane split_direction="horizontal" size="50%" {
+            pane size="50%" name="monitor"
+            pane size="50%" name="shell"
+        }
+    }
+
+    // Bay 6 — Fleet-BETA · Fleet Glass (bays/fleet-beta.toml).
+    tab name="fleet-beta" {
+        pane size="50%" name="wing"
+        pane split_direction="horizontal" size="50%" {
+            pane size="50%" name="monitor"
+            pane size="50%" name="shell"
+        }
+    }
+
+    // Bay 7 — Fleet-GAMMA · Fleet Glass (bays/fleet-gamma.toml).
+    tab name="fleet-gamma" {
+        pane size="50%" name="wing"
+        pane split_direction="horizontal" size="50%" {
+            pane size="50%" name="monitor"
+            pane size="50%" name="shell"
+        }
+    }
+
+    // Bay 8 — Social Research · Signal Glass (bays/social-research.toml).
+    // Monitored sources, provenance-verified captures, capsule candidates.
+    tab name="social-research" {
+        pane size="50%" name="researcher"
+        pane split_direction="horizontal" size="50%" {
+            pane size="50%" name="monitor"
+            pane size="50%" name="shell"
+        }
+    }
+
+    // Bay 9 — Hermes · Comms Glass (bays/hermes.toml).
+    // The full comms ladder (pipe -> KV -> UDS bus -> fleet-ctl), flows, bridge breaker states.
+    tab name="hermes" {
+        pane size="50%" name="operator"
+        pane split_direction="horizontal" size="50%" {
+            pane size="50%" name="monitor"
+            pane size="50%" name="shell"
+        }
+    }
+
+    // Bay 10 — Zen · Review Glass (bays/zen.toml).
+    // Review seat: findings by severity, receipt audit, grader-not-graded verification.
+    tab name="zen" {
+        pane size="50%" name="reviewer"
+        pane split_direction="horizontal" size="50%" {
+            pane size="50%" name="monitor"
+            pane size="50%" name="shell"
+        }
+    }
+
+    // Bay 11 — Fabric · Pattern Glass (bays/fabric.toml).
+    // Fabric pattern seat: pinned-pattern inventory and provenance-verified pattern runs.
+    tab name="fabric" {
+        pane size="50%" name="operator"
+        pane split_direction="horizontal" size="50%" {
+            pane size="50%" name="monitor"
+            pane size="50%" name="shell"
+        }
+    }
+}

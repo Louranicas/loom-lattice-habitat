@@ -1,0 +1,25 @@
+# Command Glass — Dispatch Queue (Bay 1, `DESIGN_P1.md` T1.4 row).
+# cadence_ms = 2000 (documentation only; not read by ModuleContract::from_toml_str)
+id = "dispatch_queue"
+title = "Command Glass — Dispatch Queue"
+topic = "lattice://command/dispatch_queue"
+
+[[alarm]]
+id = "oldest_dispatch_stuck"
+priority = "critical"
+message = "the oldest queued dispatch exceeds its age budget"
+
+[[alarm]]
+id = "queue_depth_high"
+priority = "high"
+message = "dispatch queue depth exceeds its budget"
+
+[[alarm]]
+id = "dispatch_unsealed"
+priority = "medium"
+message = "a recent dispatch has not yet reached readback-seal state"
+
+[[alarm]]
+id = "dispatch_flapping"
+priority = "low"
+message = "dispatch queue depth is oscillating near its budget"

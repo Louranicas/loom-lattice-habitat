@@ -1,0 +1,26 @@
+# Command Glass — Token Burn (Bay 1, `DESIGN_P1.md` T1.4 row). Honest-degraded
+# when no live source exists yet (P1).
+# cadence_ms = 30000 (documentation only; not read by ModuleContract::from_toml_str)
+id = "token_burn"
+title = "Command Glass — Token Burn"
+topic = "lattice://command/token_burn"
+
+[[alarm]]
+id = "budget_exhausted"
+priority = "critical"
+message = "a wing's token budget is exhausted"
+
+[[alarm]]
+id = "spend_spike"
+priority = "high"
+message = "a wing's spend rate spiked over its sparkline window"
+
+[[alarm]]
+id = "budget_low"
+priority = "medium"
+message = "a wing's token budget remaining is low"
+
+[[alarm]]
+id = "no_data_source"
+priority = "journal"
+message = "no live token-spend source yet (P1 honest-degraded stub)"

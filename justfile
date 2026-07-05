@@ -73,6 +73,15 @@ gate-stack:
 gate-stack-live:
     @bash scripts/gate-stack-live.sh
 
+# T1.5 burn-in drill front door (conductor-added per DESIGN_P1.md's ledger-note route — the P1
+# fiber never edits this file). Default `--selftest` is hermetic: offline KDL structural
+# validation, wasm32-wasip1 artifact/build checks, session-name-guard assertions; touches NO
+# zellij session. `just burnin-drill mode=--live` is ATTENDED-ONLY (operator-created `ll-burnin`
+# session per docs/runbooks/burn-in-bring-up.md; never run headless, never by a fiber).
+# SAFETY-CLASS: build
+burnin-drill mode="--selftest":
+    @bash scripts/burnin-drill.sh {{ quote(mode) }}
+
 # Front door for `lattice graph export` (P7/T7.1). Delegates once real; until then writes an
 # interim crate-dependency DOT under ./target/graph/ (gitignored scratch), never into a fiber-owned
 # docs/ path. Usage: `just graph-export` or `just graph-export extra='--source docs,src,receipts'`.

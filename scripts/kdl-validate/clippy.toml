@@ -1,0 +1,5 @@
+# scripts/kdl-validate/ mirrors the parent repo's clippy.toml + the T0.7
+# spike/ precedent (LL-GENESIS BUILD LAW: no unwrap/expect outside
+# #[cfg(test)]). This file scopes that denial to non-test code.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

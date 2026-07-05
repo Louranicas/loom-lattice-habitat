@@ -1,0 +1,26 @@
+# Dev Glass — Loom Seats (Bays 3-4, `DESIGN_P1.md` T1.4 row). P1: honestly
+# empty until the P2 seating engine lands.
+# cadence_ms = 2000 (documentation only; not read by ModuleContract::from_toml_str)
+id = "loom_seats"
+title = "Dev Glass — Loom Seats"
+topic = "lattice://dev/loom_seats"
+
+[[alarm]]
+id = "seat_contract_missing"
+priority = "critical"
+message = "a seated loom has no contract id"
+
+[[alarm]]
+id = "seat_blocked"
+priority = "high"
+message = "a seated loom is blocked"
+
+[[alarm]]
+id = "seat_actuator_unknown"
+priority = "medium"
+message = "a seated loom reports an unrecognized actuator"
+
+[[alarm]]
+id = "no_seats_yet"
+priority = "journal"
+message = "no looms seated in this bay yet (P1 honest-empty)"

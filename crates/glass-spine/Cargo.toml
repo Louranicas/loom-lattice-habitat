@@ -4,10 +4,36 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "LoomLattice Habitat: glass-spine (build phase P1)"
+description = "LoomLattice Habitat: glass-spine - Universal Spine WASM zellij plugin (T1.3, build phase P1)"
 publish = false
 
+# glass-spine boundary law (DESIGN_P1.md T1.3/S2, crate-DAG law DESIGN_P0.md
+# S1: "WASM pkgs depend ONLY on their render-model crate (ll-glass/
+# ll-navigator) + zellij-tile"). In practice ll-glass's frozen B1 public API
+# (`renderkit::frame::TopicFrame::new(event: ll_protocol::Event, ..)`,
+# `renderkit::spine::ReceiptHead { id: ll_core::ReceiptId, .. }`) requires a
+# caller to name both `ll_protocol::Event` and `ll_core::ReceiptId` directly
+# in order to construct values of ll-glass's own public types - so those two
+# crates are also direct (not merely transitive) dependencies here. Flagged
+# for conductor review the same way DESIGN_P1.md S7 flags its own open design
+# choices; this is a Rust type-system necessity of the frozen API, not scope
+# creep (no dependency on ll-daemon/ll-navigator/any other crate is added).
 [dependencies]
+ll-glass = { path = "../ll-glass" }
+ll-protocol = { path = "../ll-protocol" }
+ll-core = { path = "../ll-core" }
+serde = { version = "1.0.228", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0.150", default-features = false, features = ["std"] }
+
+# zellij-tile is wasm32-only: this keeps the host cargo check/cargo test lane
+# (GATE-LL-0/GATE-LL-1 hermetic criteria) entirely free of the
+# wasm_import_module-linked shim (spike/plugin/Cargo.toml's documented "NOT a
+# cargo test/host cargo-check target" caveat) - src/main.rs cfg-gates every
+# zellij-tile-touching item to target_arch = "wasm32" and keeps a plain host
+# stub otherwise, so this package stays a genuinely "host-buildable cfg-gated
+# bin stub" (DESIGN_P0.md S1) at every phase.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+zellij-tile = "0.43.1"
 
 [lints]
 workspace = true

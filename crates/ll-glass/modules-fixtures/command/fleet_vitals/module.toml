@@ -1,0 +1,25 @@
+# Command Glass — Fleet Vitals (Bay 1, `DESIGN_P1.md` T1.4 row).
+# cadence_ms = 5000 (documentation only; not read by ModuleContract::from_toml_str)
+id = "fleet_vitals"
+title = "Command Glass — Fleet Vitals"
+topic = "lattice://command/fleet_vitals"
+
+[[alarm]]
+id = "svc_down"
+priority = "critical"
+message = "one or more services are unreachable"
+
+[[alarm]]
+id = "breaker_open"
+priority = "high"
+message = "a circuit breaker is open"
+
+[[alarm]]
+id = "latency_budget_exceeded"
+priority = "medium"
+message = "a service's worst-3 latency exceeds its budget"
+
+[[alarm]]
+id = "breaker_half_open"
+priority = "low"
+message = "a circuit breaker is half-open (trial recovery)"

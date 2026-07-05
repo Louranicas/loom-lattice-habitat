@@ -4,10 +4,23 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "LoomLattice Habitat: ll-navigator (build phase P1)"
+description = "LoomLattice Habitat: ll-navigator - Lattice Sidebar/Navigator rail render-model (F1, T1.6, build phase P1)"
 publish = false
 
+# ll-navigator boundary law (DESIGN_P1.md T1.6/§2, crate-DAG law
+# DESIGN_P0.md §1: "ll-glass/ll-navigator depend at most on
+# ll-core/ll-protocol"). This crate consumes ll-core's typed BayId/LoomId
+# identifiers and ll-protocol's Event wire shape (the lattice://navigator
+# topic frame), never forking either -- the same stance ll-glass takes
+# toward these two crates, and the same Rust type-system necessity
+# glass-spine's Cargo.toml documents for its own ll-glass dependency: this
+# crate's own public API (topic::ParsedNavigatorFrame's BayRow.bay_id /
+# LoomRow.loom_id fields) is built from these types.
 [dependencies]
+ll-core = { path = "../ll-core" }
+ll-protocol = { path = "../ll-protocol" }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
 
 [lints]
 workspace = true

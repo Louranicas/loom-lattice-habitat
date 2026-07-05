@@ -1,0 +1,25 @@
+# Fleet Glass — Wing Tasks (Bays 5-7, `DESIGN_P1.md` T1.4 row).
+# cadence_ms = 5000 (documentation only; not read by ModuleContract::from_toml_str)
+id = "wing_tasks"
+title = "Fleet Glass — Wing Tasks"
+topic = "lattice://fleet/wing_tasks"
+
+[[alarm]]
+id = "wing_task_starvation"
+priority = "critical"
+message = "the wing's done count has not increased while tasks queue"
+
+[[alarm]]
+id = "oldest_blocked_too_long"
+priority = "high"
+message = "the oldest blocked task exceeds its age budget"
+
+[[alarm]]
+id = "queue_backlog_high"
+priority = "medium"
+message = "the wing's queued-task count is high"
+
+[[alarm]]
+id = "wing_task_idle"
+priority = "journal"
+message = "the wing has reported no task-tracker activity"

@@ -1,0 +1,25 @@
+# Command Glass — Attention Inbox (Bay 1, `DESIGN_P1.md` T1.4 row).
+# cadence_ms = 2000 (documentation only; not read by ModuleContract::from_toml_str)
+id = "attention_inbox"
+title = "Command Glass — Attention Inbox"
+topic = "lattice://command/attention_inbox"
+
+[[alarm]]
+id = "item_blocked"
+priority = "critical"
+message = "a lattice-wide attention item is blocked"
+
+[[alarm]]
+id = "item_needs_human"
+priority = "high"
+message = "a lattice-wide attention item needs a human"
+
+[[alarm]]
+id = "attention_inbox_overflow"
+priority = "medium"
+message = "more than 5 attention items are active lattice-wide"
+
+[[alarm]]
+id = "item_done_unseen"
+priority = "low"
+message = "a lattice-wide attention item is done but unseen"

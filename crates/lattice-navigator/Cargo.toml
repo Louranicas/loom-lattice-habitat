@@ -4,10 +4,36 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "LoomLattice Habitat: lattice-navigator (build phase P1)"
+description = "LoomLattice Habitat: lattice-navigator - Sidebar/Navigator rail WASM zellij plugin (T1.6, build phase P1)"
 publish = false
 
+# lattice-navigator boundary law (DESIGN_P1.md T1.6/§2, crate-DAG law
+# DESIGN_P0.md §1: "WASM pkgs (glass-spine, lattice-navigator) depend ONLY
+# on their render-model crate (ll-glass/ll-navigator) + zellij-tile"). Unlike
+# glass-spine, ll-navigator's public API (topic::parse_navigator_event takes
+# a raw JSON &str and returns this crate's own ParsedNavigatorFrame/
+# BaysSection/LoomsSection types) never requires this crate to *name*
+# ll-core/ll-protocol types directly, so no exception to the strict "render-
+# model crate + zellij-tile only" law is needed here.
 [dependencies]
+ll-navigator = { path = "../ll-navigator" }
+
+# zellij-tile is wasm32-only: this keeps the host cargo check/cargo test
+# lane (GATE-LL-0/GATE-LL-1 hermetic criteria) entirely free of the
+# wasm_import_module-linked shim - src/main.rs cfg-gates every
+# zellij-tile-touching item to target_arch = "wasm32" and keeps a plain host
+# stub otherwise (glass-spine precedent).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+zellij-tile = "0.43.1"
+
+# Test-only: this crate's own #[cfg(test)] fixtures build ll-navigator's
+# BayRow/LoomRow directly, which requires naming ll-core's BayId/LoomId at
+# the construction site. dev-dependencies never enter the shipped wasm32
+# plugin's production dependency graph, so this does not violate the
+# "WASM pkgs depend ONLY on their render-model crate + zellij-tile" law
+# above (that law governs the plugin binary's real dependency chain).
+[dev-dependencies]
+ll-core = { path = "../ll-core" }
 
 [lints]
 workspace = true

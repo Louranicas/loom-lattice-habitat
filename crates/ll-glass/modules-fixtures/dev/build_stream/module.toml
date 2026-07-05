@@ -1,0 +1,25 @@
+# Dev Glass — Build Stream (Bays 3-4, `DESIGN_P1.md` T1.4 row). Pushes on
+# build events (bacon/cargo).
+id = "build_stream"
+title = "Dev Glass — Build Stream"
+topic = "lattice://dev/build_stream"
+
+[[alarm]]
+id = "build_stalled"
+priority = "critical"
+message = "the build stream has not advanced past a step for an extended time"
+
+[[alarm]]
+id = "build_errors_present"
+priority = "high"
+message = "the build stream reports one or more errors"
+
+[[alarm]]
+id = "build_slow"
+priority = "medium"
+message = "the build-time sparkline shows a slow build"
+
+[[alarm]]
+id = "build_flaky"
+priority = "low"
+message = "the build stream shows intermittent failures"

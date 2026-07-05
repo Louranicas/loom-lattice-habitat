@@ -1,0 +1,26 @@
+# Fleet Glass — Seat Models (Bays 5-7, `DESIGN_P1.md` T1.4 row). Honest-
+# degraded stub when no live source exists yet (P1).
+# cadence_ms = 30000 (documentation only; not read by ModuleContract::from_toml_str)
+id = "seat_models"
+title = "Fleet Glass — Seat Models"
+topic = "lattice://fleet/seat_models"
+
+[[alarm]]
+id = "model_unknown"
+priority = "critical"
+message = "a seat reports no recognized model/provider"
+
+[[alarm]]
+id = "eval_fixture_failing"
+priority = "high"
+message = "a seat's eval-fixture status is failing"
+
+[[alarm]]
+id = "model_cost_spike"
+priority = "medium"
+message = "a seat's cost rate spiked"
+
+[[alarm]]
+id = "no_data_source"
+priority = "journal"
+message = "no live seat-model source yet (P1 honest-degraded stub)"

@@ -1,0 +1,25 @@
+# Command Glass — Campaigns (Bay 1, `DESIGN_P1.md` T1.4 row). KV read-only.
+# cadence_ms = 10000 (documentation only; not read by ModuleContract::from_toml_str)
+id = "campaigns"
+title = "Command Glass — Campaigns"
+topic = "lattice://command/campaigns"
+
+[[alarm]]
+id = "campaign_orphaned"
+priority = "critical"
+message = "a campaign's lease has no active fiber"
+
+[[alarm]]
+id = "lease_conflict"
+priority = "high"
+message = "two campaigns claim overlapping leases"
+
+[[alarm]]
+id = "campaign_stale"
+priority = "medium"
+message = "an active campaign's fiber head has not advanced"
+
+[[alarm]]
+id = "arming_key_armed"
+priority = "journal"
+message = "an arming key is armed (one-way door, rendered violet)"

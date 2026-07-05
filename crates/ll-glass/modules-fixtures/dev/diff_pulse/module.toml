@@ -1,0 +1,25 @@
+# Dev Glass — Diff Pulse (Bays 3-4, `DESIGN_P1.md` T1.4 row).
+# cadence_ms = 10000 (documentation only; not read by ModuleContract::from_toml_str)
+id = "diff_pulse"
+title = "Dev Glass — Diff Pulse"
+topic = "lattice://dev/diff_pulse"
+
+[[alarm]]
+id = "diff_massive"
+priority = "critical"
+message = "the diff exceeds the massive-change threshold"
+
+[[alarm]]
+id = "test_count_regressed"
+priority = "high"
+message = "the test count decreased since branch point"
+
+[[alarm]]
+id = "large_diff"
+priority = "medium"
+message = "the diff since branch point is unusually large"
+
+[[alarm]]
+id = "diff_untested"
+priority = "low"
+message = "files changed with no corresponding test delta"

@@ -1,0 +1,25 @@
+# Fleet Glass — Seats (Bays 5-7, `DESIGN_P1.md` T1.4 row).
+# cadence_ms = 2000 (documentation only; not read by ModuleContract::from_toml_str)
+id = "seats"
+title = "Fleet Glass — Seats"
+topic = "lattice://fleet/seats"
+
+[[alarm]]
+id = "heartbeat_stale"
+priority = "critical"
+message = "a fleet seat's heartbeat has gone stale"
+
+[[alarm]]
+id = "seat_blocked"
+priority = "high"
+message = "a fleet seat is blocked"
+
+[[alarm]]
+id = "seat_wait_prolonged"
+priority = "medium"
+message = "a seat has held the same wait condition too long"
+
+[[alarm]]
+id = "seat_task_missing"
+priority = "low"
+message = "an active seat has no assigned task id"
