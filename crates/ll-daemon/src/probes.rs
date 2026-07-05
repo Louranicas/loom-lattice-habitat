@@ -293,15 +293,37 @@ pub struct ProbeOutcome {
 fn classify_json(body: &str) -> (ServiceState, Option<String>) {
     match serde_json::from_str::<Value>(body) {
         Ok(Value::Object(map)) => {
-            let reports_down = map
-                .get("status")
-                .and_then(Value::as_str)
-                .is_some_and(|status| status.eq_ignore_ascii_case("down") || status.eq_ignore_ascii_case("error"));
-            let reports_unhealthy_flag = map.get("healthy").and_then(Value::as_bool) == Some(false);
+            // Probe-honesty law (SHO P1 finding): only an EXPLICITLY healthy
+            // vocabulary may render green. Unknown status strings classify
+            // Degraded-with-message rather than silently green, and a
+            // string-typed "healthy" field ("false"/"true") is honored.
+            const HEALTHY_WORDS: [&str; 4] = ["healthy", "ok", "up", "running"];
+            const UNHEALTHY_WORDS: [&str; 6] =
+                ["down", "error", "degraded", "unhealthy", "critical", "failed"];
+            let status_word = map.get("status").or_else(|| map.get("state")).and_then(Value::as_str);
+            let reports_down = status_word
+                .is_some_and(|s| UNHEALTHY_WORDS.iter().any(|w| s.eq_ignore_ascii_case(w)));
+            let unknown_status = status_word.is_some_and(|s| {
+                !UNHEALTHY_WORDS.iter().any(|w| s.eq_ignore_ascii_case(w))
+                    && !HEALTHY_WORDS.iter().any(|w| s.eq_ignore_ascii_case(w))
+            });
+            let reports_unhealthy_flag = match map.get("healthy") {
+                Some(Value::Bool(flag)) => !flag,
+                Some(Value::String(s)) => s.eq_ignore_ascii_case("false"),
+                _ => false,
+            };
             if reports_down || reports_unhealthy_flag {
                 (
                     ServiceState::Degraded,
                     Some("service body reports an unhealthy condition".to_owned()),
+                )
+            } else if unknown_status {
+                (
+                    ServiceState::Degraded,
+                    Some(format!(
+                        "unrecognized status word {:?} — refusing to render green on unknown vocabulary",
+                        status_word.unwrap_or_default()
+                    )),
                 )
             } else {
                 (ServiceState::Healthy, None)
@@ -319,9 +341,27 @@ fn classify_json(body: &str) -> (ServiceState, Option<String>) {
 }
 
 fn classify_tsv(body: &str) -> (ServiceState, Option<String>) {
-    let has_data_row = body
-        .lines()
-        .any(|line| !line.trim().is_empty() && line.contains('\t'));
+    // Probe-honesty law (SHO P1 finding): a TSV row that itself carries an
+    // unhealthy word (e.g. "status\tdown") must NOT render green just for
+    // being well-formed TSV.
+    const UNHEALTHY_WORDS: [&str; 6] =
+        ["down", "error", "degraded", "unhealthy", "critical", "failed"];
+    let mut has_data_row = false;
+    for line in body.lines() {
+        if line.trim().is_empty() || !line.contains('\t') {
+            continue;
+        }
+        has_data_row = true;
+        if line
+            .split('\t')
+            .any(|field| UNHEALTHY_WORDS.iter().any(|w| field.trim().eq_ignore_ascii_case(w)))
+        {
+            return (
+                ServiceState::Degraded,
+                Some("TSV health body carries an unhealthy field".to_owned()),
+            );
+        }
+    }
     if has_data_row {
         (ServiceState::Healthy, None)
     } else {
@@ -764,5 +804,60 @@ mod tests {
         let mut buf = Vec::new();
         let _ = stream.read_to_end(&mut buf);
         assert!(String::from_utf8_lossy(&buf).contains("200 OK"));
+    }
+
+    // ── S1009359 probe-honesty regressions (SHO P1 MEDIUM finding) ──────
+
+    #[test]
+    fn classify_json_degraded_status_word_never_renders_green() {
+        for word in ["degraded", "DEGRADED", "unhealthy", "critical", "failed"] {
+            let (state, msg) = classify_json(&format!(r#"{{"status":"{word}"}}"#));
+            assert_eq!(state, ServiceState::Degraded, "status {word:?} must not be green");
+            assert!(msg.is_some());
+        }
+    }
+
+    #[test]
+    fn classify_json_unknown_status_word_is_degraded_with_message() {
+        let (state, msg) = classify_json(r#"{"status":"weird-new-word"}"#);
+        assert_eq!(state, ServiceState::Degraded);
+        assert!(msg.unwrap().contains("unrecognized status word"));
+    }
+
+    #[test]
+    fn classify_json_explicit_healthy_vocabulary_is_green() {
+        for word in ["healthy", "ok", "UP", "running"] {
+            let (state, msg) = classify_json(&format!(r#"{{"status":"{word}"}}"#));
+            assert_eq!(state, ServiceState::Healthy, "status {word:?} should be green");
+            assert!(msg.is_none());
+        }
+    }
+
+    #[test]
+    fn classify_json_string_typed_healthy_false_is_degraded() {
+        let (state, _) = classify_json(r#"{"healthy":"false"}"#);
+        assert_eq!(state, ServiceState::Degraded);
+    }
+
+    #[test]
+    fn classify_json_state_key_is_honored_like_status() {
+        let (state, _) = classify_json(r#"{"state":"degraded"}"#);
+        assert_eq!(state, ServiceState::Degraded);
+    }
+
+    #[test]
+    fn classify_tsv_unhealthy_field_never_renders_green() {
+        let (state, msg) = classify_tsv("status\tdown\n");
+        assert_eq!(state, ServiceState::Degraded);
+        assert!(msg.unwrap().contains("unhealthy field"));
+        let (state2, _) = classify_tsv("svc\tERROR\n");
+        assert_eq!(state2, ServiceState::Degraded);
+    }
+
+    #[test]
+    fn classify_tsv_wellformed_healthy_rows_stay_green() {
+        let (state, msg) = classify_tsv("key\tvalue\ncount\t42\n");
+        assert_eq!(state, ServiceState::Healthy);
+        assert!(msg.is_none());
     }
 }
