@@ -1,0 +1,13 @@
+[package]
+name = "ll-comms"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "LoomLattice Habitat: ll-comms (build phase P3-P4)"
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

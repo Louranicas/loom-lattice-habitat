@@ -1,0 +1,13 @@
+[package]
+name = "glass-spine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "LoomLattice Habitat: glass-spine (build phase P1)"
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

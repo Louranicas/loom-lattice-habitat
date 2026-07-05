@@ -1,0 +1,13 @@
+[package]
+name = "ll-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "LoomLattice Habitat: ll-daemon (build phase P1-P2)"
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "ll-fabric"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "LoomLattice Habitat: ll-fabric (build phase P5)"
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

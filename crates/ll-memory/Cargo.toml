@@ -1,0 +1,13 @@
+[package]
+name = "ll-memory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "LoomLattice Habitat: ll-memory (build phase P7)"
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

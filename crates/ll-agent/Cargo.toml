@@ -1,0 +1,13 @@
+[package]
+name = "ll-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "LoomLattice Habitat: ll-agent (build phase P3)"
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

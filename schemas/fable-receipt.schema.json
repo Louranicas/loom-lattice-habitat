@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "fable.receipt.v1",
+  "type": "object",
+  "required": [
+    "schema",
+    "id",
+    "ts",
+    "actor",
+    "action",
+    "permission_class",
+    "verdict",
+    "evidence"
+  ],
+  "properties": {
+    "schema": {
+      "const": "fable.receipt.v1"
+    },
+    "id": {
+      "type": "string"
+    },
+    "ts": {
+      "type": "string"
+    },
+    "actor": {
+      "type": "string"
+    },
+    "action": {
+      "type": "string"
+    },
+    "permission_class": {
+      "enum": [
+        "read",
+        "local_write",
+        "process_control",
+        "external_write",
+        "armed",
+        "evolution_apply"
+      ]
+    },
+    "verdict": {
+      "enum": [
+        "pass",
+        "fail",
+        "partial",
+        "skipped",
+        "blocked"
+      ]
+    },
+    "evidence": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "kind",
+          "value"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          },
+          "hash": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "links": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "hash_prev": {
+      "type": "string"
+    },
+    "hash_self": {
+      "type": "string"
+    }
+  }
+}

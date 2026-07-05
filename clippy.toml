@@ -1,0 +1,5 @@
+# LL-GENESIS BUILD LAW: no unwrap/expect outside #[cfg(test)].
+# The workspace lint wall denies clippy::unwrap_used / clippy::expect_used;
+# these switches scope that denial to non-test code.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

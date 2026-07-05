@@ -1,0 +1,66 @@
+# ═══════════════════════════════════════════════════════════════════════════
+# LoomLattice Habitat — workspace root · LL-GENESIS-20260705
+# ═══════════════════════════════════════════════════════════════════════════
+# Member census SSOT: loom-lattice/gates/member-manifest.toml (18 canonical
+# members: 13 lib + 3 ops + 2 wasm). GATE-LL-0 asserts the cargo-metadata
+# package set == that manifest byte-exact. TBC rows (ll-stack, extra glass-*
+# packages, spike plugin) are NOT scaffolded — see DESIGN_P0.md §2.
+#
+# Lint wall (LL-GENESIS BUILD LAW): unsafe forbidden, clippy::all -D, selected
+# pedantic set -D, unwrap/expect denied outside tests (clippy.toml allows them
+# in #[cfg(test)]). Every member opts in via `[lints] workspace = true`.
+
+[workspace]
+resolver = "2"
+members = [
+    # ── 13 lib crates (framework §6: ARCHITECTURE_CRATES twelve + ll-navigator)
+    "crates/ll-core",
+    "crates/ll-protocol",
+    "crates/ll-loom",
+    "crates/ll-agent",
+    "crates/ll-comms",
+    "crates/ll-daemon",
+    "crates/ll-glass",
+    "crates/ll-navigator",
+    "crates/ll-cli",
+    "crates/ll-gate",
+    "crates/ll-memory",
+    "crates/ll-router",
+    "crates/ll-evolution",
+    # ── 3 ops crates (P5 build; pre-declared members per R-2/T0.1 amendment)
+    "crates/ll-just",
+    "crates/ll-runbook",
+    "crates/ll-fabric",
+    # ── 2 WASM plugin packages (zellij-tile 0.43.1 pinned at P1; wasm32-wasip1)
+    "crates/glass-spine",
+    "crates/lattice-navigator",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/louranicas/loom-lattice-habitat"
+rust-version = "1.95.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+# gate stage 2: clippy -D warnings
+all = { level = "deny", priority = -1 }
+# no-unwrap/no-expect outside tests (clippy.toml: allow-unwrap-in-tests = true)
+unwrap_used = "deny"
+expect_used = "deny"
+# selected pedantic set (gate stage 3 additionally runs -W clippy::pedantic)
+semicolon_if_nothing_returned = "deny"
+uninlined_format_args = "deny"
+explicit_iter_loop = "deny"
+redundant_closure_for_method_calls = "deny"
+needless_pass_by_value = "deny"
+items_after_statements = "deny"
+missing_errors_doc = "deny"
+missing_panics_doc = "deny"
+match_wildcard_for_single_variants = "deny"
