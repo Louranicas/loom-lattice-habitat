@@ -1,0 +1,27 @@
+# Invalid fixture: `alarm_budget = 0` (cross-field rejection — a bay with 0 standing
+# indications cannot alarm at all).
+id = "bad-alarm-budget"
+purpose = "Deliberately zero alarm budget."
+permission_envelope = "read"
+alarm_budget = 0
+
+[[looms]]
+slot = "left"
+name = "seat"
+purpose = "left seat"
+
+[[looms]]
+slot = "topright"
+name = "seat"
+purpose = "topright seat"
+
+[[looms]]
+slot = "botright"
+name = "seat"
+purpose = "botright seat"
+
+[glass]
+modules = ["gate"]
+
+[comms]
+channels = ["pipe"]

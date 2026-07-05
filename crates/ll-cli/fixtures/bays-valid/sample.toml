@@ -1,0 +1,27 @@
+# Valid fixture used by CLI integration tests exercising the single-file `lattice bay validate`
+# path (as distinct from `--all`, which is exercised against the real `bays/` directory).
+id = "sample"
+purpose = "A minimal, well-formed bay manifest for single-file CLI tests."
+permission_envelope = "read"
+alarm_budget = 6
+
+[[looms]]
+slot = "left"
+name = "seat"
+purpose = "left seat"
+
+[[looms]]
+slot = "topright"
+name = "seat"
+purpose = "topright seat"
+
+[[looms]]
+slot = "botright"
+name = "seat"
+purpose = "botright seat"
+
+[glass]
+modules = ["gate"]
+
+[comms]
+channels = ["pipe"]

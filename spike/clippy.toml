@@ -1,0 +1,5 @@
+# spike/ mirrors the parent repo's clippy.toml (LL-GENESIS BUILD LAW: no
+# unwrap/expect outside #[cfg(test)]). This file scopes that denial to
+# non-test code for both throwaway members (receipt-tool, plugin).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

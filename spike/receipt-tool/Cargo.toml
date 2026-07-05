@@ -1,0 +1,23 @@
+[package]
+name = "ll-spike-receipt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "LoomLattice Habitat spike (T0.7, F8, throwaway): capability-receipt minting + hash-chain validation for the GATE-LL-SPIKE substrate-capability proof. A fable.receipt.v1-shaped EXTENSION for the spike only — NOT the canonical ll-core receipt implementation (T0.3, separate fiber, separate crate)."
+
+[lib]
+name = "ll_spike_receipt"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ll-spike-receipt"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1.0.228", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0.149", default-features = false, features = ["std"] }
+thiserror = { version = "2.0.18", default-features = false }
+
+[lints]
+workspace = true

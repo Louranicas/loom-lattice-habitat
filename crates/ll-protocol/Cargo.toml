@@ -8,6 +8,9 @@ description = "LoomLattice Habitat: ll-protocol (build phase P0)"
 publish = false
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "1"
 
 [lints]
 workspace = true

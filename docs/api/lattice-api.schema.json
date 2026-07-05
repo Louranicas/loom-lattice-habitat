@@ -1,0 +1,143 @@
+{
+  "$defs": {
+    "Envelope": {
+      "description": "A `v1` protocol request envelope: `{id, method, params}`.\n\n`params` defaults to JSON `null` when the field is omitted on the wire,\nmatching the common \"no-argument call\" shape.",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/MessageId",
+          "description": "Correlation id echoed back on the matching [`crate::response::Response`]."
+        },
+        "method": {
+          "description": "Dot-namespaced method name, e.g. `\"bay.list\"` or `\"loom.start\"`.",
+          "type": "string"
+        },
+        "params": {
+          "default": null,
+          "description": "Method arguments. Defaults to JSON `null` when the field is absent."
+        }
+      },
+      "required": [
+        "id",
+        "method"
+      ],
+      "type": "object"
+    },
+    "Event": {
+      "description": "A `v1` protocol event: a server-pushed notification on a subscribed\ntopic.",
+      "properties": {
+        "payload": {
+          "description": "Arbitrary JSON event payload (topic-specific shape)."
+        },
+        "sequence": {
+          "description": "Monotonically increasing per-topic sequence number (gap detection).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "topic": {
+          "description": "Topic name, e.g. `\"lattice://navigator\"`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "topic",
+        "sequence",
+        "payload"
+      ],
+      "type": "object"
+    },
+    "MessageId": {
+      "anyOf": [
+        {
+          "description": "A numeric correlation id (monotonic counters, sequence numbers).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "description": "A textual correlation id (UUIDs, ULIDs, caller-chosen tokens).",
+          "type": "string"
+        }
+      ],
+      "description": "A protocol message correlation id.\n\nWire representation is `anyOf` a JSON number (unsigned 64-bit) or a JSON\nstring, matching the `v1` envelope contract `{id, method, params}`."
+    },
+    "ProtocolError": {
+      "description": "A structured, JSON-Schema-exportable protocol error.",
+      "properties": {
+        "code": {
+          "description": "Machine-readable error code. Codes in `-32768..=-32000` are reserved\nwire-protocol codes (see the `CODE_*` constants); application codes\nuse `>= 0`.",
+          "format": "int32",
+          "type": "integer"
+        },
+        "data": {
+          "description": "Optional structured detail (method-specific shape)."
+        },
+        "message": {
+          "description": "Human-readable, single-line error summary.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
+    "Response": {
+      "anyOf": [
+        {
+          "description": "The call succeeded; `result` carries the method's return value.",
+          "properties": {
+            "result": {
+              "description": "Arbitrary JSON return value (method-specific shape)."
+            }
+          },
+          "required": [
+            "result"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The call failed; `error` carries the failure detail.",
+          "properties": {
+            "error": {
+              "$ref": "#/$defs/ProtocolError",
+              "description": "Structured protocol error."
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "A `v1` protocol response envelope: `{id, result}` or `{id, error}`.",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/MessageId",
+          "description": "Correlation id matching the originating [`crate::envelope::Envelope`]."
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://loom-lattice-habitat/schemas/lattice-api.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Wire union of the v1 protocol shapes: request envelope {id,method,params}, response envelope {id,result|error}, and event {topic,sequence,payload}.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/Envelope"
+    },
+    {
+      "$ref": "#/$defs/Response"
+    },
+    {
+      "$ref": "#/$defs/Event"
+    }
+  ],
+  "protocolVersion": 1,
+  "title": "LoomLattice Habitat Lattice API - v1"
+}

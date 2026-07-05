@@ -1,0 +1,27 @@
+# bays/fabric.toml — Bay 11 · Fabric · Pattern Glass
+# TAB_TOPOLOGY_AND_GLASS.md §5 "Bay 11 — Fabric · Pattern Glass"
+id = "fabric"
+purpose = "Fabric pattern seat: pinned-pattern inventory and provenance-verified pattern runs."
+permission_envelope = "local_write"
+alarm_budget = 4
+
+[[looms]]
+slot = "left"
+name = "operator"
+purpose = "Primary seat running pinned fabric patterns."
+
+[[looms]]
+slot = "topright"
+name = "monitor"
+purpose = "Pattern inventory and runs monitor pane."
+
+[[looms]]
+slot = "botright"
+name = "shell"
+purpose = "Dry-run/test shell for fabric patterns."
+
+[glass]
+modules = ["patterns", "runs"]
+
+[comms]
+channels = ["pipe"]

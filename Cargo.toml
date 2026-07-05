@@ -35,6 +35,11 @@ members = [
     "crates/glass-spine",
     "crates/lattice-navigator",
 ]
+# spike/ is a THROWAWAY out-of-workspace scratch tree (T0.7/F8, GATE-LL-SPIKE);
+# it carries its own [workspace] manifest which already detaches it — this line
+# is the belt-and-braces documentation the spike fiber requested of the P0
+# assembler. Never a member, never in gates/members.txt.
+exclude = ["spike"]
 
 [workspace.package]
 version = "0.1.0"

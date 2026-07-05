@@ -1,0 +1,27 @@
+# bays/fleet-beta.toml — Bay 6 · Fleet-BETA · Fleet Glass (stacked-pane seat list)
+# TAB_TOPOLOGY_AND_GLASS.md §5 "Bays 5-7 — Fleet-ALPHA/BETA/GAMMA · Fleet Glass"
+id = "fleet-beta"
+purpose = "Fleet-BETA wing seat: stacked loom seats coordinated as a wing, task assignment and outputs digest."
+permission_envelope = "process_control"
+alarm_budget = 6
+
+[[looms]]
+slot = "left"
+name = "wing"
+purpose = "Stacked-pane seat list for the fleet-BETA wing (per-seat rows rendered by the seats module)."
+
+[[looms]]
+slot = "topright"
+name = "monitor"
+purpose = "Wing-tasks and seat-models monitor pane."
+
+[[looms]]
+slot = "botright"
+name = "shell"
+purpose = "Dispatch/test shell for the fleet-BETA wing."
+
+[glass]
+modules = ["seats", "wing_tasks", "outputs_digest", "seat_models"]
+
+[comms]
+channels = ["pipe", "uds_bus"]

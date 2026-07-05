@@ -1,0 +1,27 @@
+# bays/social-research.toml — Bay 8 · Social Research · Signal Glass
+# TAB_TOPOLOGY_AND_GLASS.md §5 "Bay 8 — Social Research · Signal Glass"
+id = "social-research"
+purpose = "Social/Signal research seat: monitored sources, provenance-verified captures, capsule candidates."
+permission_envelope = "local_write"
+alarm_budget = 4
+
+[[looms]]
+slot = "left"
+name = "researcher"
+purpose = "Primary seat curating captures into memory-capsule candidates."
+
+[[looms]]
+slot = "topright"
+name = "monitor"
+purpose = "Sources and provenance monitor pane."
+
+[[looms]]
+slot = "botright"
+name = "shell"
+purpose = "Fabric/capture tooling shell."
+
+[glass]
+modules = ["sources", "provenance", "capsules"]
+
+[comms]
+channels = ["pipe"]

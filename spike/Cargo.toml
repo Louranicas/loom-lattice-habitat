@@ -1,0 +1,54 @@
+# ═══════════════════════════════════════════════════════════════════════════
+# spike/Cargo.toml — THROWAWAY, out-of-workspace scratch crate tree (T0.7, F8)
+# ═══════════════════════════════════════════════════════════════════════════
+# LL-GENESIS-20260705 · GATE-LL-SPIKE substrate-capability spike.
+#
+# This is its OWN virtual workspace manifest (`[workspace]` with an explicit
+# `members` list, no `[package]` table) — it detaches `spike/` from the parent
+# `loom-lattice-habitat` workspace exactly as DESIGN_P0.md §2 ("spike plugin
+# (T0.7)") and `gates/member-manifest.toml`'s spike row prescribe: "Out-of-
+# workspace scratch crate (e.g. spike/ with own Cargo.toml, [workspace] empty
+# table to detach) — NEVER a workspace member, never in members.txt". Because
+# the parent root `Cargo.toml` lists its 18 members by explicit path (no glob),
+# this directory is never auto-discovered by the parent; this manifest is the
+# belt-and-braces confirmation. NOTE for the assembler (F1/F2 own the root
+# Cargo.toml — this fiber does not touch it): if an explicit
+# `workspace.exclude = ["spike"]` line is also wanted on the root manifest for
+# extra documentation clarity, that is a one-line addition for F1/F2 to make;
+# it changes no behavior (this manifest already fully detaches the tree).
+#
+# Members are throwaway: neither ships nor counts toward the canonical 18-crate
+# census, but both still honor the LL-GENESIS BUILD LAW rust bar (forbid
+# unsafe, no unwrap/expect outside tests, workspace lint wall, doc comments).
+
+[workspace]
+resolver = "2"
+members = [
+    "receipt-tool",
+    "plugin",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+semicolon_if_nothing_returned = "deny"
+uninlined_format_args = "deny"
+explicit_iter_loop = "deny"
+redundant_closure_for_method_calls = "deny"
+needless_pass_by_value = "deny"
+items_after_statements = "deny"
+missing_errors_doc = "deny"
+missing_panics_doc = "deny"
+match_wildcard_for_single_variants = "deny"

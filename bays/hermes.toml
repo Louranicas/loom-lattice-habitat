@@ -1,0 +1,27 @@
+# bays/hermes.toml — Bay 9 · Hermes · Comms Glass
+# TAB_TOPOLOGY_AND_GLASS.md §5 "Bay 9 — Hermes · Comms Glass"
+id = "hermes"
+purpose = "Comms seat: the full comms ladder (pipe -> KV -> UDS bus -> fleet-ctl), flows, and bridge breaker states."
+permission_envelope = "process_control"
+alarm_budget = 6
+
+[[looms]]
+slot = "left"
+name = "operator"
+purpose = "Primary seat probing bridges and the comms ladder."
+
+[[looms]]
+slot = "topright"
+name = "monitor"
+purpose = "Channel-ladder and flows monitor pane."
+
+[[looms]]
+slot = "botright"
+name = "shell"
+purpose = "Bridge-probe/test shell."
+
+[glass]
+modules = ["channel_ladder", "flows", "bridges", "kv_backbone"]
+
+[comms]
+channels = ["pipe", "kv", "uds_bus", "fleet_ctl"]

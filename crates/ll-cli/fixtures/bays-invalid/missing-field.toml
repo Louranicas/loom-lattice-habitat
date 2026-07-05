@@ -1,0 +1,25 @@
+# Invalid fixture: missing the required `alarm_budget` field entirely (schema-level rejection).
+id = "missing-field"
+purpose = "Deliberately missing alarm_budget."
+permission_envelope = "read"
+
+[[looms]]
+slot = "left"
+name = "seat"
+purpose = "left seat"
+
+[[looms]]
+slot = "topright"
+name = "seat"
+purpose = "topright seat"
+
+[[looms]]
+slot = "botright"
+name = "seat"
+purpose = "botright seat"
+
+[glass]
+modules = ["gate"]
+
+[comms]
+channels = ["pipe"]

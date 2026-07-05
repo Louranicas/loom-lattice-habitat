@@ -1,0 +1,27 @@
+# Invalid fixture: `permission_envelope` is not one of the three bay-declarable classes
+# (schema-level rejection — "external_write" is a receipt-time-only class).
+id = "bad-permission-envelope"
+purpose = "Deliberately invalid permission_envelope."
+permission_envelope = "external_write"
+alarm_budget = 6
+
+[[looms]]
+slot = "left"
+name = "seat"
+purpose = "left seat"
+
+[[looms]]
+slot = "topright"
+name = "seat"
+purpose = "topright seat"
+
+[[looms]]
+slot = "botright"
+name = "seat"
+purpose = "botright seat"
+
+[glass]
+modules = ["gate"]
+
+[comms]
+channels = ["pipe"]

@@ -1,0 +1,27 @@
+# bays/workspace-2.toml — Bay 4 · Workspace 2 · Dev Glass (bound to the bay's repo context)
+# TAB_TOPOLOGY_AND_GLASS.md §5 "Bays 3-4 — Workspace 1/2 · Dev Glass"
+id = "workspace-2"
+purpose = "Secondary development workspace: repo state, gate receipts, build stream, diff pulse."
+permission_envelope = "local_write"
+alarm_budget = 6
+
+[[looms]]
+slot = "left"
+name = "primary"
+purpose = "Primary loom seat editing/refactoring this workspace's repo."
+
+[[looms]]
+slot = "topright"
+name = "monitor"
+purpose = "Gate and build-stream monitor pane."
+
+[[looms]]
+slot = "botright"
+name = "shell"
+purpose = "Test/shell pane for this workspace."
+
+[glass]
+modules = ["repo_state", "gate", "build_stream", "diff_pulse", "loom_seats"]
+
+[comms]
+channels = ["pipe"]

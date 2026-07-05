@@ -1,0 +1,27 @@
+# bays/zen.toml — Bay 10 · Zen · Review Glass
+# TAB_TOPOLOGY_AND_GLASS.md §5 "Bay 10 — Zen · Review Glass"
+id = "zen"
+purpose = "Review seat: findings by severity, receipt audit, grader-not-graded verification."
+permission_envelope = "read"
+alarm_budget = 4
+
+[[looms]]
+slot = "left"
+name = "reviewer"
+purpose = "Primary review seat (Zen persona) triaging findings."
+
+[[looms]]
+slot = "topright"
+name = "monitor"
+purpose = "Review-queue and findings monitor pane."
+
+[[looms]]
+slot = "botright"
+name = "shell"
+purpose = "Read-only inspection shell for cited evidence."
+
+[glass]
+modules = ["review_queue", "findings", "receipt_audit"]
+
+[comms]
+channels = ["pipe"]

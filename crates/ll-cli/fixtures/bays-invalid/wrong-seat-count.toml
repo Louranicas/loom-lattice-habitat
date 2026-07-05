@@ -1,0 +1,22 @@
+# Invalid fixture: only 2 loom seats declared (cross-field rejection — every bay must declare
+# exactly the 3 deterministic work-area slots: left, topright, botright).
+id = "wrong-seat-count"
+purpose = "Deliberately missing the botright seat."
+permission_envelope = "read"
+alarm_budget = 6
+
+[[looms]]
+slot = "left"
+name = "seat"
+purpose = "left seat"
+
+[[looms]]
+slot = "topright"
+name = "seat"
+purpose = "topright seat"
+
+[glass]
+modules = ["gate"]
+
+[comms]
+channels = ["pipe"]

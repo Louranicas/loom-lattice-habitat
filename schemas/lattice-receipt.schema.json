@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "lattice.receipt.v1",
+  "description": "LoomLattice Habitat receipt schema (T0.3/T0.9, ll-core, F4 fiber). Extends the vendored fable.receipt.v1 base (schemas/fable-receipt.schema.json, R-8) with loom+bay identity (bay_id/loom_id/seat_id) and a cold-storage compaction marker (compacted) used by Merkle-checkpoint anchor receipts (R-13/NA-3). This is a standalone document (not a $ref/allOf composition over the base) because the base pins `schema` to the const \"fable.receipt.v1\", which lattice.receipt.v1 deliberately overrides to its own const. Mirrors crates/ll-core/src/receipt.rs::LatticeReceipt field-for-field; crates/ll-core/src/receipt.rs carries a compile-time (include_str!) drift guard test against this file.",
+  "type": "object",
+  "required": [
+    "schema",
+    "id",
+    "ts",
+    "actor",
+    "action",
+    "permission_class",
+    "verdict",
+    "evidence"
+  ],
+  "properties": {
+    "schema": {
+      "const": "lattice.receipt.v1"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+    },
+    "ts": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "actor": {
+      "type": "string",
+      "minLength": 1
+    },
+    "action": {
+      "type": "string",
+      "minLength": 1
+    },
+    "permission_class": {
+      "enum": [
+        "read",
+        "local_write",
+        "process_control",
+        "external_write",
+        "armed",
+        "evolution_apply"
+      ]
+    },
+    "verdict": {
+      "enum": [
+        "pass",
+        "fail",
+        "partial",
+        "skipped",
+        "blocked"
+      ]
+    },
+    "evidence": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "kind",
+          "value"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "minLength": 1
+          },
+          "value": {
+            "type": "string",
+            "minLength": 1
+          },
+          "hash": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "links": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "hash_prev": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "hash_self": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "bay_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+    },
+    "loom_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+    },
+    "seat_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+    },
+    "compacted": {
+      "type": "boolean",
+      "default": false,
+      "description": "Set by ReceiptChain::rotate_cold when this receipt's body has been redacted to cold storage; hash_prev/hash_self remain authoritative and are not recomputed from content."
+    }
+  }
+}

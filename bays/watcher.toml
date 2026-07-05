@@ -1,0 +1,27 @@
+# bays/watcher.toml — Bay 2 · Watcher · Warden Glass (structurally read-only, quiet-dark exemplar)
+# TAB_TOPOLOGY_AND_GLASS.md §5 "Bay 2 — Watcher · Warden Glass"
+id = "watcher"
+purpose = "Structurally read-only Watcher seat: invariants, consent audit, anomaly feed, boundary."
+permission_envelope = "read"
+alarm_budget = 4
+
+[[looms]]
+slot = "left"
+name = "warden"
+purpose = "Read-only observer seat; no mutation path exists from this bay."
+
+[[looms]]
+slot = "topright"
+name = "monitor"
+purpose = "Invariant and anomaly monitor pane."
+
+[[looms]]
+slot = "botright"
+name = "shell"
+purpose = "Read-only inspection shell (no write commands issued from here)."
+
+[glass]
+modules = ["invariants", "consent_audit", "anomaly_feed", "boundary"]
+
+[comms]
+channels = ["pipe"]

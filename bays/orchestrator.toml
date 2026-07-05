@@ -1,0 +1,27 @@
+# bays/orchestrator.toml — Bay 1 · Orchestrator · Lattice Command Glass
+# TAB_TOPOLOGY_AND_GLASS.md §5 "Bay 1 — Orchestrator · Lattice Command Glass"
+id = "orchestrator"
+purpose = "Lattice-wide command seat: dispatch, campaigns, and attention triage across every bay."
+permission_envelope = "process_control"
+alarm_budget = 6
+
+[[looms]]
+slot = "left"
+name = "conductor"
+purpose = "Primary operator/loom seat driving lattice-wide dispatch."
+
+[[looms]]
+slot = "topright"
+name = "monitor"
+purpose = "Fleet-vitals and dispatch-queue monitor pane."
+
+[[looms]]
+slot = "botright"
+name = "shell"
+purpose = "Ad-hoc shell/test pane for command-seat work."
+
+[glass]
+modules = ["fleet_vitals", "dispatch_queue", "campaigns", "attention_inbox", "token_burn"]
+
+[comms]
+channels = ["pipe", "kv"]

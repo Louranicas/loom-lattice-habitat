@@ -1,0 +1,27 @@
+# Invalid fixture: `id` does not match this file's stem "id-mismatch" (cross-field rejection —
+# the bays/<id>.toml law).
+id = "some-other-bay"
+purpose = "Deliberately mismatched id."
+permission_envelope = "read"
+alarm_budget = 6
+
+[[looms]]
+slot = "left"
+name = "seat"
+purpose = "left seat"
+
+[[looms]]
+slot = "topright"
+name = "seat"
+purpose = "topright seat"
+
+[[looms]]
+slot = "botright"
+name = "seat"
+purpose = "botright seat"
+
+[glass]
+modules = ["gate"]
+
+[comms]
+channels = ["pipe"]

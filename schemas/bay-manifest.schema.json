@@ -1,0 +1,179 @@
+{
+  "$defs": {
+    "CommsChannel": {
+      "description": "A rung of the habitat comms ladder — `CLAUDE.md` \"Comms by intent\": `cc-pipe` (plugin-pipe,\nµs-ms) · Atuin KV (durable) · PV2 UDS bus (high-rate) · `fleet-ctl` (~6s fallback);\n`TAB_TOPOLOGY_AND_GLASS.md` §5 Bay 9 `channel_ladder`: \"pipe → KV → UDS bus → fleet-ctl\".",
+      "oneOf": [
+        {
+          "const": "pipe",
+          "description": "The Zellij plugin pipe — every Glass module's baseline daemon-push transport.",
+          "type": "string"
+        },
+        {
+          "const": "kv",
+          "description": "Atuin KV — durable, fleet-wide backbone state.",
+          "type": "string"
+        },
+        {
+          "const": "uds_bus",
+          "description": "The PV2 UDS bus — high-rate telemetry.",
+          "type": "string"
+        },
+        {
+          "const": "fleet_ctl",
+          "description": "`fleet-ctl` — the ~6s slow-path fallback.",
+          "type": "string"
+        }
+      ]
+    },
+    "CommsSection": {
+      "description": "The bay's comms-ladder declaration: which rungs its daemon topics ride.",
+      "properties": {
+        "channels": {
+          "description": "Non-empty, duplicate-free set of comms-ladder rungs this bay uses.",
+          "items": {
+            "$ref": "#/$defs/CommsChannel"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "channels"
+      ],
+      "type": "object"
+    },
+    "GlassSection": {
+      "description": "The bay's Glass rail declaration: the ordered module list rendered under the Universal Spine\n(`TAB_TOPOLOGY_AND_GLASS.md` §4 \"Glass module contract\").",
+      "properties": {
+        "modules": {
+          "description": "Ordered, duplicate-free `lower_snake_case` glass module ids this bay's rail renders.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "modules"
+      ],
+      "type": "object"
+    },
+    "LoomSeat": {
+      "description": "One pre-declared loom-seat placeholder bound to a deterministic work-area slot. No live loom\nis bound at genesis — the manifest only reserves the slot's name/purpose; `lattice loom seat`\nperforms the live runtime bind once `ll-loom` lands (P2).",
+      "properties": {
+        "name": {
+          "description": "A short human-facing seat label (e.g. `\"conductor\"`, `\"monitor\"`, `\"shell\"`).",
+          "type": "string"
+        },
+        "purpose": {
+          "description": "One-line description of what this seat is for.",
+          "type": "string"
+        },
+        "slot": {
+          "$ref": "#/$defs/WorkSlot",
+          "description": "Which of the three deterministic work-area slots this seat occupies."
+        }
+      },
+      "required": [
+        "slot",
+        "name",
+        "purpose"
+      ],
+      "type": "object"
+    },
+    "PermissionEnvelope": {
+      "description": "The maximum mutation class a bay's Glass/CLI surface may exercise — a fail-closed permission\nbound (`TAB_TOPOLOGY_AND_GLASS.md` §1: \"`permission_envelope` (read | `local_write` |\n`process_control`)\"). Shares its first three tokens with `fable.receipt.v1`'s\n`permission_class` (`schemas/fable-receipt.schema.json`); a bay may declare only these three\nnon-armed classes statically — `external_write`/`armed`/`evolution_apply` are receipt-time,\nnot bay-declaration-time, concepts.",
+      "oneOf": [
+        {
+          "const": "read",
+          "description": "Read-only: the bay's surface may observe lattice state but never mutate it.",
+          "type": "string"
+        },
+        {
+          "const": "local_write",
+          "description": "Local writes only (e.g. repo edits, capsule curation) — no process control.",
+          "type": "string"
+        },
+        {
+          "const": "process_control",
+          "description": "Full process control within the bay's own permission bound (dispatch, seat, arm).",
+          "type": "string"
+        }
+      ]
+    },
+    "WorkSlot": {
+      "description": "The three deterministic work-area slots every bay carries, in addition to the universal\n`side` (Navigator) and `glass` (telemetry rail) slots that are not loom-seat-bindable —\n`CODEBASE_DEPLOYMENT_FRAMEWORK_LL20260705.md` §5 Taxonomy: \"Slot (`side` · `left` ·\n`topright` · `botright` · `glass`)\". Loom seats bind only to these three.",
+      "oneOf": [
+        {
+          "const": "left",
+          "description": "The operator/loom seat, ~50% of the bay (`TAB_TOPOLOGY_AND_GLASS.md` §1).",
+          "type": "string"
+        },
+        {
+          "const": "topright",
+          "description": "The monitor pane, top half of the right work column.",
+          "type": "string"
+        },
+        {
+          "const": "botright",
+          "description": "The shell/test pane, bottom half of the right work column.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "A single bay manifest — `bays/<name>.toml` — `TAB_TOPOLOGY_AND_GLASS.md` §1.",
+  "properties": {
+    "alarm_budget": {
+      "description": "Per-bay standing-alarm budget (ISA-18.2 alert-flooding guidance recommends `<= 6`).",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "comms": {
+      "$ref": "#/$defs/CommsSection",
+      "description": "The comms-ladder declaration."
+    },
+    "glass": {
+      "$ref": "#/$defs/GlassSection",
+      "description": "The Glass rail module declaration."
+    },
+    "id": {
+      "description": "Bay identifier; MUST equal the manifest file's stem (`bays/<id>.toml`).",
+      "type": "string"
+    },
+    "layout": {
+      "description": "Optional KDL layout fragment reference (`layouts/bays/<id>.kdl`). Layout fragments land\nat P1 (T1.5 `gold-11.kdl` bring-up), so this is `None` for every P0 gold bay.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "looms": {
+      "description": "The three deterministic work-area seat declarations (left/topright/botright).",
+      "items": {
+        "$ref": "#/$defs/LoomSeat"
+      },
+      "type": "array"
+    },
+    "permission_envelope": {
+      "$ref": "#/$defs/PermissionEnvelope",
+      "description": "The fail-closed permission bound for this bay's surface."
+    },
+    "purpose": {
+      "description": "One-line statement of what the bay is for.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "id",
+    "purpose",
+    "permission_envelope",
+    "looms",
+    "glass",
+    "comms",
+    "alarm_budget"
+  ],
+  "title": "BayManifest",
+  "type": "object"
+}

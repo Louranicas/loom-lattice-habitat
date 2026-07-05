@@ -7,6 +7,14 @@ rust-version.workspace = true
 description = "LoomLattice Habitat: ll-gate (build phase P0-P1)"
 publish = false
 
+[lib]
+name = "ll_gate"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ll-gate-scan"
+path = "src/bin/scan.rs"
+
 [dependencies]
 
 [lints]
