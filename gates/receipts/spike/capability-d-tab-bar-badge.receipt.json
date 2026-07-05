@@ -1,0 +1,20 @@
+{
+  "schema": "fable.receipt.v1",
+  "id": "GATE-LL-SPIKE-d",
+  "ts": "2026-07-05T20:11:33Z",
+  "actor": "conductor-S1009359",
+  "action": "tab-bar-badge-inject",
+  "permission_class": "process_control",
+  "verdict": "pass",
+  "evidence": [
+    {
+      "kind": "tab_update",
+      "value": "badge_observed=true"
+    }
+  ],
+  "spike": {
+    "capability": "d-tab-bar-badge",
+    "gate": "GATE-LL-SPIKE",
+    "downgrade_authorized": false
+  }
+}

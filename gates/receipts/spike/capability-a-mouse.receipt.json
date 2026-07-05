@@ -1,0 +1,20 @@
+{
+  "schema": "fable.receipt.v1",
+  "id": "GATE-LL-SPIKE-a",
+  "ts": "2026-07-05T20:11:33Z",
+  "actor": "conductor-S1009359",
+  "action": "mouse-subscribe",
+  "permission_class": "read",
+  "verdict": "pass",
+  "evidence": [
+    {
+      "kind": "run_command_result",
+      "value": "events_seen=1436"
+    }
+  ],
+  "spike": {
+    "capability": "a-mouse",
+    "gate": "GATE-LL-SPIKE",
+    "downgrade_authorized": false
+  }
+}

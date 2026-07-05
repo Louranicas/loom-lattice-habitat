@@ -1,0 +1,22 @@
+{
+  "schema": "fable.receipt.v1",
+  "id": "GATE-LL-SPIKE-b",
+  "ts": "2026-07-05T20:11:33Z",
+  "actor": "conductor-S1009359",
+  "action": "plugin-focus-tab-switch",
+  "permission_class": "process_control",
+  "verdict": "blocked",
+  "evidence": [
+    {
+      "kind": "tab_update",
+      "value": "switch_observed=false attempts=4 tab_after=null"
+    }
+  ],
+  "spike": {
+    "capability": "b-focus-tab-switch",
+    "gate": "GATE-LL-SPIKE",
+    "downgrade_authorized": true,
+    "downgrade_reason": "plugin-initiated focus/tab-switch not honored by zellij-tile 0.43.1/0.44.3 (4 attempts, no TabUpdate)",
+    "keyboard_fallback": "Alt+number / palette keybindings for tab switching"
+  }
+}

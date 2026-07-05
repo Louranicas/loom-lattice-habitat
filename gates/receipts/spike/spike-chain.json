@@ -1,0 +1,92 @@
+[
+  {
+    "schema": "fable.receipt.v1",
+    "id": "GATE-LL-SPIKE-a",
+    "ts": "2026-07-05T20:11:33Z",
+    "actor": "conductor-S1009359",
+    "action": "mouse-subscribe",
+    "permission_class": "read",
+    "verdict": "pass",
+    "evidence": [
+      {
+        "kind": "run_command_result",
+        "value": "events_seen=1436"
+      }
+    ],
+    "hash_prev": "GENESIS",
+    "hash_self": "b69e9c87b4338afcda5162a7e0a7e9bcca7a35cc03ac4c675af93843fcf3b761",
+    "spike": {
+      "capability": "a-mouse",
+      "gate": "GATE-LL-SPIKE",
+      "downgrade_authorized": false
+    }
+  },
+  {
+    "schema": "fable.receipt.v1",
+    "id": "GATE-LL-SPIKE-b",
+    "ts": "2026-07-05T20:11:33Z",
+    "actor": "conductor-S1009359",
+    "action": "plugin-focus-tab-switch",
+    "permission_class": "process_control",
+    "verdict": "blocked",
+    "evidence": [
+      {
+        "kind": "tab_update",
+        "value": "switch_observed=false attempts=4 tab_after=null"
+      }
+    ],
+    "hash_prev": "b69e9c87b4338afcda5162a7e0a7e9bcca7a35cc03ac4c675af93843fcf3b761",
+    "hash_self": "f214e37b81fd96420f33c06dca0cb800ab08993e7c6201929bbc0534b89f07a6",
+    "spike": {
+      "capability": "b-focus-tab-switch",
+      "gate": "GATE-LL-SPIKE",
+      "downgrade_authorized": true,
+      "downgrade_reason": "plugin-initiated focus/tab-switch not honored by zellij-tile 0.43.1/0.44.3 (4 attempts, no TabUpdate)",
+      "keyboard_fallback": "Alt+number / palette keybindings for tab switching"
+    }
+  },
+  {
+    "schema": "fable.receipt.v1",
+    "id": "GATE-LL-SPIKE-c",
+    "ts": "2026-07-05T20:11:33Z",
+    "actor": "conductor-S1009359",
+    "action": "plugin-daemon-run-command",
+    "permission_class": "process_control",
+    "verdict": "pass",
+    "evidence": [
+      {
+        "kind": "run_command_result",
+        "value": "round_trip_ok=true"
+      }
+    ],
+    "hash_prev": "f214e37b81fd96420f33c06dca0cb800ab08993e7c6201929bbc0534b89f07a6",
+    "hash_self": "057c514504c47996b9c39b8394c6489e6b844cfdeefc64d40347fff6c91d18bd",
+    "spike": {
+      "capability": "c-daemon-channel",
+      "gate": "GATE-LL-SPIKE",
+      "downgrade_authorized": false
+    }
+  },
+  {
+    "schema": "fable.receipt.v1",
+    "id": "GATE-LL-SPIKE-d",
+    "ts": "2026-07-05T20:11:33Z",
+    "actor": "conductor-S1009359",
+    "action": "tab-bar-badge-inject",
+    "permission_class": "process_control",
+    "verdict": "pass",
+    "evidence": [
+      {
+        "kind": "tab_update",
+        "value": "badge_observed=true"
+      }
+    ],
+    "hash_prev": "057c514504c47996b9c39b8394c6489e6b844cfdeefc64d40347fff6c91d18bd",
+    "hash_self": "4e29368ceb2eb111a83941b238e68c591c2f3c0ff831441bc7ea23ed03c41721",
+    "spike": {
+      "capability": "d-tab-bar-badge",
+      "gate": "GATE-LL-SPIKE",
+      "downgrade_authorized": false
+    }
+  }
+]
