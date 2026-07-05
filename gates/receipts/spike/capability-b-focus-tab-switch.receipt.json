@@ -1,0 +1,22 @@
+{
+  "schema": "fable.receipt.v1",
+  "id": "spike-live-b-focus-tab-switch",
+  "ts": "2026-07-05T19:31:39Z",
+  "actor": "scripts/spike-capabilities.sh",
+  "action": "live probe b-focus-tab-switch",
+  "permission_class": "read",
+  "verdict": "blocked",
+  "evidence": [
+    {
+      "kind": "tab_update",
+      "value": "switch_observed="
+    }
+  ],
+  "spike": {
+    "capability": "b-focus-tab-switch",
+    "gate": "GATE-LL-SPIKE",
+    "downgrade_authorized": true,
+    "downgrade_reason": "no TabUpdate reflecting the triggered switch was observed in time",
+    "keyboard_fallback": "use Alt+number / palette keybindings for tab switching"
+  }
+}

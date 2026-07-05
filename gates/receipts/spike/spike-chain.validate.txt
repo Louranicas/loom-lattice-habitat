@@ -1,0 +1,1 @@
+GATE-LL-SPIKE: PASS-DOWNGRADED (4 of 4 capabilities used an authorized keyboard-only downgrade)

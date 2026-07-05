@@ -1,0 +1,22 @@
+{
+  "schema": "fable.receipt.v1",
+  "id": "spike-live-c-daemon-channel",
+  "ts": "2026-07-05T19:31:39Z",
+  "actor": "scripts/spike-capabilities.sh",
+  "action": "live probe c-daemon-channel",
+  "permission_class": "read",
+  "verdict": "blocked",
+  "evidence": [
+    {
+      "kind": "run_command_result",
+      "value": "round_trip_ok="
+    }
+  ],
+  "spike": {
+    "capability": "c-daemon-channel",
+    "gate": "GATE-LL-SPIKE",
+    "downgrade_authorized": true,
+    "downgrade_reason": "run_command round trip to the host daemon binary did not complete",
+    "keyboard_fallback": "manual host command execution via a terminal pane (no automated daemon channel)"
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "schema": "fable.receipt.v1",
+  "id": "spike-live-a-mouse",
+  "ts": "2026-07-05T19:31:39Z",
+  "actor": "scripts/spike-capabilities.sh",
+  "action": "live probe a-mouse",
+  "permission_class": "read",
+  "verdict": "blocked",
+  "evidence": [
+    {
+      "kind": "run_command_result",
+      "value": "events_seen="
+    }
+  ],
+  "spike": {
+    "capability": "a-mouse",
+    "gate": "GATE-LL-SPIKE",
+    "downgrade_authorized": true,
+    "downgrade_reason": "no Mouse events were delivered to the plugin in this terminal/session",
+    "keyboard_fallback": "use keyboard-only pane/tab navigation exclusively; mouse telemetry unavailable"
+  }
+}

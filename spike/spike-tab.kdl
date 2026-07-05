@@ -1,0 +1,9 @@
+layout {
+    tab name="spike-tab" {
+        pane {
+            plugin location="file:/home/louranicas/claude-code-workspace/loom-lattice-habitat/spike/target/wasm32-wasip1/release/ll_spike_plugin.wasm" {
+                daemon_bin "/home/louranicas/claude-code-workspace/loom-lattice-habitat/spike/target/release/ll-spike-receipt"
+            }
+        }
+    }
+}

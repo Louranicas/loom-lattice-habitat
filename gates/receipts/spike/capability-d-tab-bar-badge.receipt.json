@@ -1,0 +1,22 @@
+{
+  "schema": "fable.receipt.v1",
+  "id": "spike-live-d-tab-bar-badge",
+  "ts": "2026-07-05T19:31:39Z",
+  "actor": "scripts/spike-capabilities.sh",
+  "action": "live probe d-tab-bar-badge",
+  "permission_class": "read",
+  "verdict": "blocked",
+  "evidence": [
+    {
+      "kind": "tab_update",
+      "value": "badge_observed="
+    }
+  ],
+  "spike": {
+    "capability": "d-tab-bar-badge",
+    "gate": "GATE-LL-SPIKE",
+    "downgrade_authorized": true,
+    "downgrade_reason": "rename_tab badge marker was not observed in a subsequent TabUpdate",
+    "keyboard_fallback": "prefix tab names manually via rename-tab; no live plugin-driven badge"
+  }
+}

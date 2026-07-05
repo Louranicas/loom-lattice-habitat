@@ -413,31 +413,47 @@ run_live() {
   export ZELLIJ=1
 
   echo "loading spike plugin (floating pane): $PLUGIN_WASM"
-  zellij plugin --floating --configuration "daemon_bin=$RECEIPT_BIN" -- "file:$PLUGIN_WASM"
+  # CONDUCTOR AMENDMENT (S1009359 first live run): explicit --session on every
+  # zellij invocation — the env-faked ZELLIJ/ZELLIJ_SESSION_NAME pattern
+  # silently missed the target session from an outside-session shell.
+  zellij --session "$SESSION_NAME" plugin --floating --configuration "daemon_bin=$RECEIPT_BIN" -- "file:$PLUGIN_WASM"
   if [[ $? -ne 0 ]]; then
     echo "FAILED to load spike plugin into '$SESSION_NAME'" >&2
     return 1
   fi
 
-  # A single, short, one-shot wait for the plugin's async load()/permission
-  # round trip — not a retry/poll loop, so it does not mask a genuinely
-  # unresponsive plugin (the subsequent status probe below still reports
-  # honestly either way).
-  sleep 2
+  # CONDUCTOR AMENDMENT: bounded READINESS poll (10 x 3s) replaces the one-shot
+  # sleep — a cold wasm32 load + permission round trip exceeds 2s. Readiness
+  # (plugin answers cmd=status with real JSON) is distinct from capability
+  # truth, so this poll cannot mask a missing capability; if the plugin never
+  # becomes ready we fail closed rather than minting downgrades from silence.
+  # Broadcast pipes reach every listening plugin, so responses are filtered to
+  # the spike plugin's JSON object (other plugins ack with bare "ok").
+  local ready="" attempt raw
+  for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 3
+    raw="$(zellij --session "$SESSION_NAME" pipe --name spike --args cmd=status -- "" 2>/dev/null)"
+    case "$raw" in *a_mouse*) ready="$attempt"; break;; esac
+  done
+  if [[ -z "$ready" ]]; then
+    echo "FAILED: spike plugin never became ready (10x3s poll; last response: ${raw:0:120})" >&2
+    return 1
+  fi
+  echo "plugin ready after ${ready}x3s poll"
 
   echo "triggering (b) focus/tab-switch probe"
-  zellij pipe --name spike --args cmd=trigger-focus-tab-switch -- "" >/dev/null 2>&1
+  zellij --session "$SESSION_NAME" pipe --name spike --args cmd=trigger-focus-tab-switch -- "" >/dev/null 2>&1
   sleep 1
   echo "triggering (d) tab-bar badge probe"
-  zellij pipe --name spike --args cmd=trigger-badge -- "" >/dev/null 2>&1
+  zellij --session "$SESSION_NAME" pipe --name spike --args cmd=trigger-badge -- "" >/dev/null 2>&1
   sleep 1
   echo "triggering (c) daemon-channel probe"
-  zellij pipe --name spike --args cmd=trigger-daemon-channel -- "" >/dev/null 2>&1
+  zellij --session "$SESSION_NAME" pipe --name spike --args cmd=trigger-daemon-channel -- "" >/dev/null 2>&1
   sleep 2
 
   echo "reading back plugin status (mouse events accumulate passively via (a) subscription)"
   local status_json
-  status_json="$(zellij pipe --name spike --args cmd=status -- "" 2>&1)"
+  status_json="$(zellij --session "$SESSION_NAME" pipe --name spike --args cmd=status -- "" 2>&1 | /usr/bin/grep -o '{.*}')"
   local status_rc=$?
   printf '%s\n' "$status_json" > "$RECEIPTS_DIR/live-status-snapshot.json"
   if [[ $status_rc -ne 0 || -z "$status_json" ]]; then
