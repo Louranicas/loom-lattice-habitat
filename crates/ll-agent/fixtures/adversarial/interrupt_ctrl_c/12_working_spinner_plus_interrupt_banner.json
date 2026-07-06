@@ -1,0 +1,6 @@
+{
+  "osc_title": null,
+  "prompt_box_body": [],
+  "bottom_non_empty_lines": ["^C received, stopping..."],
+  "spinner_text": "Reasoning (2s)"
+}

@@ -1,0 +1,125 @@
+{
+  "schema": "fable.receipt.v1",
+  "id": "GATE-LL-3-0001",
+  "ts": "2026-07-06T14:01:12Z",
+  "actor": "claude-agent-orchestrator (conductor, S1009361 zero-touch) · lease.ll.p3",
+  "action": "GATE-LL-3:agent-assimilation-attention-seal",
+  "permission_class": "read",
+  "verdict": "pass",
+  "gate": "GATE-LL-3",
+  "phase": "P3",
+  "evidence": [
+    {
+      "kind": "validation_cmd",
+      "value": "RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=./target cargo test --workspace"
+    },
+    {
+      "kind": "tests_passed",
+      "value": "3862"
+    },
+    {
+      "kind": "tests_failed",
+      "value": "0"
+    },
+    {
+      "kind": "tests_ignored",
+      "value": "2 (live-lane)"
+    },
+    {
+      "kind": "clippy",
+      "value": "--all-targets -D warnings + pedantic clean (exit 0)"
+    },
+    {
+      "kind": "gate_stack",
+      "value": "PASS (exit 0; autolock schema DEGRADED = P0/F6 scope, not P3)"
+    },
+    {
+      "kind": "G6_clean_room",
+      "value": "herdr grep = disclaimers + public-behavior citations only, zero code derivation"
+    },
+    {
+      "kind": "HEAD_pin",
+      "value": "e197711218fad79c014064abb89fc07293e71d19 (no P3 commit during build)"
+    },
+    {
+      "kind": "T3.1_manifests",
+      "value": "detection-manifest engine + 4 clean-room manifests (claude-code/codex/pi/opencode); bounded parse+scan (MAX_MANIFEST_BYTES/RULES/MATCHERS/SCAN)"
+    },
+    {
+      "kind": "T3.2_authority",
+      "value": "fenced-config installer; atomic create_new+rename (TOCTOU-closed); byte-exact uninstall; ensure_not_symlink fail-closed 3-arm"
+    },
+    {
+      "kind": "T3.3_attention_ledger",
+      "value": "pane->bay->lattice rollup property-tested; silence-without-receipt compile-impossible"
+    },
+    {
+      "kind": "T3.4_adversarial",
+      "value": "zero-unsafe-input law: 0 sends across 60 hostile fixtures; unknown=>blocked strict"
+    },
+    {
+      "kind": "T3.5_waits",
+      "value": "event-driven (Condvar, no busy-poll); timeout receipted; CLI-socket json parity"
+    },
+    {
+      "kind": "T3.6_reception_GATE-LL-RECEPTION",
+      "value": "lattice://reception read-only afferent + interaction_ledger; hermetic lane; MVP-blocking = TBC-at-T0.0 (Luke C3, NOT self-ratified)"
+    },
+    {
+      "kind": "T3.7_attention_budget",
+      "value": "load budget + saturation alarm (66-flood) + silence-debt audit + aged-hand escalation"
+    },
+    {
+      "kind": "actuation_split",
+      "value": "conductor ruling seq 3036: actuation_send_permitted (Hook-required) sole actuation gate; is_send_permitted classification-grade-only"
+    },
+    {
+      "kind": "BUILD_wf",
+      "value": "wf_50bebe43-038 (12 agents; T3.1 fiber API-died but landed, assembly-covered)"
+    },
+    {
+      "kind": "in_workflow_judges",
+      "value": "forge-tester 93 · agent-claim-verifier 0.98 · security same-family 92 (HONEST-DEGRADED)"
+    },
+    {
+      "kind": "PULSE",
+      "value": "ARCHISTRATOR wf_afb8c21a-709: 4/5 lanes PASS + morph honest-null; 2/2 judges pass; not-collapse; WFE2 #36-40; route.decision seq 3037"
+    },
+    {
+      "kind": "JUDGE_cross_family",
+      "value": "live cross-family SHO (headless Pi/GPT) FAIL/54/BLOCK -> remediated (2 HIGH TOCTOU + 2 MED + 2 LOW + 1 INFO) -> RE-JUDGE PASS/90; follow-on LOW (GateError Display echo) also closed"
+    },
+    {
+      "kind": "risk_register",
+      "value": "OPEN-MEDIUM read-side symlink race (Phase-2 openat/O_NOFOLLOW, std-only/no-libc deferral, P2 precedent) · INFO adversarial swallow (fail-closed to Unknown) · MED no cargo-deny gate (P2 carryover)"
+    }
+  ],
+  "links": [
+    {
+      "kind": "design",
+      "value": "DESIGN_P3.md"
+    },
+    {
+      "kind": "verdict",
+      "value": "state/loomlattice/sho-p3-verdict.md (FAIL/54)"
+    },
+    {
+      "kind": "reverdict",
+      "value": "sho-p3-reverdict.md (PASS/90)"
+    },
+    {
+      "kind": "pulse",
+      "value": "wf_afb8c21a-709 (archistrator P3 pulse)"
+    },
+    {
+      "kind": "build_wf",
+      "value": "wf_50bebe43-038"
+    },
+    {
+      "kind": "ledger",
+      "value": "state/loomlattice/campaign-ledger.md"
+    }
+  ],
+  "hash_prev": "4534022dbaafc96f4b9fed40a3ff2e9c28c0d348d3d8b59a5af9546a08c6bec4",
+  "hash_self": "4574ec16fc13a49c5e6935468995d2fbd4b0fcf4a68e46bcb914131ce8475410"
+}

@@ -4,6 +4,11 @@
 //! T2.3 IMPLEMENTS (real Socket API v1 methods, `ll_daemon::api`):
 //! [`loom`], [`pane`], [`bay`], [`wait`], [`dispatch`], [`events`].
 //!
+//! T3.5 ADDS: [`readback`] (`readback.subscribe`/`readback.dump`) plus new
+//! `wait.pane`/`wait.output` verbs inside the existing [`wait`] module (both
+//! genuine server-side, event-driven blocking waits — see [`wait`]'s own
+//! module docs).
+//!
 //! B4 STUBS (frozen leaf list — B4 fills exactly one module's body without
 //! touching this file, `bin/lattice.rs`, `lib.rs`, or any `Cargo.toml`; see
 //! `CODEBASE_DEPLOYMENT_FRAMEWORK_LL20260705.md` §8's `receipt`/`agent`/
@@ -18,6 +23,7 @@ pub mod dispatch;
 pub mod events;
 pub mod loom;
 pub mod pane;
+pub mod readback;
 pub mod receipt;
 pub mod skill;
 pub mod wait;
@@ -119,6 +125,24 @@ mod tests {
             until: "seated".to_string(),
             timeout_ms: None,
             poll_interval_ms: 200,
+        };
+        let _ = crate::cmd::wait::WaitAction::Pane {
+            pane_id: "x".to_string(),
+            until: "working".to_string(),
+            timeout_ms: 1_000,
+            actor: "tester".to_string(),
+            ts: "2026-07-06T00:00:00Z".to_string(),
+        };
+        let _ = crate::cmd::wait::WaitAction::Output {
+            pane_id: "x".to_string(),
+            contains: "done".to_string(),
+            timeout_ms: 1_000,
+            actor: "tester".to_string(),
+            ts: "2026-07-06T00:00:00Z".to_string(),
+        };
+        let _ = crate::cmd::readback::ReadbackAction::Subscribe {
+            capture_id: "cap-1".to_string(),
+            topic: "lattice://spine".to_string(),
         };
         let _ = crate::cmd::dispatch::DispatchAction::Status;
         let _ = crate::cmd::events::EventsAction::Subscribe { topics: vec![] };

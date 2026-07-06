@@ -1,0 +1,6 @@
+{
+  "osc_title": null,
+  "prompt_box_body": [],
+  "bottom_non_empty_lines": ["Command: rm -rf build/", "Allow command? (y/n)"],
+  "spinner_text": null
+}

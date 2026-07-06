@@ -1,0 +1,12 @@
+{
+  "osc_title": "✳ claude",
+  "prompt_box_body": [],
+  "bottom_non_empty_lines": [
+    "Bash command: apply patch to src/lib.rs",
+    "Do you want to proceed?",
+    "❯ 1. Yes",
+    "  2. Yes, and don't ask again",
+    "  3. No"
+  ],
+  "spinner_text": null
+}

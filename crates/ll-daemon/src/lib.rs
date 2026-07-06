@@ -28,6 +28,14 @@
 //!   `/api/health`, RM TSV, generic `/health`), honest-degraded classification.
 //! - [`publisher`] — the emit-only [`publisher::TerminalSubstrate`] trait +
 //!   its Zellij-pipe implementation.
+//! - [`readback`] — T3.5: named topic captures (`readback.subscribe`/
+//!   `readback.dump`) fed by [`api::ApiState::publish_and_notify`]; a dump
+//!   mints a `"readback.seal"` receipt whose evidence is what a downstream
+//!   seal check consumes.
+//! - [`waits`] — T3.5: event-driven server-side blocking waits
+//!   (`wait.pane`/`wait.output`) over a shared `Condvar`/`Mutex` pair —
+//!   never a busy-poll; a timed-out wait mints an honest `"wait.timeout"`
+//!   receipt rather than swallowing the outcome as an error.
 //! - [`socket`] — the UDS protocol door: bind/permissions/stale-socket
 //!   recovery + newline-delimited `ll-protocol` envelope/response framing.
 //! - [`session_guard`] — the forbidden-session-name guard every
@@ -63,10 +71,12 @@ pub mod mirror;
 pub mod mvp;
 pub mod probes;
 pub mod publisher;
+pub mod readback;
 pub mod runtime;
 pub mod session_guard;
 pub mod socket;
 pub mod topics;
+pub mod waits;
 
 #[cfg(test)]
 mod tests {

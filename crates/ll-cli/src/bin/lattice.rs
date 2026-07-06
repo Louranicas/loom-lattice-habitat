@@ -5,11 +5,14 @@
 //! tree — `loom`/`pane`/`bay list|get`/`wait`/`dispatch`/`events` dispatch
 //! over a `lattice.sock` connection (see [`ll_cli::client`]); global
 //! `--json` prints an exact protocol mirror of the daemon's response (see
-//! [`ll_cli::output`]). `receipt`/`agent`/`skill`/`daemon` are honest B4
-//! stubs (see [`ll_cli::cmd`]'s module docs for the collision-prevention
-//! contract). The remaining CLI surface (sessions, layouts, services, ...;
-//! `../loom-lattice/CODEBASE_DEPLOYMENT_FRAMEWORK_LL20260705.md` §8) lands
-//! in later phases per `crates/ll-cli/PHASE-LANDS.md`.
+//! [`ll_cli::output`]). P3 (T3.5) adds `wait pane|output` (genuine
+//! server-side, event-driven blocking waits — `ll_daemon::waits::WaitLedger`)
+//! and `readback subscribe|dump`. `receipt`/`agent`/`skill`/`daemon` are
+//! honest B4 stubs (see [`ll_cli::cmd`]'s module docs for the
+//! collision-prevention contract). The remaining CLI surface (sessions,
+//! layouts, services, ...; `../loom-lattice/
+//! CODEBASE_DEPLOYMENT_FRAMEWORK_LL20260705.md` §8) lands in later phases
+//! per `crates/ll-cli/PHASE-LANDS.md`.
 #![forbid(unsafe_code)]
 
 use std::path::{Path, PathBuf};
@@ -67,6 +70,12 @@ enum TopCommand {
         /// The `wait` verb to run.
         #[command(subcommand)]
         action: cmd::wait::WaitAction,
+    },
+    /// Readback captures (Socket API v1 `readback.*`, T3.5).
+    Readback {
+        /// The `readback` verb to run.
+        #[command(subcommand)]
+        action: cmd::readback::ReadbackAction,
     },
     /// Dispatch queue (Socket API v1 `dispatch.*`).
     Dispatch {
@@ -145,6 +154,7 @@ fn main() -> ExitCode {
         TopCommand::Loom { action } => with_client(|client| cmd::loom::run(client, json, action)),
         TopCommand::Pane { action } => with_client(|client| cmd::pane::run(client, json, action)),
         TopCommand::Wait { action } => with_client(|client| cmd::wait::run(client, json, action)),
+        TopCommand::Readback { action } => with_client(|client| cmd::readback::run(client, json, action)),
         TopCommand::Dispatch { action } => with_client(|client| cmd::dispatch::run(client, json, action)),
         TopCommand::Events { action } => with_client(|client| cmd::events::run(client, json, action)),
         TopCommand::Receipt { action } => cmd::receipt::run(json, &action),

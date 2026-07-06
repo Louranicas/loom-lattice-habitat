@@ -1,0 +1,94 @@
+# manifests/agents/codex.toml -- CLEAN-ROOM detection manifest (T3.1, G6
+# clean-room law: authored ONLY from Codex CLI's publicly documented
+# terminal-agent conventions -- no Herdr source was read to author this
+# file).
+#
+# Observable shape: a composer/input box with placeholder copy ("Send a
+# message"); a live "Reasoning..."-style status line while a turn is in
+# flight; an explicit command-approval banner before running a shell
+# command ("Allow command? (y/n)" / "requires approval"); and an
+# end-of-turn "Task complete" summary.
+#
+# Same priority order and same-region overlap-resolution pattern as the
+# other three manifests in this corpus: blocked > working > awaiting_input
+# > done > idle.
+
+agent_id = "codex"
+
+# --- blocked: shell-command approval banner ---------------------------------
+
+[[rules]]
+priority = 100
+state = "blocked"
+
+[[rules.matchers]]
+kind = "contains"
+region = "bottom_non_empty_lines"
+value = "Allow command?"
+
+[[rules.matchers]]
+kind = "suffix"
+region = "bottom_non_empty_lines"
+value = "(y/n)"
+
+[[rules]]
+priority = 95
+state = "blocked"
+
+[[rules.matchers]]
+kind = "contains"
+region = "bottom_non_empty_lines"
+value = "requires approval"
+
+# --- working: reasoning/tool-execution in flight ----------------------------
+
+[[rules]]
+priority = 80
+state = "working"
+
+[[rules.matchers]]
+kind = "contains"
+region = "spinner_text"
+value = "Reasoning"
+
+[[rules]]
+priority = 75
+state = "working"
+
+[[rules.matchers]]
+kind = "prefix"
+region = "osc_title"
+value = "● codex"
+
+# --- awaiting_input: a direct clarifying question ---------------------------
+
+[[rules]]
+priority = 60
+state = "awaiting_input"
+
+[[rules.matchers]]
+kind = "suffix"
+region = "bottom_non_empty_lines"
+value = "?"
+
+# --- done: end-of-turn summary -----------------------------------------------
+
+[[rules]]
+priority = 40
+state = "done"
+
+[[rules.matchers]]
+kind = "contains"
+region = "bottom_non_empty_lines"
+value = "Task complete"
+
+# --- idle: composer box showing only its placeholder copy --------------------
+
+[[rules]]
+priority = 10
+state = "idle"
+
+[[rules.matchers]]
+kind = "equals"
+region = "prompt_box_body"
+value = "Send a message"

@@ -8,6 +8,30 @@ description = "LoomLattice Habitat: ll-comms (build phase P3-P4)"
 publish = false
 
 [dependencies]
+# ll-comms boundary (ARCHITECTURE_CRATES.md §1-2): attention ledger, reception
+# afferent surface, attention-load budget. No terminal emulator internals. P3
+# fibers T3.3 (attention), T3.6 (reception), T3.7 (attention_budget).
+# Dependency set pre-registered by the P3 architect (amendment A1) so coder
+# fibers never touch this manifest.
+#
+# ll-core supplies the lattice.receipt.v1 chain the ack/silence receipts (T3.3),
+# GATE-LL-RECEPTION receipts (T3.6), and silence-debt receipts (T3.7) mint into.
+ll-core = { path = "../ll-core" }
+# T3.6 reception rides the ll_protocol::Event / topic-frame wire shapes
+# (a READ, render-purity preserved) — consumed, never forked.
+ll-protocol = { path = "../ll-protocol" }
+serde = { version = "1.0.228", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0.150", default-features = false, features = ["std"] }
+# thiserror-style error enums (house pattern: ll-core/ll-loom).
+thiserror = { version = "2.0.18", default-features = false }
+# attention/inbox/badge/interaction-ledger row schema drift guards
+# (the bay-manifest / protocol schemars-derive pattern).
+schemars = { version = "1.2.1", default-features = false, features = ["derive"] }
+
+[dev-dependencies]
+# T3.3 rollup-law (parent = max children; monotone) + T3.7 aging-escalation /
+# silence-debt property tests (ll-loom proptest feature set).
+proptest = { version = "1.11.0", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

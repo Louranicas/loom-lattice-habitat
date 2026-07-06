@@ -28,9 +28,10 @@
 //! task ran or completed.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
-use ll_core::{BayId, ReceiptChain, SeatId};
+use ll_core::{validate_timestamp, BayId, ReceiptChain, SeatId};
 use ll_loom::{seat as loom_seat, LoomContract, LoomEnvelope, LoomState, Seat, SeatError, SeatPlacement};
 use ll_protocol::{
     BayGetParams, BayGetResult, BayListParams, BayListResult, BaySummary, DispatchDrainParams,
@@ -38,17 +39,22 @@ use ll_protocol::{
     DispatchStatusResult, Envelope, EventsSubscribeParams, EventsSubscribeResult, LoomCreateParams,
     LoomCreateResult, LoomListParams, LoomListResult, LoomSeatParams, LoomSeatResult,
     LoomStateParams, LoomStateResult, LoomSummary, PaneListParams, PaneListResult, PaneRow,
-    ProtocolError, Response, TopicSnapshotRow, WaitLoomParams, WaitLoomResult,
+    ProtocolError, ReadbackDumpParams, ReadbackDumpResult, ReadbackDumpRow, ReadbackSubscribeParams,
+    ReadbackSubscribeResult, Response, TopicSnapshotRow, WaitLoomParams, WaitLoomResult,
+    WaitOutputParams, WaitOutputResult, WaitPaneParams, WaitPaneResult,
     METHOD_BAY_GET, METHOD_BAY_LIST, METHOD_DISPATCH_DRAIN, METHOD_DISPATCH_RUN,
     METHOD_DISPATCH_STATUS, METHOD_EVENTS_SUBSCRIBE, METHOD_LOOM_CREATE, METHOD_LOOM_LIST,
-    METHOD_LOOM_SEAT, METHOD_LOOM_STATE, METHOD_PANE_LIST, METHOD_WAIT_LOOM,
+    METHOD_LOOM_SEAT, METHOD_LOOM_STATE, METHOD_PANE_LIST, METHOD_READBACK_DUMP,
+    METHOD_READBACK_SUBSCRIBE, METHOD_WAIT_LOOM, METHOD_WAIT_OUTPUT, METHOD_WAIT_PANE,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::hub::TopicHub;
-use crate::topics::find_topic;
+use crate::hub::{HubError, TopicHub};
+use crate::readback::{ReadbackError, ReadbackLedger};
+use crate::topics::{find_topic, FrameState};
+use crate::waits::{WaitLedger, WaitPredicate};
 
 /// The `lattice://` topic [`handle_dispatch_run`]/[`handle_dispatch_status`]/
 /// [`handle_dispatch_drain`] read and write.
@@ -105,6 +111,8 @@ pub struct ApiState {
     bays: Mutex<BTreeMap<String, BayRecord>>,
     bay_authority: BayAuthority,
     chain: Mutex<ReceiptChain>,
+    waits: Arc<WaitLedger>,
+    readback: Arc<ReadbackLedger>,
 }
 
 impl Default for ApiState {
@@ -140,6 +148,8 @@ impl ApiState {
                 Ok(chain) => chain,
                 Err(_) => unreachable!("CHECKPOINT_INTERVAL is a fixed non-zero constant"),
             }),
+            waits: Arc::new(WaitLedger::new()),
+            readback: Arc::new(ReadbackLedger::new()),
         }
     }
 
@@ -164,6 +174,39 @@ impl ApiState {
     #[must_use]
     pub fn known_bay_count(&self) -> usize {
         self.bay_authority.len()
+    }
+
+    /// Returns the number of receipts (including any Merkle-checkpoint
+    /// anchors) minted into this instance's shared receipt chain so far.
+    /// Exposed for tests and diagnostics; not part of the wire protocol.
+    #[must_use]
+    pub fn receipt_count(&self) -> usize {
+        self.chain.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    /// Publishes `payload` to `topic` on `hub` (same contract as
+    /// [`TopicHub::publish`]) and then feeds the daemon-wide event seam:
+    /// wakes any [`WaitLedger`] waiters blocked in `wait.pane`/`wait.output`
+    /// (so a server-side wait observes this publish without polling) and,
+    /// if the freshly published frame can be re-read back off `hub`, feeds
+    /// it to [`ReadbackLedger::on_publish`] (so any active capture on
+    /// `topic` accumulates it). Every state-changing publish this dispatch
+    /// table performs should route through this method rather than calling
+    /// `hub.publish` directly, so both seams stay wired without touching
+    /// the B1-sealed [`crate::hub`] module itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HubError`] under the same conditions as [`TopicHub::publish`]
+    /// (an unknown or reserved topic); notifying waiters and feeding the
+    /// readback ledger never fail.
+    pub fn publish_and_notify(&self, hub: &TopicHub, topic: &str, state: FrameState, payload: Value) -> Result<u64, HubError> {
+        let sequence = hub.publish(topic, state, payload)?;
+        self.waits.notify();
+        if let Some(frame) = hub.latest(topic) {
+            self.readback.on_publish(topic, &frame);
+        }
+        Ok(sequence)
     }
 }
 
@@ -444,12 +487,127 @@ fn handle_wait_loom(state: &ApiState, params: &WaitLoomParams) -> Result<WaitLoo
     })
 }
 
+/// Validates the two fields every receipt-minting wire method carries
+/// verbatim onto its minted receipt: `actor` must not be blank, and `ts`
+/// must be a well-formed RFC 3339 UTC timestamp (real-clock fail-safe —
+/// this daemon never fabricates a timestamp on the caller's behalf).
+fn validate_actor_and_ts(actor: &str, ts: &str) -> Result<(), ProtocolError> {
+    if actor.trim().is_empty() {
+        return Err(ProtocolError::invalid_params("actor must not be blank"));
+    }
+    validate_timestamp(ts).map_err(|err| ProtocolError::invalid_params(format!("invalid ts: {err}")))?;
+    Ok(())
+}
+
+/// Builds a safe [`Instant`] deadline `timeout_ms` milliseconds from now,
+/// saturating (rather than panicking on overflow) for a pathologically
+/// large `timeout_ms`.
+fn deadline_from_timeout_ms(timeout_ms: u64) -> Instant {
+    Instant::now()
+        .checked_add(Duration::from_millis(timeout_ms))
+        .unwrap_or_else(|| Instant::now() + Duration::from_hours(1))
+}
+
+fn handle_wait_pane(state: &ApiState, hub: &TopicHub, params: &WaitPaneParams) -> Result<WaitPaneResult, ProtocolError> {
+    validate_actor_and_ts(&params.actor, &params.ts)?;
+    let predicate = WaitPredicate::PaneState {
+        pane_id: params.pane_id.clone(),
+        until: params.until.clone(),
+    };
+    let deadline = deadline_from_timeout_ms(params.timeout_ms);
+    let outcome = state.waits.wait_until(hub, &predicate, deadline, &state.chain, &params.actor, &params.ts);
+    Ok(WaitPaneResult {
+        pane_id: params.pane_id.clone(),
+        reached: outcome.reached,
+        timed_out: outcome.timed_out,
+        receipt_id: outcome.receipt_id,
+    })
+}
+
+fn handle_wait_output(state: &ApiState, hub: &TopicHub, params: &WaitOutputParams) -> Result<WaitOutputResult, ProtocolError> {
+    validate_actor_and_ts(&params.actor, &params.ts)?;
+    let predicate = WaitPredicate::Output {
+        pane_id: params.pane_id.clone(),
+        contains: params.contains.clone(),
+    };
+    let deadline = deadline_from_timeout_ms(params.timeout_ms);
+    let outcome = state.waits.wait_until(hub, &predicate, deadline, &state.chain, &params.actor, &params.ts);
+    Ok(WaitOutputResult {
+        pane_id: params.pane_id.clone(),
+        reached: outcome.reached,
+        timed_out: outcome.timed_out,
+        receipt_id: outcome.receipt_id,
+    })
+}
+
+// ── readback handlers ────────────────────────────────────────────────────
+
+/// Maps a [`ReadbackError`] onto a wire [`ProtocolError`]. `UnknownCapture`
+/// gets its own application code (`8`, following the `loom.seat` family's
+/// `2`..`7` numbering); an unknown/reserved topic is treated the same as
+/// any other malformed-input rejection (`invalid_params`); a receipt-mint
+/// failure is an internal error (the caller's `actor`/`ts` are already
+/// validated by [`validate_actor_and_ts`] before either readback handler
+/// reaches the ledger, so this path is expected to be unreachable in
+/// practice — never silently swallowed if it somehow is).
+fn map_readback_error(err: &ReadbackError) -> ProtocolError {
+    match err {
+        ReadbackError::UnknownTopic(topic) => ProtocolError::invalid_params(format!("unknown topic '{topic}'")),
+        ReadbackError::ReservedTopic(topic) => ProtocolError::invalid_params(format!("topic '{topic}' is reserved")),
+        ReadbackError::UnknownCapture(capture_id) => ProtocolError::new(
+            8,
+            format!("capture '{capture_id}' is not known (call readback.subscribe first)"),
+        ),
+        ReadbackError::Receipt(reason) => ProtocolError::internal(reason.clone()),
+    }
+}
+
+fn handle_readback_subscribe(
+    state: &ApiState,
+    params: &ReadbackSubscribeParams,
+) -> Result<ReadbackSubscribeResult, ProtocolError> {
+    state
+        .readback
+        .subscribe(params.capture_id.clone(), params.topic.clone())
+        .map_err(|err| map_readback_error(&err))?;
+    Ok(ReadbackSubscribeResult {
+        capture_id: params.capture_id.clone(),
+        topic: params.topic.clone(),
+        subscribed: true,
+    })
+}
+
+fn handle_readback_dump(state: &ApiState, params: &ReadbackDumpParams) -> Result<ReadbackDumpResult, ProtocolError> {
+    validate_actor_and_ts(&params.actor, &params.ts)?;
+    let dump = state
+        .readback
+        .dump(&params.capture_id, &state.chain, &params.actor, &params.ts)
+        .map_err(|err| map_readback_error(&err))?;
+    let frames = dump
+        .frames
+        .iter()
+        .map(|frame| ReadbackDumpRow {
+            topic: frame.topic.clone(),
+            sequence: frame.sequence,
+            age_ms: frame.age_ms,
+            state: frame.state.wire_name().to_string(),
+            payload: frame.payload.clone(),
+        })
+        .collect();
+    Ok(ReadbackDumpResult {
+        capture_id: dump.capture_id,
+        topic: dump.topic,
+        frames,
+        receipt_id: dump.receipt_id,
+    })
+}
+
 // ── dispatch handlers ─────────────────────────────────────────────────────
 
-fn handle_dispatch_run(hub: &TopicHub, params: &DispatchRunParams) -> Result<DispatchRunResult, ProtocolError> {
+fn handle_dispatch_run(state: &ApiState, hub: &TopicHub, params: &DispatchRunParams) -> Result<DispatchRunResult, ProtocolError> {
     let payload = json!({"target": params.target, "task": params.task});
-    let sequence = hub
-        .publish(DISPATCH_QUEUE_TOPIC, crate::topics::FrameState::Live, payload)
+    let sequence = state
+        .publish_and_notify(hub, DISPATCH_QUEUE_TOPIC, FrameState::Live, payload)
         .map_err(|err| ProtocolError::internal(err.to_string()))?;
     Ok(DispatchRunResult {
         accepted: true,
@@ -560,9 +718,28 @@ pub fn dispatch(hub: &TopicHub, state: &ApiState, envelope: Envelope) -> Respons
             id,
             parse_params::<WaitLoomParams>(envelope.params).and_then(|params| handle_wait_loom(state, &params)),
         ),
+        METHOD_WAIT_PANE => respond(
+            id,
+            parse_params::<WaitPaneParams>(envelope.params).and_then(|params| handle_wait_pane(state, hub, &params)),
+        ),
+        METHOD_WAIT_OUTPUT => respond(
+            id,
+            parse_params::<WaitOutputParams>(envelope.params)
+                .and_then(|params| handle_wait_output(state, hub, &params)),
+        ),
+        METHOD_READBACK_SUBSCRIBE => respond(
+            id,
+            parse_params::<ReadbackSubscribeParams>(envelope.params)
+                .and_then(|params| handle_readback_subscribe(state, &params)),
+        ),
+        METHOD_READBACK_DUMP => respond(
+            id,
+            parse_params::<ReadbackDumpParams>(envelope.params).and_then(|params| handle_readback_dump(state, &params)),
+        ),
         METHOD_DISPATCH_RUN => respond(
             id,
-            parse_params::<DispatchRunParams>(envelope.params).and_then(|params| handle_dispatch_run(hub, &params)),
+            parse_params::<DispatchRunParams>(envelope.params)
+                .and_then(|params| handle_dispatch_run(state, hub, &params)),
         ),
         METHOD_DISPATCH_STATUS => respond(
             id,
@@ -594,7 +771,8 @@ mod tests {
         Envelope, MessageId, METHOD_BAY_GET, METHOD_BAY_LIST, METHOD_DISPATCH_DRAIN,
         METHOD_DISPATCH_RUN, METHOD_DISPATCH_STATUS, METHOD_EVENTS_SUBSCRIBE, METHOD_LOOM_CREATE,
         METHOD_LOOM_LIST, METHOD_LOOM_SEAT, METHOD_LOOM_STATE, METHOD_PANE_LIST,
-        METHOD_RECEIPT_LIST, METHOD_WAIT_LOOM,
+        METHOD_READBACK_DUMP, METHOD_READBACK_SUBSCRIBE, METHOD_RECEIPT_LIST, METHOD_WAIT_LOOM,
+        METHOD_WAIT_OUTPUT, METHOD_WAIT_PANE,
     };
 
     fn hub() -> ConcreteHub {
@@ -1350,5 +1528,327 @@ mod tests {
         assert_eq!(result["subscribed"], json!(["lattice://spine"]));
         let unknown = result["unknown"].as_array().unwrap();
         assert_eq!(unknown.len(), 2);
+    }
+
+    // ---- publish_and_notify / receipt_count --------------------------------
+
+    #[test]
+    fn publish_and_notify_returns_the_sequence_number() {
+        let h = hub();
+        let s = state();
+        let sequence = s
+            .publish_and_notify(&h, "lattice://spine", FrameState::Live, json!({"r": 1}))
+            .expect("valid topic");
+        assert_eq!(sequence, 1);
+    }
+
+    #[test]
+    fn publish_and_notify_rejects_an_unknown_topic() {
+        let s = state();
+        let err = s
+            .publish_and_notify(&hub(), "lattice://bogus", FrameState::Live, json!(null))
+            .expect_err("must fail");
+        assert_eq!(err, crate::hub::HubError::UnknownTopic("lattice://bogus".to_string()));
+    }
+
+    #[test]
+    fn publish_and_notify_wakes_a_blocked_wait_pane_call() {
+        use std::sync::Arc;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let h = hub();
+        let s = Arc::new(state());
+        let waiter_hub = h.clone();
+        let waiter_state = Arc::clone(&s);
+        let handle = thread::spawn(move || {
+            let started = Instant::now();
+            let response = call(
+                &waiter_hub,
+                &waiter_state,
+                METHOD_WAIT_PANE,
+                json!({
+                    "pane_id": "pane-notify",
+                    "until": "seated",
+                    "timeout_ms": 10_000,
+                    "actor": "tester",
+                    "ts": "2026-07-06T00:00:00Z",
+                }),
+            );
+            (response, started.elapsed())
+        });
+        thread::sleep(Duration::from_millis(50));
+        s.publish_and_notify(
+            &h,
+            "lattice://fleet/seats",
+            FrameState::Live,
+            json!([{"pane_id": "pane-notify", "state": "seated"}]),
+        )
+        .expect("valid topic");
+        let (response, elapsed) = handle.join().expect("waiter thread does not panic");
+        assert_eq!(response.outcome.result().unwrap()["reached"], true);
+        assert!(elapsed < Duration::from_secs(2), "notify should wake the waiter promptly: {elapsed:?}");
+    }
+
+    #[test]
+    fn receipt_count_starts_at_zero() {
+        assert_eq!(state().receipt_count(), 0);
+    }
+
+    #[test]
+    fn receipt_count_grows_after_a_wait_pane_timeout() {
+        let h = hub();
+        let s = state();
+        let _ = call(
+            &h,
+            &s,
+            METHOD_WAIT_PANE,
+            json!({"pane_id": "pane-x", "until": "seated", "timeout_ms": 10, "actor": "tester", "ts": "2026-07-06T00:00:00Z"}),
+        );
+        assert_eq!(s.receipt_count(), 1);
+    }
+
+    // ---- wait.pane ----------------------------------------------------------
+
+    #[test]
+    fn wait_pane_reaches_immediately_when_the_state_already_matches() {
+        let h = hub();
+        let s = state();
+        h.publish("lattice://fleet/seats", FrameState::Live, json!([{"pane_id": "pane-1", "state": "working"}]))
+            .expect("valid topic");
+        let response = call(
+            &h,
+            &s,
+            METHOD_WAIT_PANE,
+            json!({"pane_id": "pane-1", "until": "working", "timeout_ms": 5_000, "actor": "tester", "ts": "2026-07-06T00:00:00Z"}),
+        );
+        assert!(response.is_success());
+        let result = response.outcome.result().unwrap().clone();
+        assert_eq!(result["reached"], true);
+        assert_eq!(result["timed_out"], false);
+        assert!(result["receipt_id"].as_str().unwrap().starts_with("wait-"));
+    }
+
+    #[test]
+    fn wait_pane_times_out_when_the_state_never_matches() {
+        let response = call(
+            &hub(),
+            &state(),
+            METHOD_WAIT_PANE,
+            json!({"pane_id": "pane-ghost", "until": "working", "timeout_ms": 15, "actor": "tester", "ts": "2026-07-06T00:00:00Z"}),
+        );
+        assert!(response.is_success());
+        let result = response.outcome.result().unwrap().clone();
+        assert_eq!(result["reached"], false);
+        assert_eq!(result["timed_out"], true);
+    }
+
+    #[test]
+    fn wait_pane_rejects_a_blank_actor() {
+        let response = call(
+            &hub(),
+            &state(),
+            METHOD_WAIT_PANE,
+            json!({"pane_id": "pane-1", "until": "working", "timeout_ms": 10, "actor": "  ", "ts": "2026-07-06T00:00:00Z"}),
+        );
+        assert!(response.is_failure());
+        assert_eq!(
+            response.outcome.error().map(|e| e.code),
+            Some(ll_protocol::CODE_INVALID_PARAMS)
+        );
+    }
+
+    #[test]
+    fn wait_pane_rejects_an_invalid_ts() {
+        let response = call(
+            &hub(),
+            &state(),
+            METHOD_WAIT_PANE,
+            json!({"pane_id": "pane-1", "until": "working", "timeout_ms": 10, "actor": "tester", "ts": "not-a-timestamp"}),
+        );
+        assert!(response.is_failure());
+        assert_eq!(
+            response.outcome.error().map(|e| e.code),
+            Some(ll_protocol::CODE_INVALID_PARAMS)
+        );
+    }
+
+    #[test]
+    fn wait_pane_rejects_missing_required_fields() {
+        let response = call(&hub(), &state(), METHOD_WAIT_PANE, json!({"pane_id": "pane-1"}));
+        assert!(response.is_failure());
+        assert_eq!(
+            response.outcome.error().map(|e| e.code),
+            Some(ll_protocol::CODE_INVALID_PARAMS)
+        );
+    }
+
+    // ---- wait.output ----------------------------------------------------------
+
+    #[test]
+    fn wait_output_reaches_immediately_when_the_output_contains_the_substring() {
+        let h = hub();
+        let s = state();
+        h.publish(
+            "lattice://fleet/outputs_digest",
+            FrameState::Live,
+            json!([{"pane_id": "pane-2", "line": "build finished successfully"}]),
+        )
+        .expect("valid topic");
+        let response = call(
+            &h,
+            &s,
+            METHOD_WAIT_OUTPUT,
+            json!({"pane_id": "pane-2", "contains": "finished", "timeout_ms": 5_000, "actor": "tester", "ts": "2026-07-06T00:00:00Z"}),
+        );
+        assert!(response.is_success());
+        assert_eq!(response.outcome.result().unwrap()["reached"], true);
+    }
+
+    #[test]
+    fn wait_output_times_out_when_the_substring_never_appears() {
+        let response = call(
+            &hub(),
+            &state(),
+            METHOD_WAIT_OUTPUT,
+            json!({"pane_id": "pane-ghost", "contains": "finished", "timeout_ms": 15, "actor": "tester", "ts": "2026-07-06T00:00:00Z"}),
+        );
+        let result = response.outcome.result().unwrap().clone();
+        assert_eq!(result["reached"], false);
+        assert_eq!(result["timed_out"], true);
+        assert!(result["receipt_id"].as_str().unwrap().starts_with("wait-"));
+    }
+
+    #[test]
+    fn wait_output_mints_a_receipt_visible_via_receipt_count() {
+        let h = hub();
+        let s = state();
+        let _ = call(
+            &h,
+            &s,
+            METHOD_WAIT_OUTPUT,
+            json!({"pane_id": "pane-3", "contains": "x", "timeout_ms": 10, "actor": "tester", "ts": "2026-07-06T00:00:00Z"}),
+        );
+        assert_eq!(s.receipt_count(), 1);
+    }
+
+    // ---- readback.subscribe / readback.dump ------------------------------
+
+    #[test]
+    fn readback_subscribe_accepts_a_known_topic() {
+        let response = call(
+            &hub(),
+            &state(),
+            METHOD_READBACK_SUBSCRIBE,
+            json!({"capture_id": "cap-1", "topic": "lattice://spine"}),
+        );
+        assert!(response.is_success());
+        let result = response.outcome.result().unwrap().clone();
+        assert_eq!(result["subscribed"], true);
+        assert_eq!(result["capture_id"], "cap-1");
+    }
+
+    #[test]
+    fn readback_subscribe_rejects_an_unknown_topic() {
+        let response = call(
+            &hub(),
+            &state(),
+            METHOD_READBACK_SUBSCRIBE,
+            json!({"capture_id": "cap-1", "topic": "lattice://bogus"}),
+        );
+        assert!(response.is_failure());
+        assert_eq!(
+            response.outcome.error().map(|e| e.code),
+            Some(ll_protocol::CODE_INVALID_PARAMS)
+        );
+    }
+
+    #[test]
+    fn readback_subscribe_rejects_a_reserved_topic() {
+        let response = call(
+            &hub(),
+            &state(),
+            METHOD_READBACK_SUBSCRIBE,
+            json!({"capture_id": "cap-1", "topic": "lattice://reception"}),
+        );
+        assert!(response.is_failure());
+    }
+
+    #[test]
+    fn readback_dump_rejects_an_unknown_capture() {
+        let response = call(
+            &hub(),
+            &state(),
+            METHOD_READBACK_DUMP,
+            json!({"capture_id": "cap-ghost", "actor": "tester", "ts": "2026-07-06T00:00:00Z"}),
+        );
+        assert!(response.is_failure());
+        assert_eq!(response.outcome.error().unwrap().code, 8);
+    }
+
+    #[test]
+    fn readback_dump_rejects_an_invalid_ts() {
+        let h = hub();
+        let s = state();
+        let _ = call(&h, &s, METHOD_READBACK_SUBSCRIBE, json!({"capture_id": "cap-1", "topic": "lattice://spine"}));
+        let response = call(
+            &h,
+            &s,
+            METHOD_READBACK_DUMP,
+            json!({"capture_id": "cap-1", "actor": "tester", "ts": "not-a-timestamp"}),
+        );
+        assert!(response.is_failure());
+        assert_eq!(
+            response.outcome.error().map(|e| e.code),
+            Some(ll_protocol::CODE_INVALID_PARAMS)
+        );
+    }
+
+    #[test]
+    fn readback_subscribe_then_publish_via_dispatch_run_then_dump_round_trips() {
+        // dispatch.run publishes onto the shared DISPATCH_QUEUE_TOPIC via
+        // `ApiState::publish_and_notify` -- proving the wiring end-to-end:
+        // a capture subscribed to that same topic sees the frame without
+        // ever polling the hub itself.
+        let h = hub();
+        let s = state();
+        let _ = call(
+            &h,
+            &s,
+            METHOD_READBACK_SUBSCRIBE,
+            json!({"capture_id": "cap-dispatch", "topic": "lattice://command/dispatch_queue"}),
+        );
+        let _ = call(&h, &s, METHOD_DISPATCH_RUN, json!({"target": "bay:command", "task": "gate"}));
+        let response = call(
+            &h,
+            &s,
+            METHOD_READBACK_DUMP,
+            json!({"capture_id": "cap-dispatch", "actor": "tester", "ts": "2026-07-06T00:00:00Z"}),
+        );
+        assert!(response.is_success());
+        let result = response.outcome.result().unwrap().clone();
+        assert_eq!(result["frames"].as_array().unwrap().len(), 1);
+        assert_eq!(result["frames"][0]["payload"]["target"], "bay:command");
+        assert!(result["receipt_id"].as_str().unwrap().starts_with("readback-"));
+    }
+
+    #[test]
+    fn readback_dump_malformed_params_returns_invalid_params() {
+        let response = call(&hub(), &state(), METHOD_READBACK_DUMP, json!({"nonsense": true}));
+        assert!(response.is_failure());
+        assert_eq!(
+            response.outcome.error().map(|e| e.code),
+            Some(ll_protocol::CODE_INVALID_PARAMS)
+        );
+    }
+
+    #[test]
+    fn readback_subscribe_malformed_params_returns_invalid_params() {
+        let response = call(&hub(), &state(), METHOD_READBACK_SUBSCRIBE, json!({"nonsense": true}));
+        assert!(response.is_failure());
+        assert_eq!(
+            response.outcome.error().map(|e| e.code),
+            Some(ll_protocol::CODE_INVALID_PARAMS)
+        );
     }
 }

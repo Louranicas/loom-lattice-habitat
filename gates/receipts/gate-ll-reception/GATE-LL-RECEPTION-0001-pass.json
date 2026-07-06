@@ -1,0 +1,57 @@
+{
+  "schema": "fable.receipt.v1",
+  "id": "GATE-LL-RECEPTION-0001",
+  "ts": "2026-07-06T14:01:12Z",
+  "actor": "claude-agent-orchestrator (conductor, S1009361 zero-touch) · lease.ll.p3",
+  "action": "GATE-LL-RECEPTION:hermetic-lane-mint",
+  "permission_class": "read",
+  "verdict": "pass",
+  "gate": "GATE-LL-RECEPTION",
+  "phase": "P3",
+  "evidence": [
+    {
+      "kind": "hermetic_criteria_1",
+      "value": "lattice://reception read-only afferent topic exists (a READ, render-purity preserved, tension T1)"
+    },
+    {
+      "kind": "hermetic_criteria_2",
+      "value": "interaction_ledger (sibling of attention_ledger) fixture-tested: dwell, ignore-rate, act-vs-clear, saturation recorded"
+    },
+    {
+      "kind": "reception_breadth",
+      "value": ">=K bays inhabited north-metric second axis; reception-breadth receipt mintable"
+    },
+    {
+      "kind": "act_rate_flag",
+      "value": "act-rate~0 auto-flag for re-rationalization"
+    },
+    {
+      "kind": "validation_cmd",
+      "value": "cargo test -p ll-comms reception (part of workspace 3862/0)"
+    },
+    {
+      "kind": "MVP_blocking_status",
+      "value": "TBC-at-T0.0 (gate-map [mvp].tbc_at_t0_0) — NOT self-ratified; Luke @ 0.A C3 door"
+    },
+    {
+      "kind": "control_char_guard",
+      "value": "reception target control-char refused (TargetContainsControlChar); Display escaped (follow-on LOW closed)"
+    }
+  ],
+  "links": [
+    {
+      "kind": "minted_by",
+      "value": "T3.6 (spine PLAN_loomlattice-habitat_20260705.md)"
+    },
+    {
+      "kind": "gate_map",
+      "value": "loom-lattice/gates/gate-map.toml GATE-LL-RECEPTION"
+    },
+    {
+      "kind": "phase_gate",
+      "value": "GATE-LL-3-0001 (this seal)"
+    }
+  ],
+  "hash_prev": "4574ec16fc13a49c5e6935468995d2fbd4b0fcf4a68e46bcb914131ce8475410",
+  "hash_self": "1c6467ec700461b35f9702cbae15d5cd3caa55fd6b1c72327ed2f4790175ca18"
+}

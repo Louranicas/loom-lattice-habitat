@@ -8,6 +8,29 @@ description = "LoomLattice Habitat: ll-agent (build phase P3)"
 publish = false
 
 [dependencies]
+# ll-agent boundary (ARCHITECTURE_CRATES.md §1-2): detection manifests (TOML
+# rules engine), hook-authority precedence, attention math, actuator adapters.
+# No UI rendering. P3 fibers T3.1 (manifests), T3.2 (authority), T3.4
+# (adversarial). Dependency set pre-registered by the P3 architect (amendment
+# A1) so coder fibers never touch this manifest.
+#
+# ll-core supplies typed ids + the lattice.receipt.v1 chain/Evidence/Verdict/
+# PermissionClass surface T3.2's fenced-edit installer mints receipts against.
+ll-core = { path = "../ll-core" }
+serde = { version = "1.0.228", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0.150", default-features = false, features = ["std"] }
+# T3.1 detection-manifest rule files AND the four clean-room agent manifests
+# (manifests/agents/*.toml, repo root) parse as TOML.
+toml = "0.8.23"
+# thiserror-style error enums (house pattern: ll-core/ll-loom).
+thiserror = { version = "2.0.18", default-features = false }
+# T3.1 manifest-schema drift guard (the bay-manifest schemars-derive pattern).
+schemars = { version = "1.2.1", default-features = false, features = ["derive"] }
+
+[dev-dependencies]
+# T3.2 uninstall-restores-byte-exact + T3.4 zero-unsafe-send corpus property
+# tests (the ll-loom proptest feature set: std strategies, no fork/regex).
+proptest = { version = "1.11.0", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

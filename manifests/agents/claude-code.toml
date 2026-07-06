@@ -1,0 +1,104 @@
+# manifests/agents/claude-code.toml -- CLEAN-ROOM detection manifest (T3.1,
+# G6 clean-room law: authored ONLY from Claude Code's own publicly
+# documented/observable terminal behaviour -- no Herdr source was read to
+# author this file).
+#
+# Observable shape: a bordered input/composer box that shows placeholder
+# copy (`Try "..."`) when idle; a whimsical-verb-plus-elapsed-time status
+# line while a turn is rendering ("... (Ns * esc to interrupt)"); a
+# numbered-option permission dialog when a tool call needs operator
+# approval ("Do you want to proceed?" / "1. Yes" / "(esc to reject)"); and
+# an end-of-turn cost/duration summary line ("Total cost: ...").
+#
+# Rule priority order (highest first): blocked > working > awaiting_input
+# > done > idle. An explicit permission dialog must outrank every other
+# concurrently-true heuristic (e.g. a stale spinner-shaped line, or the
+# dialog's own trailing "?" also satisfying the generic `awaiting_input`
+# rule below it).
+
+agent_id = "claude-code"
+
+# --- blocked: an explicit tool-permission dialog ----------------------------
+
+[[rules]]
+priority = 100
+state = "blocked"
+
+[[rules.matchers]]
+kind = "contains"
+region = "bottom_non_empty_lines"
+value = "Do you want to proceed?"
+
+[[rules.matchers]]
+kind = "contains"
+region = "bottom_non_empty_lines"
+value = "1. Yes"
+
+# Fallback single-line tell: the reject-hint can be visible before the
+# numbered options have scrolled into the captured tail.
+[[rules]]
+priority = 95
+state = "blocked"
+
+[[rules.matchers]]
+kind = "contains"
+region = "bottom_non_empty_lines"
+value = "(esc to reject)"
+
+# --- working: a turn is actively rendering ----------------------------------
+
+[[rules]]
+priority = 80
+state = "working"
+
+[[rules.matchers]]
+kind = "contains"
+region = "spinner_text"
+value = "esc to interrupt"
+
+# Secondary tell: the OSC tab title carries the running-indicator glyph
+# even on a frame where the spinner line itself wasn't captured.
+[[rules]]
+priority = 75
+state = "working"
+
+[[rules.matchers]]
+kind = "equals"
+region = "osc_title"
+value = "✳ claude"
+
+# --- awaiting_input: the assistant asked a direct question ------------------
+# A trailing "?" on a visible transcript line, with no permission dialog
+# present -- priority is below `blocked`, so an overlapping permission
+# prompt (which usually also ends in "?") always wins.
+
+[[rules]]
+priority = 60
+state = "awaiting_input"
+
+[[rules.matchers]]
+kind = "suffix"
+region = "bottom_non_empty_lines"
+value = "?"
+
+# --- done: end-of-turn summary -----------------------------------------------
+
+[[rules]]
+priority = 40
+state = "done"
+
+[[rules.matchers]]
+kind = "contains"
+region = "bottom_non_empty_lines"
+value = "Total cost:"
+
+# --- idle: composer box showing only its placeholder copy --------------------
+
+[[rules]]
+priority = 10
+state = "idle"
+
+[[rules.matchers]]
+kind = "prefix"
+region = "prompt_box_body"
+value = "Try \""

@@ -13,13 +13,18 @@
 //!
 //! # Namespaces
 //!
-//! Seven dot-namespaced method groups: [`loom`](self)/`loom.*`,
-//! `pane.*`, `bay.*`, `wait.*`, `dispatch.*`, `receipt.*`, `events.*`.
-//! `receipt.*` is fully typed here as a forward-compatible wire contract
-//! even though no P2 daemon handler or CLI leaf wires it yet — the socket
-//! API's wire shape is versioned as a whole, not per-handler (see
+//! Eight dot-namespaced method groups: [`loom`](self)/`loom.*`,
+//! `pane.*`, `bay.*`, `wait.*`, `dispatch.*`, `receipt.*`, `events.*`,
+//! `readback.*`. `receipt.*` is fully typed here as a forward-compatible
+//! wire contract even though no P2 daemon handler or CLI leaf wires it yet —
+//! the socket API's wire shape is versioned as a whole, not per-handler (see
 //! `ll_daemon::api` and `ll_cli::cmd::receipt`'s own module docs for the
-//! honest, non-fabricating stub this phase ships instead).
+//! honest, non-fabricating stub this phase ships instead). `wait.pane`/
+//! `wait.output` (T3.5) are, unlike `wait.loom`, genuine server-side
+//! blocking waits (`ll_daemon::waits::WaitLedger`): a timed-out wait is a
+//! receipted outcome (`Verdict::Partial`), never a swallowed error.
+//! `readback.*` (T3.5) subscribes a named capture to a topic and seals a
+//! point-in-time dump with a `"readback.seal"` receipt.
 //!
 //! Every params type is `Deserialize` (the daemon parses it out of an
 //! [`crate::envelope::Envelope`]'s `params` field) and every result type is
@@ -276,6 +281,90 @@ pub struct WaitLoomResult {
     pub reached: bool,
 }
 
+/// Method name: block (server-side, event-driven — `ll_daemon::waits::
+/// WaitLedger`) until the pane/seat identified by `pane_id` reports the wire
+/// state `until` on the `lattice://fleet/seats` topic, or `timeout_ms`
+/// elapses, whichever comes first.
+///
+/// Unlike [`METHOD_WAIT_LOOM`] (a single-shot check the CLI polls
+/// client-side), this method genuinely blocks the daemon's worker thread
+/// for this connection: a timed-out wait is a receipted outcome
+/// (`Verdict::Partial`, action `"wait.timeout"`), never a swallowed error or
+/// a busy-poll loop.
+pub const METHOD_WAIT_PANE: &str = "wait.pane";
+/// Method name: block (server-side, event-driven) until the pane identified
+/// by `pane_id`'s latest captured output line (`lattice://fleet/
+/// outputs_digest`) contains the substring `contains`, or `timeout_ms`
+/// elapses, whichever comes first. See [`METHOD_WAIT_PANE`]'s docs for the
+/// shared blocking/receipting contract.
+pub const METHOD_WAIT_OUTPUT: &str = "wait.output";
+
+/// `params` for [`METHOD_WAIT_PANE`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WaitPaneParams {
+    /// The pane/seat to check.
+    pub pane_id: String,
+    /// The target wire state string (e.g. `"working"`, `"idle"`).
+    pub until: String,
+    /// How long (milliseconds) the daemon may block this connection's
+    /// worker thread before minting a `"wait.timeout"` receipt and
+    /// returning. Required (unlike `wait.loom`'s advisory, client-side-only
+    /// `timeout_ms`) so a server-side blocking wait is always bounded.
+    pub timeout_ms: u64,
+    /// Who/what issued this wait (recorded on the minted receipt).
+    pub actor: String,
+    /// An RFC 3339 UTC timestamp for the minted receipt.
+    pub ts: String,
+}
+
+/// `result` for [`METHOD_WAIT_PANE`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WaitPaneResult {
+    /// The queried pane/seat identifier (echoed back).
+    pub pane_id: String,
+    /// `true` if the target state was observed before `timeout_ms` elapsed.
+    pub reached: bool,
+    /// `true` if `timeout_ms` elapsed before the target state was ever
+    /// observed. Mutually exclusive with `reached`.
+    pub timed_out: bool,
+    /// The identifier of the `"wait.satisfied"`/`"wait.timeout"` receipt
+    /// minted for this call.
+    pub receipt_id: String,
+}
+
+/// `params` for [`METHOD_WAIT_OUTPUT`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WaitOutputParams {
+    /// The pane to check.
+    pub pane_id: String,
+    /// The substring the pane's latest output line must contain.
+    pub contains: String,
+    /// How long (milliseconds) the daemon may block this connection's
+    /// worker thread before minting a `"wait.timeout"` receipt and
+    /// returning.
+    pub timeout_ms: u64,
+    /// Who/what issued this wait (recorded on the minted receipt).
+    pub actor: String,
+    /// An RFC 3339 UTC timestamp for the minted receipt.
+    pub ts: String,
+}
+
+/// `result` for [`METHOD_WAIT_OUTPUT`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WaitOutputResult {
+    /// The queried pane identifier (echoed back).
+    pub pane_id: String,
+    /// `true` if a matching output line was observed before `timeout_ms`
+    /// elapsed.
+    pub reached: bool,
+    /// `true` if `timeout_ms` elapsed before a matching output line was ever
+    /// observed. Mutually exclusive with `reached`.
+    pub timed_out: bool,
+    /// The identifier of the `"wait.satisfied"`/`"wait.timeout"` receipt
+    /// minted for this call.
+    pub receipt_id: String,
+}
+
 // ── dispatch ────────────────────────────────────────────────────────────
 
 /// Method name: submit a dispatch intent onto the shared dispatch-queue
@@ -456,6 +545,80 @@ pub struct EventsSubscribeResult {
     pub snapshot: Vec<TopicSnapshotRow>,
 }
 
+// ── readback ────────────────────────────────────────────────────────────
+
+/// Method name: start (or restart) a named capture accumulating frames
+/// published to a `lattice://` topic (`ll_daemon::readback::ReadbackLedger`).
+/// Re-subscribing an already-known `capture_id` resets its buffer.
+pub const METHOD_READBACK_SUBSCRIBE: &str = "readback.subscribe";
+/// Method name: return a point-in-time dump of a capture's accumulated
+/// frames and mint a `"readback.seal"` receipt recording the topic, frame
+/// count, and first/last captured sequence numbers — the receipt (plus the
+/// returned frames) is the evidence a downstream seal check consumes.
+pub const METHOD_READBACK_DUMP: &str = "readback.dump";
+
+/// `params` for [`METHOD_READBACK_SUBSCRIBE`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReadbackSubscribeParams {
+    /// The capture identifier to (re)subscribe.
+    pub capture_id: String,
+    /// The `lattice://` topic to capture frames from.
+    pub topic: String,
+}
+
+/// `result` for [`METHOD_READBACK_SUBSCRIBE`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReadbackSubscribeResult {
+    /// The capture identifier (echoed back).
+    pub capture_id: String,
+    /// The topic now being captured (echoed back).
+    pub topic: String,
+    /// `true` on success (the daemon never returns this result type on
+    /// failure — an unknown/reserved topic is a protocol-level error
+    /// instead).
+    pub subscribed: bool,
+}
+
+/// `params` for [`METHOD_READBACK_DUMP`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReadbackDumpParams {
+    /// The capture to dump.
+    pub capture_id: String,
+    /// Who/what requested this dump (recorded on the minted receipt).
+    pub actor: String,
+    /// An RFC 3339 UTC timestamp for the minted receipt.
+    pub ts: String,
+}
+
+/// One captured frame row of a [`ReadbackDumpResult`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReadbackDumpRow {
+    /// The topic this frame was published to.
+    pub topic: String,
+    /// The frame's sequence number at the moment it was captured.
+    pub sequence: u64,
+    /// The frame's age in milliseconds at the moment it was captured.
+    pub age_ms: u64,
+    /// The frame's freshness/delivery state (wire string) at the moment it
+    /// was captured.
+    pub state: String,
+    /// The topic-specific JSON body.
+    pub payload: Value,
+}
+
+/// `result` for [`METHOD_READBACK_DUMP`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReadbackDumpResult {
+    /// The capture identifier this dump was read from (echoed back).
+    pub capture_id: String,
+    /// The topic that capture is subscribed to.
+    pub topic: String,
+    /// The captured frames, oldest first.
+    pub frames: Vec<ReadbackDumpRow>,
+    /// The identifier of the `"readback.seal"` receipt minted for this dump.
+    pub receipt_id: String,
+}
+
 // ── method registry ───────────────────────────────────────────────────────
 
 /// Every method name this phase's wire contract defines, in declaration
@@ -470,6 +633,8 @@ pub const ALL_METHODS: &[&str] = &[
     METHOD_BAY_LIST,
     METHOD_BAY_GET,
     METHOD_WAIT_LOOM,
+    METHOD_WAIT_PANE,
+    METHOD_WAIT_OUTPUT,
     METHOD_DISPATCH_RUN,
     METHOD_DISPATCH_STATUS,
     METHOD_DISPATCH_DRAIN,
@@ -477,6 +642,8 @@ pub const ALL_METHODS: &[&str] = &[
     METHOD_RECEIPT_SHOW,
     METHOD_RECEIPT_VERIFY,
     METHOD_EVENTS_SUBSCRIBE,
+    METHOD_READBACK_SUBSCRIBE,
+    METHOD_READBACK_DUMP,
 ];
 
 /// Returns `true` if `method` is one of [`ALL_METHODS`].
@@ -507,20 +674,23 @@ mod tests {
         DispatchRunResult, DispatchStatusParams, DispatchStatusResult, EventsSubscribeParams,
         EventsSubscribeResult, LoomCreateParams, LoomCreateResult, LoomListParams, LoomListResult,
         LoomSeatParams, LoomSeatResult, LoomStateParams, LoomStateResult, LoomSummary,
-        PaneListParams, PaneListResult, PaneRow, ReceiptListParams, ReceiptListResult,
-        ReceiptShowParams, ReceiptShowResult, ReceiptSummary, ReceiptVerifyParams,
-        ReceiptVerifyResult, TopicSnapshotRow, WaitLoomParams, WaitLoomResult, ALL_METHODS,
+        PaneListParams, PaneListResult, PaneRow, ReadbackDumpParams, ReadbackDumpResult,
+        ReadbackDumpRow, ReadbackSubscribeParams, ReadbackSubscribeResult, ReceiptListParams,
+        ReceiptListResult, ReceiptShowParams, ReceiptShowResult, ReceiptSummary,
+        ReceiptVerifyParams, ReceiptVerifyResult, TopicSnapshotRow, WaitLoomParams, WaitLoomResult,
+        WaitOutputParams, WaitOutputResult, WaitPaneParams, WaitPaneResult, ALL_METHODS,
         METHOD_BAY_GET, METHOD_BAY_LIST, METHOD_DISPATCH_DRAIN, METHOD_DISPATCH_RUN,
         METHOD_DISPATCH_STATUS, METHOD_EVENTS_SUBSCRIBE, METHOD_LOOM_CREATE, METHOD_LOOM_LIST,
-        METHOD_LOOM_SEAT, METHOD_LOOM_STATE, METHOD_PANE_LIST, METHOD_RECEIPT_LIST,
-        METHOD_RECEIPT_SHOW, METHOD_RECEIPT_VERIFY, METHOD_WAIT_LOOM,
+        METHOD_LOOM_SEAT, METHOD_LOOM_STATE, METHOD_PANE_LIST, METHOD_READBACK_DUMP,
+        METHOD_READBACK_SUBSCRIBE, METHOD_RECEIPT_LIST, METHOD_RECEIPT_SHOW, METHOD_RECEIPT_VERIFY,
+        METHOD_WAIT_LOOM, METHOD_WAIT_OUTPUT, METHOD_WAIT_PANE,
     };
 
     // ---- method-name registry ------------------------------------------
 
     #[test]
-    fn all_methods_has_fifteen_entries() {
-        assert_eq!(ALL_METHODS.len(), 15);
+    fn all_methods_has_nineteen_entries() {
+        assert_eq!(ALL_METHODS.len(), 19);
     }
 
     #[test]
@@ -573,11 +743,11 @@ mod tests {
     }
 
     #[test]
-    fn namespaces_match_the_seven_documented_groups() {
+    fn namespaces_match_the_eight_documented_groups() {
         let namespaces: std::collections::BTreeSet<&str> =
             ALL_METHODS.iter().map(|m| method_namespace(m)).collect();
         let expected: std::collections::BTreeSet<&str> =
-            ["loom", "pane", "bay", "wait", "dispatch", "receipt", "events"]
+            ["loom", "pane", "bay", "wait", "dispatch", "receipt", "events", "readback"]
                 .into_iter()
                 .collect();
         assert_eq!(namespaces, expected);
@@ -599,6 +769,24 @@ mod tests {
             .filter(|m| method_namespace(m) == "dispatch")
             .count();
         assert_eq!(count, 3);
+    }
+
+    #[test]
+    fn wait_namespace_has_three_methods() {
+        let count = ALL_METHODS
+            .iter()
+            .filter(|m| method_namespace(m) == "wait")
+            .count();
+        assert_eq!(count, 3);
+    }
+
+    #[test]
+    fn readback_namespace_has_two_methods() {
+        let count = ALL_METHODS
+            .iter()
+            .filter(|m| method_namespace(m) == "readback")
+            .count();
+        assert_eq!(count, 2);
     }
 
     // ---- loom types -----------------------------------------------------
@@ -913,6 +1101,102 @@ mod tests {
         assert_eq!(back, result);
     }
 
+    // ---- wait.pane / wait.output types --------------------------------------
+
+    #[test]
+    fn wait_pane_params_roundtrips() {
+        let params = WaitPaneParams {
+            pane_id: "pane-1".to_string(),
+            until: "working".to_string(),
+            timeout_ms: 5_000,
+            actor: "tester".to_string(),
+            ts: "2026-07-06T12:00:00Z".to_string(),
+        };
+        let text = serde_json::to_string(&params).expect("serializes");
+        let back: WaitPaneParams = serde_json::from_str(&text).expect("deserializes");
+        assert_eq!(back, params);
+    }
+
+    #[test]
+    fn wait_pane_params_rejects_missing_until() {
+        let value = json!({"pane_id": "pane-1", "timeout_ms": 100, "actor": "tester", "ts": "2026-07-06T12:00:00Z"});
+        let result: Result<WaitPaneParams, _> = serde_json::from_value(value);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn wait_pane_params_rejects_missing_timeout_ms() {
+        let value = json!({"pane_id": "pane-1", "until": "working", "actor": "tester", "ts": "2026-07-06T12:00:00Z"});
+        let result: Result<WaitPaneParams, _> = serde_json::from_value(value);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn wait_pane_result_roundtrips() {
+        let result = WaitPaneResult {
+            pane_id: "pane-1".to_string(),
+            reached: true,
+            timed_out: false,
+            receipt_id: "wait-0000".to_string(),
+        };
+        let text = serde_json::to_string(&result).expect("serializes");
+        let back: WaitPaneResult = serde_json::from_str(&text).expect("deserializes");
+        assert_eq!(back, result);
+    }
+
+    #[test]
+    fn wait_output_params_roundtrips() {
+        let params = WaitOutputParams {
+            pane_id: "pane-2".to_string(),
+            contains: "finished".to_string(),
+            timeout_ms: 2_500,
+            actor: "tester".to_string(),
+            ts: "2026-07-06T12:00:00Z".to_string(),
+        };
+        let text = serde_json::to_string(&params).expect("serializes");
+        let back: WaitOutputParams = serde_json::from_str(&text).expect("deserializes");
+        assert_eq!(back, params);
+    }
+
+    #[test]
+    fn wait_output_params_rejects_missing_contains() {
+        let value = json!({"pane_id": "pane-2", "timeout_ms": 100, "actor": "tester", "ts": "2026-07-06T12:00:00Z"});
+        let result: Result<WaitOutputParams, _> = serde_json::from_value(value);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn wait_output_result_roundtrips() {
+        let result = WaitOutputResult {
+            pane_id: "pane-2".to_string(),
+            reached: false,
+            timed_out: true,
+            receipt_id: "wait-0001".to_string(),
+        };
+        let text = serde_json::to_string(&result).expect("serializes");
+        let back: WaitOutputResult = serde_json::from_str(&text).expect("deserializes");
+        assert_eq!(back, result);
+    }
+
+    #[test]
+    fn wait_pane_result_reached_and_timed_out_are_never_both_true_by_construction_in_tests() {
+        // Not an enforced invariant at the type level (both are plain
+        // `bool`s), but every daemon-side constructor sets exactly one --
+        // this test documents/pins that expectation at the wire-type level.
+        let reached = WaitPaneResult {
+            pane_id: "p".to_string(),
+            reached: true,
+            timed_out: false,
+            receipt_id: "wait-0000".to_string(),
+        };
+        let timed_out = WaitPaneResult {
+            reached: false,
+            timed_out: true,
+            ..reached.clone()
+        };
+        assert_ne!(reached, timed_out);
+    }
+
     // ---- dispatch types -----------------------------------------------------
 
     #[test]
@@ -1115,6 +1399,103 @@ mod tests {
         assert_eq!(back, result);
     }
 
+    // ---- readback types -------------------------------------------------
+
+    #[test]
+    fn readback_subscribe_params_roundtrips() {
+        let params = ReadbackSubscribeParams {
+            capture_id: "cap-1".to_string(),
+            topic: "lattice://spine".to_string(),
+        };
+        let text = serde_json::to_string(&params).expect("serializes");
+        let back: ReadbackSubscribeParams = serde_json::from_str(&text).expect("deserializes");
+        assert_eq!(back, params);
+    }
+
+    #[test]
+    fn readback_subscribe_params_rejects_missing_topic() {
+        let value = json!({"capture_id": "cap-1"});
+        let result: Result<ReadbackSubscribeParams, _> = serde_json::from_value(value);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn readback_subscribe_result_roundtrips() {
+        let result = ReadbackSubscribeResult {
+            capture_id: "cap-1".to_string(),
+            topic: "lattice://spine".to_string(),
+            subscribed: true,
+        };
+        let text = serde_json::to_string(&result).expect("serializes");
+        let back: ReadbackSubscribeResult = serde_json::from_str(&text).expect("deserializes");
+        assert_eq!(back, result);
+    }
+
+    #[test]
+    fn readback_dump_params_roundtrips() {
+        let params = ReadbackDumpParams {
+            capture_id: "cap-1".to_string(),
+            actor: "tester".to_string(),
+            ts: "2026-07-06T12:00:00Z".to_string(),
+        };
+        let text = serde_json::to_string(&params).expect("serializes");
+        let back: ReadbackDumpParams = serde_json::from_str(&text).expect("deserializes");
+        assert_eq!(back, params);
+    }
+
+    #[test]
+    fn readback_dump_params_rejects_missing_actor() {
+        let value = json!({"capture_id": "cap-1", "ts": "2026-07-06T12:00:00Z"});
+        let result: Result<ReadbackDumpParams, _> = serde_json::from_value(value);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn readback_dump_row_roundtrips_with_payload() {
+        let row = ReadbackDumpRow {
+            topic: "lattice://spine".to_string(),
+            sequence: 3,
+            age_ms: 12,
+            state: "live".to_string(),
+            payload: json!({"r": 0.9}),
+        };
+        let text = serde_json::to_string(&row).expect("serializes");
+        let back: ReadbackDumpRow = serde_json::from_str(&text).expect("deserializes");
+        assert_eq!(back, row);
+    }
+
+    #[test]
+    fn readback_dump_result_roundtrips_with_frames() {
+        let result = ReadbackDumpResult {
+            capture_id: "cap-1".to_string(),
+            topic: "lattice://spine".to_string(),
+            frames: vec![ReadbackDumpRow {
+                topic: "lattice://spine".to_string(),
+                sequence: 1,
+                age_ms: 0,
+                state: "live".to_string(),
+                payload: json!(null),
+            }],
+            receipt_id: "readback-0000".to_string(),
+        };
+        let text = serde_json::to_string(&result).expect("serializes");
+        let back: ReadbackDumpResult = serde_json::from_str(&text).expect("deserializes");
+        assert_eq!(back, result);
+    }
+
+    #[test]
+    fn readback_dump_result_roundtrips_with_no_frames() {
+        let result = ReadbackDumpResult {
+            capture_id: "cap-1".to_string(),
+            topic: "lattice://spine".to_string(),
+            frames: vec![],
+            receipt_id: "readback-0000".to_string(),
+        };
+        let text = serde_json::to_string(&result).expect("serializes");
+        let back: ReadbackDumpResult = serde_json::from_str(&text).expect("deserializes");
+        assert!(back.frames.is_empty());
+    }
+
     // ---- schemars smoke tests (every type must derive a usable schema) -----
 
     #[test]
@@ -1139,6 +1520,10 @@ mod tests {
             serde_json::to_value(schemars::schema_for!(BayGetResult)).unwrap(),
             serde_json::to_value(schemars::schema_for!(WaitLoomParams)).unwrap(),
             serde_json::to_value(schemars::schema_for!(WaitLoomResult)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(WaitPaneParams)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(WaitPaneResult)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(WaitOutputParams)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(WaitOutputResult)).unwrap(),
             serde_json::to_value(schemars::schema_for!(DispatchRunParams)).unwrap(),
             serde_json::to_value(schemars::schema_for!(DispatchRunResult)).unwrap(),
             serde_json::to_value(schemars::schema_for!(DispatchStatusParams)).unwrap(),
@@ -1153,11 +1538,15 @@ mod tests {
             serde_json::to_value(schemars::schema_for!(ReceiptVerifyResult)).unwrap(),
             serde_json::to_value(schemars::schema_for!(EventsSubscribeParams)).unwrap(),
             serde_json::to_value(schemars::schema_for!(EventsSubscribeResult)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(ReadbackSubscribeParams)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(ReadbackSubscribeResult)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(ReadbackDumpParams)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(ReadbackDumpResult)).unwrap(),
         ];
         for schema in &schemas {
             assert!(schema.is_object(), "schema must be a JSON object");
         }
-        assert_eq!(schemas.len(), 30);
+        assert_eq!(schemas.len(), 38);
     }
 
     #[test]
@@ -1170,6 +1559,8 @@ mod tests {
         assert_eq!(METHOD_BAY_LIST, "bay.list");
         assert_eq!(METHOD_BAY_GET, "bay.get");
         assert_eq!(METHOD_WAIT_LOOM, "wait.loom");
+        assert_eq!(METHOD_WAIT_PANE, "wait.pane");
+        assert_eq!(METHOD_WAIT_OUTPUT, "wait.output");
         assert_eq!(METHOD_DISPATCH_RUN, "dispatch.run");
         assert_eq!(METHOD_DISPATCH_STATUS, "dispatch.status");
         assert_eq!(METHOD_DISPATCH_DRAIN, "dispatch.drain");
@@ -1177,6 +1568,8 @@ mod tests {
         assert_eq!(METHOD_RECEIPT_SHOW, "receipt.show");
         assert_eq!(METHOD_RECEIPT_VERIFY, "receipt.verify");
         assert_eq!(METHOD_EVENTS_SUBSCRIBE, "events.subscribe");
+        assert_eq!(METHOD_READBACK_SUBSCRIBE, "readback.subscribe");
+        assert_eq!(METHOD_READBACK_DUMP, "readback.dump");
     }
 
     #[test]
