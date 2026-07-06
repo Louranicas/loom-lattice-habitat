@@ -14,6 +14,26 @@ schemars = "1.2.1"
 toml = "0.8.23"
 clap = { version = "4.5.60", features = ["derive"] }
 thiserror = "2.0.18"
+# T2.3 Socket API v1 client (client.rs/output.rs/cmd/*): ll-cli speaks the
+# ll-protocol v1 wire shapes directly over its own UDS framing rather than
+# depending on ll-daemon (keeps the production DAG shallow: ll-cli never
+# links against the daemon's dispatch table). ll-core supplies client-side
+# identifier validation (friendly local errors before a round trip).
+ll-protocol = { path = "../ll-protocol" }
+ll-core = { path = "../ll-core" }
+
+[dev-dependencies]
+# json_parity.rs (T2.3): builds an in-process reference Response via
+# ll-daemon's own dispatch table (and, for a handful of full-stack tests, a
+# real ephemeral test-scoped UDS socket served by ll-daemon's socket
+# module) to prove the CLI's --json output is a byte-exact protocol mirror.
+# Dev-only: never part of the shipped `lattice` binary's link graph.
+ll-daemon = { path = "../ll-daemon" }
+# json_parity.rs's `spawn_daemon` fixture (HIGH-1): seeds the served
+# `ApiState`'s authoritative bay registry with `ll_loom::LoomEnvelope`
+# values, standing in for a loaded `bays/<id>.toml` manifest. Dev-only, same
+# rationale as `ll-daemon` above.
+ll-loom = { path = "../ll-loom" }
 
 [[bin]]
 name = "lattice"

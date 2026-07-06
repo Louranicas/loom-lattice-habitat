@@ -79,12 +79,22 @@ read-only by type; nothing in this runbook writes to it either).
 ## 2 · Bring-up (GATE-LL-1 live criterion 1)
 
 ```bash
-zellij --session ll-burnin --layout layouts/gold-11.kdl
+zellij --session ll-burnin --new-session-with-layout layouts/gold-11.kdl
 ```
 
-This is the literal spine `validation_cmd` for T1.5 (`DESIGN_P1.md` §2 row). Run it directly in your
-own terminal — that terminal attaching IS the "attended client" spike truth (a) requires for plugin
-panes to instantiate at all. You should see 11 tabs (`orchestrator`, `watcher`, `workspace-1`,
+> **RCA-corrected incantation (P2/A1, `docs/rca/burn-in-crash-rca.md` F1).** The previous form
+> (`--session ll-burnin --layout …`) does NOT create a session on this build: with `ll-burnin`
+> absent it no-ops ("Session not found", exit 0); with `ll-burnin` present it *appends* the 11
+> tabs into the existing session as never-instantiated plugin panes — the exact
+> attach-time mass-instantiation shape behind the S1009359 crash class (RCA F3). The
+> `--new-session-with-layout` form creates the session *attached*, so plugins instantiate
+> progressively — proven stable across every RCA cycle. If an old `ll-burnin` session already
+> exists, kill and delete it first (`zellij kill-session ll-burnin && zellij delete-session
+> ll-burnin --force`) rather than layering tabs into it.
+
+This is the T1.5 bring-up (`DESIGN_P1.md` §2 row; the spine `validation_cmd`'s `--layout` spelling
+is superseded by the RCA above). Run it directly in your own terminal — that terminal attaching IS
+the "attended client" spike truth (a) requires for plugin panes to instantiate at all. You should see 11 tabs (`orchestrator`, `watcher`, `workspace-1`,
 `workspace-2`, `fleet-alpha`, `fleet-beta`, `fleet-gamma`, `social-research`, `hermes`, `zen`,
 `fabric`), each with the `side` / left-seat / `topright` monitor / `botright` shell / `glass` rail
 five-slot anatomy.

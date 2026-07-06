@@ -1,0 +1,121 @@
+{
+  "schema": "fable.receipt.v1",
+  "id": "GATE-LL-2-0001",
+  "ts": "2026-07-06T10:16:52Z",
+  "actor": "claude-agent-orchestrator (conductor, S1009360 zero-touch) · lease.ll.p2",
+  "action": "GATE-LL-2:loom-engine-seal",
+  "permission_class": "read",
+  "verdict": "pass",
+  "gate": "GATE-LL-2",
+  "phase": "P2",
+  "evidence": [
+    {
+      "kind": "validation_cmd",
+      "value": "RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=./target cargo test --workspace"
+    },
+    {
+      "kind": "tests_passed",
+      "value": "2998"
+    },
+    {
+      "kind": "tests_failed",
+      "value": "0"
+    },
+    {
+      "kind": "clippy",
+      "value": "--all-targets -D warnings + pedantic clean (exit 0)"
+    },
+    {
+      "kind": "wasm",
+      "value": "glass-spine + lattice-navigator build for wasm32-wasip1"
+    },
+    {
+      "kind": "HEAD_pin",
+      "value": "c36f3a55777d0acd2f0d7b5c4def213e85e4d346 (no P2 commit)"
+    },
+    {
+      "kind": "T2.1_LoomContract",
+      "value": "valid+invalid fixtures; content-hash stable across serialization (now Result-returning)"
+    },
+    {
+      "kind": "T2.2_lifecycle_FSM",
+      "value": "illegal transitions rejected; reseat property test green"
+    },
+    {
+      "kind": "T2.3_CLI_socket_parity",
+      "value": "lattice --json == socket response byte-comparable (json_parity)"
+    },
+    {
+      "kind": "T2.4_metabolize_door",
+      "value": "byte-flip tamper REFUSED; restart_survived asserted in a fresh process"
+    },
+    {
+      "kind": "T2.5_MVP_loop",
+      "value": "create->seat->dispatch->wait->score->metabolize->reseat, every arrow receipted; chain verify exit 0"
+    },
+    {
+      "kind": "T2.6_onboarding_eval",
+      "value": "docs/agent-guide.md + model-evals/EVAL_SPEC.md present; ll-cli skill install-self byte-verified"
+    },
+    {
+      "kind": "T2.7_capsule_TTL",
+      "value": "expired-TTL drops to advisory; real-clock decay fail-safe"
+    },
+    {
+      "kind": "T2.D_daemon_bin",
+      "value": "lattice-daemon process: UDS 0600 umask-closed temp_dir-refused; clean SIGTERM; lattice up/daemon start|status|stop wired"
+    },
+    {
+      "kind": "A1_burn_in_RCA",
+      "value": "crash-class mechanism found (attach-time mass-instantiation race); runbook create-attached fix landed; docs/rca/burn-in-crash-rca.md"
+    },
+    {
+      "kind": "judge_forge_tester",
+      "value": "PASS 94 (independent re-run 2959/0, meaningfulness audit)"
+    },
+    {
+      "kind": "judge_claim_verifier",
+      "value": "PASS 0.97 (56/56 files real, HEAD pinned, no rogue commits)"
+    },
+    {
+      "kind": "judge_archistrator_pulse",
+      "value": "FULL GREEN 5/5 lanes 2/2 judges; cache metabolize rung live+durable; WFE2 #31-35, spine seq 3034"
+    },
+    {
+      "kind": "judge_security_SHO_cross_family",
+      "value": "FAIL/54/BLOCK (2 HIGH+2 MED+1 LOW) -> remediated -> RE-JUDGE PASS/93 all CLOSED, no new HIGH/MED; sho-p2-verdict.md + sho-p2-reverdict.md"
+    },
+    {
+      "kind": "remediation_regate",
+      "value": "main-loop independent: pedantic 0, 2998/0 (+39 regression tests incl. 3 HIGH-1 attack-case tests); new LOW (bay_authority entry-error drop) also closed"
+    },
+    {
+      "kind": "gate_lane",
+      "value": "hermetic (GATE-LL-2 live_criteria=[] in gates/gate-map.toml)"
+    },
+    {
+      "kind": "detail",
+      "value": "P2 Loom Engine + API + CLI sealed hermetic-GREEN under the organ-triad ritual, fail-closed cross-family security judge honored (fail->remediate->pass)"
+    }
+  ],
+  "links": [
+    {
+      "kind": "design",
+      "value": "DESIGN_P2.md"
+    },
+    {
+      "kind": "pulse",
+      "value": "wf_d624a168-ce3 (archistrator-pulse-rung2)"
+    },
+    {
+      "kind": "build_wf",
+      "value": "wf_de511789-068"
+    },
+    {
+      "kind": "ledger",
+      "value": "state/loomlattice/campaign-ledger.md"
+    }
+  ],
+  "hash_prev": "genesis",
+  "hash_self": "4534022dbaafc96f4b9fed40a3ff2e9c28c0d348d3d8b59a5af9546a08c6bec4"
+}

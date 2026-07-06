@@ -8,6 +8,13 @@ description = "LoomLattice Habitat: ll-router (build phase P7)"
 publish = false
 
 [dependencies]
+# T2.6 (eval_spec): the only real dependency this crate needs ahead of its
+# P7 phase — EvalSpecError's Display impls, matching the derive style every
+# other error enum in this workspace already uses (see e.g.
+# `ll_cli::bay::validate::BayFileError`). Section parsing itself is
+# std-only (no serde/toml needed: `model-evals/EVAL_SPEC.md` is markdown,
+# not a structured-data format).
+thiserror = "2.0.18"
 
 [lints]
 workspace = true

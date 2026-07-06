@@ -1,0 +1,102 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://habitat.local/schemas/loom-lattice/loom-contract.schema.json",
+  "title": "habitat.loom_contract.v1 (loom-lattice ll-loom extension)",
+  "description": "LoomLattice Habitat LoomContract v1 (T2.1, ll-loom, P2 Loom Engine). Extends the read-only vendored source /home/louranicas/claude-code-workspace/schemas/loom_contract.schema.json ('habitat.loom_contract.v1', schema_version 1.0.0) with three new fields ll-loom's Loom Engine needs and the wider habitat schema does not carry: genome_hash (binds a contract to a specific genome content-hash, T2.2 genomes binding), envelope (the loom's own PermissionEnvelope ceiling -- mirrors ll_cli::bay::PermissionEnvelope's three-value Read < LocalWrite < ProcessControl ordering so T2.2 seat-math can compare a loom's envelope against the bay seat it is bound into), and tools (the closed allow-list of tool identifiers this loom may invoke). schema_version is bumped to 1.1.0 to record this additive extension; the schema name (schema: \"habitat.loom_contract.v1\") is kept unchanged because the extension is additive/backward-compatible (every field the source schema requires that ll-loom's Loom Engine scope also governs -- loom_id/loom_type/campaign/owner (folded into 'identity'), mutable_surfaces, capability_floor, and proof_strength_minimum (renamed proof_floor, same six-to-five enum values) -- is preserved; fields belonging to a different corpus surface (Loom Kernel/TIERWRIGHT's routing_depth/mission_tree_budget/receipt_path/runbook_on_failure/memory_closure/leases_required) are out of ll-loom's P2 boundary per specs/ARCHITECTURE_CRATES.md sections 1-2 and are intentionally not part of this scoped extension. Mirrors crates/ll-loom/src/contract.rs::LoomContract field-for-field; contract.rs carries a compile-time (include_str!) drift guard test against this file, plus a schemars-derived schema_for! smoke test.",
+  "type": "object",
+  "required": [
+    "schema",
+    "schema_version",
+    "contract_version",
+    "identity",
+    "genome_hash",
+    "capability_floor",
+    "proof_floor",
+    "envelope",
+    "mutable_surfaces",
+    "tools"
+  ],
+  "properties": {
+    "schema": {
+      "const": "habitat.loom_contract.v1"
+    },
+    "schema_version": {
+      "const": "1.1.0"
+    },
+    "contract_version": {
+      "type": "string",
+      "minLength": 1,
+      "description": "This specific contract instance's own free-form version string (distinct from schema_version, which versions the schema shape itself)."
+    },
+    "identity": {
+      "type": "object",
+      "required": ["loom_id", "loom_type", "campaign", "owner"],
+      "properties": {
+        "loom_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+          "description": "Validated at construction time via ll_core::LoomId's shared lattice-identifier charset rule (1-128 bytes, ASCII-alphanumeric-leading, alnum/-/_/./: body)."
+        },
+        "loom_type": {
+          "enum": [
+            "no_loom",
+            "single_proof",
+            "sequential_stage",
+            "parallel_build",
+            "stacked_design",
+            "stacked_production",
+            "loom_of_looms"
+          ]
+        },
+        "campaign": {
+          "type": "string",
+          "minLength": 1
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "additionalProperties": true
+    },
+    "genome_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Lowercase hex-encoded SHA-256 digest of the genome this contract binds to (T2.2 genomes binding, ll-loom P2)."
+    },
+    "capability_floor": {
+      "enum": ["t0", "t1", "t1_cross", "t2", "t3", "t4"],
+      "description": "Mirrors the vendored source schema's capability_floor enum exactly (t0 < t1 < t1_cross < t2 < t3 < t4, ascending capability tier)."
+    },
+    "proof_floor": {
+      "enum": ["p0_weak", "p1_local", "p2_behavioral", "p3_adversarial", "p4_chain"],
+      "description": "Renamed from the vendored source schema's proof_strength_minimum; same five wire values, ascending proof-strength tier."
+    },
+    "envelope": {
+      "enum": ["read", "local_write", "process_control"],
+      "description": "New in this extension: the loom's own PermissionEnvelope ceiling, mirroring ll_cli::bay::PermissionEnvelope's three-value Read < LocalWrite < ProcessControl ordering, so a bay's seat-math (T2.2) can compare a loom's envelope against the bay seat it is bound into (loom <= bay)."
+    },
+    "mutable_surfaces": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "not": { "pattern": "\\.\\." }
+      },
+      "description": "Non-empty, duplicate-free, path-traversal-free ('..' forbidden) whitelist of file-glob patterns this loom may write to."
+    },
+    "tools": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "New in this extension: non-empty, duplicate-free closed allow-list of tool identifiers this loom may invoke."
+    },
+    "notes": {
+      "type": "string",
+      "description": "Optional free-form annotation."
+    }
+  },
+  "additionalProperties": true
+}

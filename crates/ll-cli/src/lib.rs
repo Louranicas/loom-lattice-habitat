@@ -6,7 +6,14 @@
 //! `specs/ARCHITECTURE_CRATES.md` sections 1-2 (binding).
 //!
 //! The bay-manifest schema + validator (T0.5, F6 fiber) lands here at P0 — see [`bay`] and
-//! `PHASE-LANDS.md`. The remainder of the `lattice` CLI surface lands P1-P2 (T2.3).
+//! `PHASE-LANDS.md`. The rest of the CLI surface (T2.3): [`client`] (the UDS socket
+//! client speaking `ll-protocol` v1 directly, never depending on `ll-daemon`),
+//! [`output`] (human-first rendering + the `--json` exact-protocol-mirror), and
+//! [`cmd`] (one leaf module per noun; `bin/lattice.rs`'s clap tree delegates to
+//! `cmd::<noun>::run`).
 #![forbid(unsafe_code)]
 
 pub mod bay;
+pub mod client;
+pub mod cmd;
+pub mod output;

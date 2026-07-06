@@ -16,7 +16,16 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::session_guard::{self, SessionGuardError};
 use crate::topics::TopicFrame;
+
+/// Session-name prefixes a `zellij` invocation from this daemon is
+/// permitted to target (SHO P2 carry-over: "forbidden-session guard ...
+/// refuse ... any session not created by the lattice"). A session must
+/// carry one of these prefixes to be considered lattice-owned; the
+/// well-known human session `"stellar-bee"` is refused unconditionally by
+/// [`crate::session_guard`] regardless of this list.
+pub const LATTICE_SESSION_PREFIXES: &[&str] = &["ll-", "lattice-"];
 
 /// A publish attempt failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +34,10 @@ pub enum PublishError {
     Encode(String),
     /// The underlying [`CommandRunner`] (or substrate) reported a failure.
     Runner(String),
+    /// The target session name failed the [`crate::session_guard`] check
+    /// (forbidden name, or not carrying a lattice-owned prefix) — the
+    /// `zellij` invocation is never built or run in this case.
+    InvalidSession(String),
 }
 
 impl core::fmt::Display for PublishError {
@@ -32,7 +45,16 @@ impl core::fmt::Display for PublishError {
         match self {
             PublishError::Encode(reason) => write!(f, "failed to encode frame: {reason}"),
             PublishError::Runner(reason) => write!(f, "publish runner failed: {reason}"),
+            PublishError::InvalidSession(reason) => {
+                write!(f, "refusing to target zellij session: {reason}")
+            }
         }
+    }
+}
+
+impl From<SessionGuardError> for PublishError {
+    fn from(err: SessionGuardError) -> Self {
+        PublishError::InvalidSession(err.to_string())
     }
 }
 
@@ -129,18 +151,35 @@ pub trait CommandRunner {
     fn run(&self, argv: &[String]) -> Result<(), PublishError>;
 }
 
-/// Builds the `zellij pipe --name <name> -- <payload>` argv for `frame`
-/// (own-repo exemplar convention, `habitat-zellij` README/`orch-kernel-
-/// monitor.sh`: `zellij pipe --name <n> --plugin <p> -- <payload>`).
+/// Builds the `zellij pipe --session <session> --name <name> -- <payload>`
+/// argv for `frame` (own-repo exemplar convention, `habitat-zellij` README/
+/// `orch-kernel-monitor.sh`: `zellij pipe --name <n> --plugin <p> --
+/// <payload>`, extended with an explicit `--session` pin — SHO P2
+/// carry-over: "pin an explicit `--session` argument on every zellij
+/// invocation").
+///
+/// `session` is validated against [`crate::session_guard::validate_session_name`]
+/// (using [`LATTICE_SESSION_PREFIXES`]) **before** the payload is even
+/// encoded: a forbidden or non-lattice-owned session never gets as far as
+/// building an argv at all.
 ///
 /// # Errors
 ///
-/// Returns [`PublishError::Encode`] if `frame` fails to serialize.
-pub fn zellij_pipe_argv(pipe_name: &str, frame: &TopicFrame) -> Result<Vec<String>, PublishError> {
+/// Returns [`PublishError::InvalidSession`] if `session` fails the
+/// forbidden-session guard, or [`PublishError::Encode`] if `frame` fails to
+/// serialize.
+pub fn zellij_pipe_argv(
+    session: &str,
+    pipe_name: &str,
+    frame: &TopicFrame,
+) -> Result<Vec<String>, PublishError> {
+    session_guard::validate_session_name(session, LATTICE_SESSION_PREFIXES)?;
     let payload = serde_json::to_string(&frame.to_event())
         .map_err(|err| PublishError::Encode(err.to_string()))?;
     Ok(vec![
         "pipe".to_owned(),
+        "--session".to_owned(),
+        session.to_owned(),
         "--name".to_owned(),
         pipe_name.to_owned(),
         "--".to_owned(),
@@ -148,21 +187,32 @@ pub fn zellij_pipe_argv(pipe_name: &str, frame: &TopicFrame) -> Result<Vec<Strin
     ])
 }
 
-/// A [`TerminalSubstrate`] that pushes frames via `zellij pipe --name
-/// <pipe_name> -- <payload>`, through an injected [`CommandRunner`] so no
-/// fiber (and no test) ever drives a live Zellij session.
+/// A [`TerminalSubstrate`] that pushes frames via `zellij pipe --session
+/// <session> --name <pipe_name> -- <payload>`, through an injected
+/// [`CommandRunner`] so no fiber (and no test) ever drives a live Zellij
+/// session. `session` is re-validated by [`crate::session_guard`] on every
+/// single [`TerminalSubstrate::emit`] call (not just at construction), so a
+/// session that becomes forbidden or loses its lattice-owned prefix after
+/// this substrate was built is still refused at the point of every
+/// subsequent invocation.
 #[derive(Debug, Clone)]
 pub struct ZellijPipeSubstrate<R> {
     runner: R,
+    session: String,
     pipe_name: String,
 }
 
 impl<R: CommandRunner> ZellijPipeSubstrate<R> {
-    /// Builds a substrate that pushes to the named Zellij pipe via
-    /// `runner`.
-    pub fn new(runner: R, pipe_name: impl Into<String>) -> Self {
+    /// Builds a substrate that pushes to the named Zellij pipe, pinned to
+    /// `session`, via `runner`. Construction itself never validates
+    /// `session` (that check runs on every [`TerminalSubstrate::emit`] call
+    /// instead — see the type's own documentation); an invalid session
+    /// simply means every subsequent `emit` fails closed with
+    /// [`PublishError::InvalidSession`].
+    pub fn new(runner: R, session: impl Into<String>, pipe_name: impl Into<String>) -> Self {
         Self {
             runner,
+            session: session.into(),
             pipe_name: pipe_name.into(),
         }
     }
@@ -172,11 +222,17 @@ impl<R: CommandRunner> ZellijPipeSubstrate<R> {
     pub fn pipe_name(&self) -> &str {
         &self.pipe_name
     }
+
+    /// Returns the `zellij` session name this substrate is pinned to.
+    #[must_use]
+    pub fn session(&self) -> &str {
+        &self.session
+    }
 }
 
 impl<R: CommandRunner> TerminalSubstrate for ZellijPipeSubstrate<R> {
     fn emit(&self, frame: &TopicFrame) -> Result<(), PublishError> {
-        let argv = zellij_pipe_argv(&self.pipe_name, frame)?;
+        let argv = zellij_pipe_argv(&self.session, &self.pipe_name, frame)?;
         self.runner.run(&argv)
     }
 }
@@ -185,11 +241,18 @@ impl<R: CommandRunner> TerminalSubstrate for ZellijPipeSubstrate<R> {
 mod tests {
     use super::{
         zellij_pipe_argv, CommandRunner, FailingSubstrate, NullSubstrate, PublishError,
-        RecordingSubstrate, TerminalSubstrate, ZellijPipeSubstrate,
+        RecordingSubstrate, TerminalSubstrate, ZellijPipeSubstrate, LATTICE_SESSION_PREFIXES,
     };
+    use crate::session_guard::SessionGuardError;
     use crate::topics::{FrameState, TopicFrame};
     use serde_json::json;
     use std::sync::{Arc, Mutex};
+
+    /// A lattice-owned session name valid against
+    /// [`LATTICE_SESSION_PREFIXES`], used across every happy-path test so
+    /// the argv-shape/session-pin assertions are not coupled to any one
+    /// literal.
+    const VALID_SESSION: &str = "ll-main";
 
     fn sample_frame() -> TopicFrame {
         TopicFrame::new(
@@ -267,23 +330,113 @@ mod tests {
 
     #[test]
     fn zellij_pipe_argv_shape_is_argv_array_not_a_shell_string() {
-        let argv = zellij_pipe_argv("lattice-glass", &sample_frame()).expect("encodes");
+        let argv = zellij_pipe_argv(VALID_SESSION, "lattice-glass", &sample_frame()).expect("encodes");
         assert_eq!(argv[0], "pipe");
-        assert_eq!(argv[1], "--name");
-        assert_eq!(argv[2], "lattice-glass");
-        assert_eq!(argv[3], "--");
+        assert_eq!(argv[1], "--session");
+        assert_eq!(argv[2], VALID_SESSION);
+        assert_eq!(argv[3], "--name");
+        assert_eq!(argv[4], "lattice-glass");
+        assert_eq!(argv[5], "--");
         // The payload is exactly one argv element — never interpolated
         // into a joined shell command string.
-        assert_eq!(argv.len(), 5);
+        assert_eq!(argv.len(), 7);
     }
 
     #[test]
     fn zellij_pipe_argv_payload_is_the_frames_wire_event_json() {
         let frame = sample_frame();
-        let argv = zellij_pipe_argv("lattice-glass", &frame).expect("encodes");
-        let decoded: serde_json::Value = serde_json::from_str(&argv[4]).expect("valid json");
+        let argv = zellij_pipe_argv(VALID_SESSION, "lattice-glass", &frame).expect("encodes");
+        let decoded: serde_json::Value = serde_json::from_str(&argv[6]).expect("valid json");
         assert_eq!(decoded["topic"], json!("lattice://spine"));
         assert_eq!(decoded["sequence"], json!(1));
+    }
+
+    #[test]
+    fn zellij_pipe_argv_pins_an_explicit_session_flag_on_every_invocation() {
+        let argv = zellij_pipe_argv("lattice-p2", "lattice-glass", &sample_frame()).expect("encodes");
+        assert!(argv.iter().any(|arg| arg == "--session"));
+        let session_index = argv.iter().position(|arg| arg == "--session").expect("present");
+        assert_eq!(argv[session_index + 1], "lattice-p2");
+    }
+
+    #[test]
+    fn zellij_pipe_argv_refuses_the_forbidden_stellar_bee_session() {
+        let err = zellij_pipe_argv("stellar-bee", "lattice-glass", &sample_frame())
+            .expect_err("must refuse the forbidden session");
+        assert!(matches!(err, PublishError::InvalidSession(_)));
+    }
+
+    #[test]
+    fn zellij_pipe_argv_refuses_stellar_bee_case_insensitively() {
+        let err = zellij_pipe_argv("STELLAR-BEE", "lattice-glass", &sample_frame())
+            .expect_err("must refuse");
+        assert!(matches!(err, PublishError::InvalidSession(_)));
+    }
+
+    #[test]
+    fn zellij_pipe_argv_refuses_a_session_without_a_lattice_prefix() {
+        let err = zellij_pipe_argv("random-human-session", "lattice-glass", &sample_frame())
+            .expect_err("must refuse: not lattice-owned");
+        assert!(matches!(err, PublishError::InvalidSession(_)));
+    }
+
+    #[test]
+    fn zellij_pipe_argv_refuses_an_empty_session() {
+        let err =
+            zellij_pipe_argv("", "lattice-glass", &sample_frame()).expect_err("must refuse empty");
+        assert!(matches!(err, PublishError::InvalidSession(_)));
+    }
+
+    #[test]
+    fn zellij_pipe_argv_invalid_session_error_message_names_the_session() {
+        let err = zellij_pipe_argv("stellar-bee", "lattice-glass", &sample_frame())
+            .expect_err("must refuse");
+        assert!(err.to_string().contains("stellar-bee"));
+    }
+
+    #[test]
+    fn zellij_pipe_argv_invalid_session_never_reaches_payload_encoding() {
+        // A forbidden session is refused before the frame is even encoded
+        // — this is implicitly proven by getting `PublishError::
+        // InvalidSession` rather than any encode-path error, but pin it
+        // explicitly with a frame that would still encode fine on its own.
+        let frame = sample_frame();
+        let err = zellij_pipe_argv("stellar-bee", "lattice-glass", &frame).expect_err("must refuse");
+        assert!(!matches!(err, PublishError::Encode(_)));
+    }
+
+    #[test]
+    fn zellij_pipe_argv_accepts_the_lattice_dash_prefix_too() {
+        let argv = zellij_pipe_argv("lattice-secondary", "lattice-glass", &sample_frame())
+            .expect("lattice- prefix is valid");
+        assert_eq!(argv[2], "lattice-secondary");
+    }
+
+    #[test]
+    fn zellij_pipe_argv_matches_session_guard_directly_for_the_same_input() {
+        // Cross-check: whatever `crate::session_guard::validate_session_name`
+        // decides for a given (name, LATTICE_SESSION_PREFIXES) pair is
+        // exactly what `zellij_pipe_argv` acts on — no divergent local
+        // re-implementation of the guard logic.
+        for name in ["ll-ok", "stellar-bee", "random", ""] {
+            let guard_result =
+                crate::session_guard::validate_session_name(name, LATTICE_SESSION_PREFIXES);
+            let argv_result = zellij_pipe_argv(name, "lattice-glass", &sample_frame());
+            assert_eq!(guard_result.is_ok(), argv_result.is_ok());
+        }
+    }
+
+    #[test]
+    fn lattice_session_prefixes_constant_includes_ll_and_lattice_dash() {
+        assert!(LATTICE_SESSION_PREFIXES.contains(&"ll-"));
+        assert!(LATTICE_SESSION_PREFIXES.contains(&"lattice-"));
+    }
+
+    #[test]
+    fn publish_error_from_session_guard_error_wraps_as_invalid_session() {
+        let guard_err = SessionGuardError::Forbidden("stellar-bee".to_owned());
+        let publish_err: PublishError = guard_err.into();
+        assert!(matches!(publish_err, PublishError::InvalidSession(_)));
     }
 
     #[derive(Default)]
@@ -317,7 +470,7 @@ mod tests {
     #[test]
     fn zellij_pipe_substrate_delegates_to_its_runner() {
         let runner = RecordingRunner::default();
-        let substrate = ZellijPipeSubstrate::new(runner, "lattice-glass");
+        let substrate = ZellijPipeSubstrate::new(runner, VALID_SESSION, "lattice-glass");
         substrate.emit(&sample_frame()).expect("emit succeeds");
         // Access via the substrate's own accessor to avoid holding two
         // ownership paths to the runner.
@@ -328,7 +481,7 @@ mod tests {
     fn zellij_pipe_substrate_runner_receives_the_pipe_argv() {
         let runner = RecordingRunner::default();
         let calls_handle = runner.calls.clone();
-        let substrate = ZellijPipeSubstrate::new(runner, "lattice-glass");
+        let substrate = ZellijPipeSubstrate::new(runner, VALID_SESSION, "lattice-glass");
         substrate.emit(&sample_frame()).expect("emit succeeds");
         let calls = calls_handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(calls.len(), 1);
@@ -337,27 +490,74 @@ mod tests {
 
     #[test]
     fn zellij_pipe_substrate_propagates_runner_failure() {
-        let substrate = ZellijPipeSubstrate::new(FailingRunner, "lattice-glass");
+        let substrate = ZellijPipeSubstrate::new(FailingRunner, VALID_SESSION, "lattice-glass");
         let err = substrate.emit(&sample_frame()).expect_err("runner fails");
         assert!(matches!(err, PublishError::Runner(_)));
     }
 
     #[test]
     fn zellij_pipe_substrate_pipe_name_accessor_reflects_construction() {
-        let substrate = ZellijPipeSubstrate::new(RecordingRunner::default(), "glass-spine");
+        let substrate = ZellijPipeSubstrate::new(RecordingRunner::default(), VALID_SESSION, "glass-spine");
         assert_eq!(substrate.pipe_name(), "glass-spine");
+    }
+
+    #[test]
+    fn zellij_pipe_substrate_session_accessor_reflects_construction() {
+        let substrate = ZellijPipeSubstrate::new(RecordingRunner::default(), "lattice-p2", "glass-spine");
+        assert_eq!(substrate.session(), "lattice-p2");
     }
 
     #[test]
     fn multiple_emits_accumulate_multiple_runner_calls() {
         let runner = RecordingRunner::default();
         let calls_handle = runner.calls.clone();
-        let substrate = ZellijPipeSubstrate::new(runner, "lattice-glass");
+        let substrate = ZellijPipeSubstrate::new(runner, VALID_SESSION, "lattice-glass");
         substrate.emit(&sample_frame()).expect("first");
         let mut second = sample_frame();
         second.sequence = 2;
         substrate.emit(&second).expect("second");
         assert_eq!(calls_handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len(), 2);
+    }
+
+    #[test]
+    fn zellij_pipe_substrate_every_emitted_argv_pins_the_same_session() {
+        let runner = RecordingRunner::default();
+        let calls_handle = runner.calls.clone();
+        let substrate = ZellijPipeSubstrate::new(runner, VALID_SESSION, "lattice-glass");
+        substrate.emit(&sample_frame()).expect("first");
+        let mut second = sample_frame();
+        second.sequence = 2;
+        substrate.emit(&second).expect("second");
+        let calls = calls_handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for call in calls.iter() {
+            assert_eq!(call[2], VALID_SESSION);
+        }
+    }
+
+    #[test]
+    fn zellij_pipe_substrate_pinned_to_stellar_bee_refuses_every_emit() {
+        // Construction never validates eagerly (documented on `new`), but
+        // every `emit` re-validates and fails closed — the runner must
+        // never be invoked for a substrate pinned to the forbidden session.
+        let runner = RecordingRunner::default();
+        let calls_handle = runner.calls.clone();
+        let substrate = ZellijPipeSubstrate::new(runner, "stellar-bee", "lattice-glass");
+        let err = substrate.emit(&sample_frame()).expect_err("must refuse");
+        assert!(matches!(err, PublishError::InvalidSession(_)));
+        assert!(
+            calls_handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty(),
+            "the runner must never be invoked for a forbidden session"
+        );
+    }
+
+    #[test]
+    fn zellij_pipe_substrate_pinned_to_a_non_lattice_session_refuses_every_emit() {
+        let runner = RecordingRunner::default();
+        let calls_handle = runner.calls.clone();
+        let substrate = ZellijPipeSubstrate::new(runner, "someone-elses-session", "lattice-glass");
+        let err = substrate.emit(&sample_frame()).expect_err("must refuse");
+        assert!(matches!(err, PublishError::InvalidSession(_)));
+        assert!(calls_handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty());
     }
 
     #[test]
@@ -369,6 +569,10 @@ mod tests {
         assert_eq!(
             PublishError::Runner("bad".to_owned()).to_string(),
             "publish runner failed: bad"
+        );
+        assert_eq!(
+            PublishError::InvalidSession("bad".to_owned()).to_string(),
+            "refusing to target zellij session: bad"
         );
     }
 

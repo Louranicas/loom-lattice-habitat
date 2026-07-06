@@ -79,6 +79,28 @@ for extra_schema in "bay-manifest" "autolock"; do
   fi
 done
 
+# ── 4. GATE-mirror-readonly: mechanical import grep-gate on the T1.7 stellar-bee mirror
+#        (`crates/ll-daemon/src/mirror.rs`, P2 tester-minors work item t2.t). Delegates all logic
+#        to gate-mirror-readonly.sh (no duplication) — exit 0 = structurally read-only (PASS), 1 =
+#        a control-path import/call-site was found (real defect, FAIL), 2 = the mirror file itself
+#        is missing (BLOCKED — an anomaly at P2, since T1.7 sealed at P1). ──
+if [ -f "scripts/gate-mirror-readonly.sh" ]; then
+  bash "scripts/gate-mirror-readonly.sh"
+  mirror_rc=$?
+  if [ "$mirror_rc" -eq 0 ]; then
+    ll_log "gate-stack" "PASS — GATE-mirror-readonly (mirror.rs structurally read-only)"
+  elif [ "$mirror_rc" -eq 1 ]; then
+    ll_log "gate-stack" "FAIL — GATE-mirror-readonly found a control-path import/call-site (rc=1; see message above)"
+    overall_rc=1
+  else
+    ll_log "gate-stack" "FAIL — GATE-mirror-readonly BLOCKED (rc=${mirror_rc}; see message above)"
+    overall_rc=1
+  fi
+else
+  ll_log "gate-stack" "PENDING — scripts/gate-mirror-readonly.sh not yet landed"
+  degraded=1
+fi
+
 if [ "$overall_rc" -ne 0 ]; then
   echo "== gate-stack: FAIL =="
   exit 2

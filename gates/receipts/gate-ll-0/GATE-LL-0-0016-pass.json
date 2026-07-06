@@ -1,0 +1,36 @@
+{
+  "schema": "fable.receipt.v1",
+  "id": "GATE-LL-0-0016",
+  "ts": "2026-07-06T09:05:20Z",
+  "actor": "gates/gate-ll-0.sh (F1 census fiber, T0.0)",
+  "action": "GATE-LL-0:census-assert",
+  "permission_class": "read",
+  "verdict": "pass",
+  "gate": "GATE-LL-0",
+  "phase": "P0",
+  "evidence": [
+    {
+      "kind": "validation_cmd",
+      "value": "cargo metadata --format-version 1 --no-deps | jq -r .packages[].name | sort | diff - gates/members.txt"
+    },
+    {
+      "kind": "expected_member_count",
+      "value": "18"
+    },
+    {
+      "kind": "actual_member_count",
+      "value": "18"
+    },
+    {
+      "kind": "detail",
+      "value": "census byte-exact (18 == 18)"
+    },
+    {
+      "kind": "diff",
+      "value": ""
+    }
+  ],
+  "links": [],
+  "hash_prev": "b40698a57c868d4cae54e754eed0c0aa64d2d144ea5e7134faffb9db2f62fe0c",
+  "hash_self": "5de2209a9055792ac8e8290be6479e0c8cec20bad947dd65cef8fa34498a5abb"
+}

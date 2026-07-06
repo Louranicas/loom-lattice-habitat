@@ -11,6 +11,14 @@
 //!
 //! # Module map
 //!
+//! - [`api`] — Socket API v1 dispatch table (T2.3): routes a decoded
+//!   `ll_protocol::Envelope` to a typed loom/pane/bay/wait/dispatch/events
+//!   handler over [`hub::TopicHub`] plus [`api::ApiState`]'s small in-memory
+//!   loom/bay registry.
+//! - [`bay_authority`] — loads the vendored `bays/<id>.toml` manifests into
+//!   the authoritative `bay_id -> LoomEnvelope` registry [`api::ApiState`]
+//!   consults at seat time (HIGH-1 fix: a bay's permission ceiling is never
+//!   trusted from caller-supplied wire input).
 //! - [`topics`] — the frozen `lattice://` topic registry + the
 //!   [`topics::TopicFrame`] wire type (minted by this fiber; every later
 //!   fiber consumes it without editing it).
@@ -22,15 +30,41 @@
 //!   its Zellij-pipe implementation.
 //! - [`socket`] — the UDS protocol door: bind/permissions/stale-socket
 //!   recovery + newline-delimited `ll-protocol` envelope/response framing.
+//! - [`session_guard`] — the forbidden-session-name guard every
+//!   [`publisher::zellij_pipe_argv`] invocation is validated against before
+//!   it ever pins a `--session` argument (SHO P2 carry-over).
 //! - [`degrade`] — daemon-down behavior: the file-snapshot cache, a
 //!   read-only-by-type KV getter, and daemon-presence probing.
+//! - [`runtime`] — T2.d: the `lattice-daemon` process itself — binds
+//!   `lattice.sock` (via [`socket::bind_secure`]), serves the Socket API v1
+//!   dispatch table over an accept loop, runs the honest-degraded probe
+//!   sweep against [`probes::SERVICE_PROFILES`], logs every lifecycle line
+//!   to a FILE (never inherited stderr — the daemon-stderr-SIGPIPE-death
+//!   scar), and shuts down cleanly on SIGTERM/SIGINT (accept loop stops,
+//!   socket file unlinked).
+//!
+//! # B4 lib.rs ownership note (t2.d / t2.5 file-lease split)
+//!
+//! This fiber (t2.d) is the primary writer of this file for the B4 batch.
+//! Its contract asked it to also pre-declare `pub mod mvp;` here for t2.5
+//! (the concurrent, disjoint-file fiber authoring `src/mvp.rs` + `tests/
+//! mvp_loop.rs`). In practice both fibers landed in the same working tree
+//! at close to the same time: `pub mod mvp;` below was added once
+//! `src/mvp.rs` itself existed (a `pub mod` declaration without its file
+//! breaks the whole crate's build, so the two additions are ordered
+//! together regardless of which fiber's diff physically carries the line).
 #![forbid(unsafe_code)]
 
+pub mod api;
+pub mod bay_authority;
 pub mod degrade;
 pub mod hub;
 pub mod mirror;
+pub mod mvp;
 pub mod probes;
 pub mod publisher;
+pub mod runtime;
+pub mod session_guard;
 pub mod socket;
 pub mod topics;
 

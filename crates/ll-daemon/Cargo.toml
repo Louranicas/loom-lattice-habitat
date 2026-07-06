@@ -12,8 +12,38 @@ publish = false
 # the ll-protocol v1 envelope/event wire shapes verbatim (consume, do not
 # fork). serde/serde_json build the topic-frame payloads the hub aggregates.
 ll-protocol = { path = "../ll-protocol" }
+# T2.3 Socket API v1 (api.rs): consumes ll-loom's B2-sealed LoomContract/
+# LoomState/seat surface and ll-core's typed ids/receipt-chain to answer
+# loom/pane/bay/wait/dispatch/events methods over the TopicHub — never a
+# concurrent, not-yet-sealed ll-loom module (t2.4's ll-loom/ll-memory work is
+# a disjoint file lease from this task).
+ll-core = { path = "../ll-core" }
+ll-loom = { path = "../ll-loom" }
 serde = { version = "1.0.228", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "1.0.150", default-features = false, features = ["std"] }
+# `bay_authority.rs` (HIGH-1 fix): loads the vendored `bays/<bay_id>.toml`
+# manifests into the daemon's own authoritative bay-envelope registry at
+# startup. A leaf dependency only -- does not add a crate-to-crate DAG edge
+# (ll-daemon must not depend on ll-cli, which owns the full `BayManifest`
+# type; this module only ever needs `id`/`permission_envelope`).
+toml = "0.8.23"
+# T2.d runtime.rs: the accept loop's clean SIGTERM/SIGINT shutdown uses
+# signal-hook's `flag` module (a safe, `#![forbid(unsafe_code)]`-compatible
+# wrapper — the crate's own internal syscall plumbing is unsafe, this crate
+# never writes `unsafe` itself). `default-features = false` drops the
+# "channel"/"iterator" feature set entirely (an async-notification style
+# this daemon does not use); `flag`/`low_level::{register,unregister,raise}`
+# are unconditionally compiled either way.
+signal-hook = { version = "0.3.18", default-features = false }
+# t2.5's mvp.rs (pre-declared by this fiber per the B4 file-lease split;
+# see lib.rs's module docs) needs the capsule/store surface; adding the dep
+# here now means t2.5 only has to author the module, not touch this
+# manifest (t2.d is the sole B4 writer of this file).
+ll-memory = { path = "../ll-memory" }
+
+[[bin]]
+name = "lattice-daemon"
+path = "src/bin/lattice-daemon.rs"
 
 [lints]
 workspace = true

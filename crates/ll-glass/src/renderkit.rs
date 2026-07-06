@@ -8,6 +8,7 @@
 //! (`DESIGN_P1.md` §3): downstream fibers consume it without editing any
 //! file under this path.
 
+pub mod age;
 pub mod budget;
 pub mod color;
 pub mod error;
@@ -18,6 +19,7 @@ pub mod spine;
 pub mod sparkline;
 pub mod staleness;
 
+pub use age::{annotate_with_age, event_age_label, format_age};
 pub use budget::{collapse, ActiveAlarm, AlarmBudgetResult, RenderedAlarm, ALARM_BUDGET};
 pub use color::Color;
 pub use error::RenderError;

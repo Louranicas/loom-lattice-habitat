@@ -8,6 +8,33 @@ description = "LoomLattice Habitat: ll-loom (build phase P2)"
 publish = false
 
 [dependencies]
+# ll-loom boundary law (ARCHITECTURE_CRATES.md §1): Loom Engine — contracts,
+# genomes binding, lifecycle FSM, stacks, scoring ledger, Loom Test lint. No
+# pane/terminal code, no provider SDKs.
+ll-core = { path = "../ll-core" }
+# T2.4: the metabolize door (`ll_loom::metabolize`) is the single-DOOR
+# admission POLICY over `ll_memory::CapsuleStore`'s persistence/tamper-
+# evidence layer — DAG edge ll-loom -> ll-memory -> ll-core, no cycle.
+ll-memory = { path = "../ll-memory" }
+serde = { version = "1.0.228", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0.150", default-features = false, features = ["std"] }
+schemars = { version = "1.2.1", default-features = false, features = ["derive"] }
+thiserror = { version = "2.0.18", default-features = false }
+# T2.1 content-hash: LoomContract's canonical-serialization hash is computed
+# locally (sha2/hex, pinned to the same resolved versions ll-core already
+# uses) rather than via a public ll-core re-export — ll-core's lib.rs only
+# re-exports `hashutil::genesis_hash`, not `sha256_hex` (crate-private), and
+# T2.1's file lease does not include editing ll-core.
+sha2 = { version = "0.10.9", default-features = false, features = ["std"] }
+hex = { version = "0.4.3", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+# T2.2 lifecycle/seating property tests (illegal-transition rejection over
+# the full LoomState pair space; reseat identity/memory/receipt-continuity
+# invariants). Minimal feature set: this crate's proptest usage is plain
+# `proptest!`/`prop_oneof!`/`Just` strategies over a small closed enum, no
+# process-forking (`fork`/`timeout`) or regex-based string generation needed.
+proptest = { version = "1.11.0", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

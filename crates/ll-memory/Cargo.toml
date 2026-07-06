@@ -8,6 +8,22 @@ description = "LoomLattice Habitat: ll-memory (build phase P7)"
 publish = false
 
 [dependencies]
+# T2.4 (pulled forward from the P7 roadmap slot per the spine's file-lease:
+# "ll-memory (capsule store)"): capsule content-hash-chain persistence.
+# ll-memory's boundary law ("no live service control") permits ordinary file
+# IO — unlike ll-core (no IO at all) — so this crate is exactly where the
+# lattice's durable memory-capsule storage belongs.
+ll-core = { path = "../ll-core" }
+serde = { version = "1.0.228", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0.150", default-features = false, features = ["std"] }
+thiserror = { version = "2.0.18", default-features = false }
+# Capsule content-hash: computed locally (sha2/hex, pinned to the same
+# resolved versions the rest of the workspace uses) rather than via a public
+# ll-core re-export — ll-core's lib.rs only re-exports `hashutil::genesis_hash`,
+# not `sha256_hex` (crate-private). Same precedent as `ll_loom::contract`'s
+# `content_hash` (see that module's docs for the full rationale).
+sha2 = { version = "0.10.9", default-features = false, features = ["std"] }
+hex = { version = "0.4.3", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

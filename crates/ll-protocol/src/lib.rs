@@ -33,6 +33,7 @@ mod error;
 mod event;
 mod id;
 mod message;
+mod methods;
 mod response;
 mod schema;
 mod version;
@@ -45,6 +46,7 @@ pub use error::{
 pub use event::Event;
 pub use id::MessageId;
 pub use message::{Message, MessageKind};
+pub use methods::*;
 pub use response::{Response, ResponseOutcome};
 pub use schema::{
     artifact_path, compare_against_artifact, generate_schema_document, write_schema_document,

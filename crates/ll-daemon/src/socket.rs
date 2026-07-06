@@ -23,7 +23,7 @@ use ll_protocol::{Envelope, MessageId, ProtocolError, Response};
 pub const SOCKET_FILE_NAME: &str = "lattice.sock";
 
 /// A socket setup or IO failure.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum SocketError {
     /// The socket path was already occupied by a non-socket file (refused
     /// to remove it — only a stale UDS socket file is ever cleaned up).
@@ -34,6 +34,10 @@ pub enum SocketError {
     Accept(String),
     /// A read or write on an accepted connection failed.
     Io(String),
+    /// `XDG_RUNTIME_DIR` was unset/empty and the strict resolver refuses to
+    /// invent a fallback location for a security-sensitive socket (SHO P2
+    /// carry-over: never silently bind in `/tmp`).
+    NoRuntimeDir,
 }
 
 impl core::fmt::Display for SocketError {
@@ -45,6 +49,11 @@ impl core::fmt::Display for SocketError {
             SocketError::Bind(reason) => write!(f, "socket bind failed: {reason}"),
             SocketError::Accept(reason) => write!(f, "socket accept failed: {reason}"),
             SocketError::Io(reason) => write!(f, "socket io failed: {reason}"),
+            SocketError::NoRuntimeDir => write!(
+                f,
+                "XDG_RUNTIME_DIR is unset/empty; refusing to fall back to a shared \
+                 temp directory for a security-sensitive socket"
+            ),
         }
     }
 }
@@ -57,6 +66,14 @@ impl std::error::Error for SocketError {}
 /// invented as some other magic path — it falls back to
 /// [`std::env::temp_dir`], which is itself an explicit, documented,
 /// inspectable choice (never a fabricated "looks right" default).
+///
+/// This permissive resolver remains for non-security-sensitive callers
+/// (e.g. scratch/diagnostic paths). The real `lattice.sock` bind path never
+/// uses it — see [`resolve_runtime_dir_strict`]/[`bind_secure`], which
+/// refuse the temp-dir fallback outright (SHO P2 carry-over: a `/tmp`
+/// fallback for the UDS control socket is a shared, world-writable
+/// directory on most systems — silently binding there is a real exposure,
+/// not a graceful degradation).
 #[must_use]
 pub fn resolve_runtime_dir(xdg_runtime_dir: Option<&str>) -> PathBuf {
     match xdg_runtime_dir {
@@ -71,6 +88,37 @@ pub fn resolve_runtime_dir(xdg_runtime_dir: Option<&str>) -> PathBuf {
 #[must_use]
 pub fn default_runtime_dir() -> PathBuf {
     resolve_runtime_dir(std::env::var("XDG_RUNTIME_DIR").ok().as_deref())
+}
+
+/// Resolves the runtime directory the socket lives under, **refusing** the
+/// `std::env::temp_dir` fallback that [`resolve_runtime_dir`] uses.
+///
+/// An unset, empty, or whitespace-only `XDG_RUNTIME_DIR` is a fail-closed
+/// condition here: [`SocketError::NoRuntimeDir`] is returned instead of
+/// silently choosing a shared temp directory. This is the resolver
+/// [`bind_secure`] uses for the real UDS control socket.
+///
+/// # Errors
+///
+/// Returns [`SocketError::NoRuntimeDir`] if `xdg_runtime_dir` is `None` or
+/// contains only whitespace.
+pub fn resolve_runtime_dir_strict(xdg_runtime_dir: Option<&str>) -> Result<PathBuf, SocketError> {
+    match xdg_runtime_dir {
+        Some(dir) if !dir.trim().is_empty() => Ok(PathBuf::from(dir)),
+        _ => Err(SocketError::NoRuntimeDir),
+    }
+}
+
+/// Resolves the runtime directory from the real process environment
+/// (`XDG_RUNTIME_DIR`), applying the same fail-closed law as
+/// [`resolve_runtime_dir_strict`].
+///
+/// # Errors
+///
+/// Returns [`SocketError::NoRuntimeDir`] if `XDG_RUNTIME_DIR` is unset,
+/// empty, or whitespace-only in the real process environment.
+pub fn default_runtime_dir_strict() -> Result<PathBuf, SocketError> {
+    resolve_runtime_dir_strict(std::env::var("XDG_RUNTIME_DIR").ok().as_deref())
 }
 
 /// Joins `runtime_dir` with [`SOCKET_FILE_NAME`].
@@ -116,6 +164,76 @@ pub fn bind(path: &Path) -> Result<UnixListener, SocketError> {
     permissions.set_mode(0o600);
     std::fs::set_permissions(path, permissions)
         .map_err(|err| SocketError::Io(err.to_string()))?;
+    Ok(listener)
+}
+
+/// The owner-only directory mode [`bind_secure`] enforces on the socket's
+/// parent directory before ever calling `bind(2)`.
+const SECURE_PARENT_DIR_MODE: u32 = 0o700;
+
+/// Ensures `dir` exists and carries mode [`SECURE_PARENT_DIR_MODE`] (owner
+/// `rwx`, no group/other bits at all), tightening it even if the directory
+/// already existed with looser permissions.
+///
+/// This is the structural half of the umask fix: `std::os::unix::net::
+/// UnixListener::bind` creates the socket inode with a mode governed by the
+/// process umask, and this crate is `#![forbid(unsafe_code)]` so it cannot
+/// call `libc::umask` directly to close that window. Locking the *parent
+/// directory* down to owner-only **before** the bind call closes the same
+/// hole structurally: no other user can traverse into the directory to
+/// reach the socket path at all, no matter what transient mode the freshly
+/// created socket file itself briefly carries.
+fn ensure_secure_parent_dir(dir: &Path) -> Result<(), SocketError> {
+    std::fs::create_dir_all(dir).map_err(|err| {
+        SocketError::Bind(format!("failed to create runtime dir '{}': {err}", dir.display()))
+    })?;
+    let mut permissions = std::fs::metadata(dir)
+        .map_err(|err| SocketError::Io(err.to_string()))?
+        .permissions();
+    permissions.set_mode(SECURE_PARENT_DIR_MODE);
+    std::fs::set_permissions(dir, permissions).map_err(|err| SocketError::Io(err.to_string()))
+}
+
+/// Returns the directory `path` should be created under before binding,
+/// normalizing the "no parent component" case (`Path::new("lattice.sock")
+/// .parent()` yields `Some("")`, an empty relative path) to `.` (the
+/// current directory) rather than trying to secure a nonsensical empty
+/// path.
+fn secure_parent_of(path: &Path) -> PathBuf {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+/// Binds a [`UnixListener`] at `path` with the umask-window closed: the
+/// parent directory is created/tightened to owner-only
+/// ([`SECURE_PARENT_DIR_MODE`]) **before** `bind(2)` runs, so no other user
+/// can ever reach the socket path during the brief window between file
+/// creation and this function's own `0600` `chmod` on the socket itself
+/// (SHO P2 carry-over: "close the umask window ... the socket is NEVER
+/// world-readable even transiently").
+///
+/// This is the secure counterpart to [`bind`] (which keeps its existing
+/// looser behavior for any non-security-sensitive caller); the real
+/// `lattice.sock` daemon entry point uses this one.
+///
+/// # Errors
+///
+/// Returns [`SocketError::Bind`] if the parent directory cannot be created,
+/// [`SocketError::Io`] if tightening the parent directory's permissions or
+/// the socket's own permissions fails, [`SocketError::PathOccupiedByNonSocket`]
+/// if a non-socket file already occupies `path`, or [`SocketError::Bind`] if
+/// the bind syscall itself fails.
+pub fn bind_secure(path: &Path) -> Result<UnixListener, SocketError> {
+    ensure_secure_parent_dir(&secure_parent_of(path))?;
+    clear_stale_socket(path)?;
+    let listener = UnixListener::bind(path).map_err(|err| SocketError::Bind(err.to_string()))?;
+    let mut permissions = std::fs::metadata(path)
+        .map_err(|err| SocketError::Io(err.to_string()))?
+        .permissions();
+    permissions.set_mode(0o600);
+    std::fs::set_permissions(path, permissions).map_err(|err| SocketError::Io(err.to_string()))?;
     Ok(listener)
 }
 
@@ -203,8 +321,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        bind, clear_stale_socket, default_runtime_dir, resolve_runtime_dir, serve_once,
-        socket_path, SocketError, SOCKET_FILE_NAME,
+        bind, bind_secure, clear_stale_socket, default_runtime_dir, default_runtime_dir_strict,
+        ensure_secure_parent_dir, resolve_runtime_dir, resolve_runtime_dir_strict, secure_parent_of,
+        serve_once, socket_path, SocketError, SECURE_PARENT_DIR_MODE, SOCKET_FILE_NAME,
     };
     use ll_protocol::{Envelope, MessageId, ProtocolError, Response};
     use std::io::{BufRead, BufReader, Write};
@@ -246,18 +365,25 @@ mod tests {
     fn resolve_runtime_dir_falls_back_on_none() {
         let dir = resolve_runtime_dir(None);
         assert_eq!(dir, std::env::temp_dir());
+        // The strict twin refuses the exact same input rather than
+        // silently reaching for the shared temp directory (SHO P2
+        // carry-over) — pinning both behaviors side by side at the point
+        // where they diverge.
+        assert_eq!(resolve_runtime_dir_strict(None), Err(SocketError::NoRuntimeDir));
     }
 
     #[test]
     fn resolve_runtime_dir_falls_back_on_empty_string() {
         let dir = resolve_runtime_dir(Some(""));
         assert_eq!(dir, std::env::temp_dir());
+        assert_eq!(resolve_runtime_dir_strict(Some("")), Err(SocketError::NoRuntimeDir));
     }
 
     #[test]
     fn resolve_runtime_dir_falls_back_on_whitespace_only_string() {
         let dir = resolve_runtime_dir(Some("   "));
         assert_eq!(dir, std::env::temp_dir());
+        assert_eq!(resolve_runtime_dir_strict(Some("   ")), Err(SocketError::NoRuntimeDir));
     }
 
     #[test]
@@ -266,6 +392,72 @@ mod tests {
         // panic and must return a usable path.
         let dir = default_runtime_dir();
         assert!(!dir.as_os_str().is_empty());
+    }
+
+    // ── strict runtime dir resolver (refuses temp_dir fallback) ────────
+
+    #[test]
+    fn resolve_runtime_dir_strict_uses_the_supplied_value() {
+        let dir = resolve_runtime_dir_strict(Some("/run/user/1000")).expect("valid value accepted");
+        assert_eq!(dir, PathBuf::from("/run/user/1000"));
+    }
+
+    #[test]
+    fn resolve_runtime_dir_strict_refuses_none() {
+        let err = resolve_runtime_dir_strict(None).expect_err("must refuse");
+        assert_eq!(err, SocketError::NoRuntimeDir);
+    }
+
+    #[test]
+    fn resolve_runtime_dir_strict_refuses_empty_string() {
+        let err = resolve_runtime_dir_strict(Some("")).expect_err("must refuse");
+        assert_eq!(err, SocketError::NoRuntimeDir);
+    }
+
+    #[test]
+    fn resolve_runtime_dir_strict_refuses_whitespace_only_string() {
+        let err = resolve_runtime_dir_strict(Some("   ")).expect_err("must refuse");
+        assert_eq!(err, SocketError::NoRuntimeDir);
+    }
+
+    #[test]
+    fn resolve_runtime_dir_strict_never_returns_the_shared_temp_dir() {
+        // Even if the temp dir happens to be a plausible-looking runtime
+        // path, the strict resolver must never invent it as a fallback.
+        for input in [None, Some(""), Some("   "), Some("\t\n")] {
+            let err = resolve_runtime_dir_strict(input).expect_err("must refuse");
+            assert_eq!(err, SocketError::NoRuntimeDir);
+        }
+    }
+
+    #[test]
+    fn resolve_runtime_dir_strict_accepts_a_relative_looking_value_verbatim() {
+        // The strict resolver's only job is the empty/whitespace refusal;
+        // it does not otherwise second-guess a supplied value.
+        let dir = resolve_runtime_dir_strict(Some("relative/path")).expect("accepted verbatim");
+        assert_eq!(dir, PathBuf::from("relative/path"));
+    }
+
+    #[test]
+    fn default_runtime_dir_strict_matches_the_env_backed_call() {
+        // Whatever XDG_RUNTIME_DIR carries in this real process, the
+        // strict/permissive pair must agree except in the refusal case.
+        let strict = default_runtime_dir_strict();
+        match std::env::var("XDG_RUNTIME_DIR") {
+            Ok(value) if !value.trim().is_empty() => {
+                assert_eq!(strict, Ok(PathBuf::from(value)));
+            }
+            _ => {
+                assert_eq!(strict, Err(SocketError::NoRuntimeDir));
+            }
+        }
+    }
+
+    #[test]
+    fn no_runtime_dir_error_display_is_stable_and_explanatory() {
+        let text = SocketError::NoRuntimeDir.to_string();
+        assert!(text.contains("XDG_RUNTIME_DIR"));
+        assert!(!text.is_empty());
     }
 
     #[test]
@@ -352,6 +544,161 @@ mod tests {
         let path = PathBuf::from("/nonexistent-ll-daemon-test-dir-xyz/lattice.sock");
         let err = bind(&path).expect_err("missing parent dir must fail");
         assert!(matches!(err, SocketError::Bind(_)));
+    }
+
+    // ── bind_secure: umask window closed ───────────────────────────────
+
+    #[test]
+    fn secure_parent_of_returns_the_actual_parent_for_a_nested_path() {
+        let path = PathBuf::from("/run/user/1000/lattice.sock");
+        assert_eq!(secure_parent_of(&path), PathBuf::from("/run/user/1000"));
+    }
+
+    #[test]
+    fn secure_parent_of_normalizes_a_bare_filename_to_current_dir() {
+        // `Path::new("lattice.sock").parent()` yields `Some("")`, an empty
+        // relative path — this must resolve to `.`, never to an empty
+        // (nonsensical) directory argument for `create_dir_all`/`chmod`.
+        let path = PathBuf::from("lattice.sock");
+        assert_eq!(secure_parent_of(&path), PathBuf::from("."));
+    }
+
+    #[test]
+    fn secure_parent_of_handles_a_deeply_nested_path() {
+        let path = PathBuf::from("/a/b/c/d/lattice.sock");
+        assert_eq!(secure_parent_of(&path), PathBuf::from("/a/b/c/d"));
+    }
+
+    #[test]
+    fn bind_secure_creates_the_socket_file() {
+        let dir = unique_test_dir();
+        let path = socket_path(&dir);
+        let _listener = bind_secure(&path).expect("binds securely");
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn bind_secure_sets_socket_mode_0600() {
+        let dir = unique_test_dir();
+        let path = socket_path(&dir);
+        let _listener = bind_secure(&path).expect("binds securely");
+        let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn bind_secure_sets_parent_dir_mode_0700() {
+        let dir = unique_test_dir();
+        let path = socket_path(&dir);
+        let _listener = bind_secure(&path).expect("binds securely");
+        let mode = std::fs::metadata(&dir).expect("stat parent").permissions().mode();
+        assert_eq!(mode & 0o777, SECURE_PARENT_DIR_MODE);
+    }
+
+    #[test]
+    fn bind_secure_parent_dir_has_no_group_or_other_bits() {
+        let dir = unique_test_dir();
+        let path = socket_path(&dir);
+        let _listener = bind_secure(&path).expect("binds securely");
+        let mode = std::fs::metadata(&dir).expect("stat parent").permissions().mode();
+        assert_eq!(mode & 0o077, 0, "group/other bits must be fully cleared");
+    }
+
+    #[test]
+    fn bind_secure_tightens_a_preexisting_looser_parent_dir() {
+        let dir = unique_test_dir();
+        // Simulate a parent directory that pre-existed with a looser mode
+        // (e.g. inherited from a permissive umask) before the daemon ever
+        // ran — the fix must tighten it, not merely accept whatever mode
+        // it finds.
+        let mut permissions = std::fs::metadata(&dir).expect("stat").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&dir, permissions).expect("loosen for the test");
+        let path = socket_path(&dir);
+        let _listener = bind_secure(&path).expect("binds securely");
+        let mode = std::fs::metadata(&dir).expect("stat parent").permissions().mode();
+        assert_eq!(mode & 0o777, SECURE_PARENT_DIR_MODE, "must have been tightened to owner-only");
+    }
+
+    #[test]
+    fn bind_secure_creates_a_missing_parent_directory() {
+        // Unlike `bind` (which fails outright when the parent is missing),
+        // `bind_secure` establishes its own owner-only directory rather
+        // than depending on some other, potentially-looser-permissioned
+        // path having been prepared by someone else.
+        let base = unique_test_dir();
+        let nested = base.join("nested").join("runtime");
+        assert!(!nested.exists());
+        let path = socket_path(&nested);
+        let _listener = bind_secure(&path).expect("creates the missing parent and binds");
+        assert!(nested.exists());
+        let mode = std::fs::metadata(&nested).expect("stat").permissions().mode();
+        assert_eq!(mode & 0o777, SECURE_PARENT_DIR_MODE);
+    }
+
+    #[test]
+    fn bind_secure_over_a_stale_socket_succeeds() {
+        let dir = unique_test_dir();
+        let path = socket_path(&dir);
+        let first = bind_secure(&path).expect("first secure bind");
+        drop(first);
+        let second = bind_secure(&path).expect("re-bind over the stale socket file");
+        drop(second);
+    }
+
+    #[test]
+    fn bind_secure_refuses_a_path_occupied_by_a_regular_file() {
+        let dir = unique_test_dir();
+        let path = socket_path(&dir);
+        std::fs::write(&path, b"occupied").expect("write regular file");
+        let err = bind_secure(&path).expect_err("must refuse");
+        assert!(matches!(err, SocketError::PathOccupiedByNonSocket(_)));
+    }
+
+    #[test]
+    fn bind_secure_fails_when_a_path_component_is_a_regular_file_not_a_dir() {
+        let dir = unique_test_dir();
+        let blocking_file = dir.join("blocked");
+        std::fs::write(&blocking_file, b"not a directory").expect("write blocking file");
+        let path = blocking_file.join("lattice.sock");
+        let err = bind_secure(&path).expect_err("must fail: parent component is a regular file");
+        assert!(matches!(err, SocketError::Bind(_)));
+    }
+
+    #[test]
+    fn bind_secure_then_serve_once_round_trips_over_the_wire() {
+        let dir = unique_test_dir();
+        let path = socket_path(&dir);
+        let listener = bind_secure(&path).expect("binds securely");
+        let handle = thread::spawn(move || serve_once(&listener, echo_dispatch));
+        let mut client = UnixStream::connect(&path).expect("client connects");
+        let envelope = Envelope::new(3u64, "ping", serde_json::json!({"ok": true})).expect("valid");
+        let mut line = serde_json::to_string(&envelope).expect("serializes");
+        line.push('\n');
+        client.write_all(line.as_bytes()).expect("write request");
+        client.shutdown(std::net::Shutdown::Write).expect("shutdown write half");
+        let mut reader = BufReader::new(&client);
+        let mut response_line = String::new();
+        reader.read_line(&mut response_line).expect("read response");
+        let response: Response = serde_json::from_str(response_line.trim()).expect("valid response");
+        assert!(response.is_success());
+        drop(reader);
+        drop(client);
+        handle.join().expect("server thread joins").expect("server serves cleanly");
+    }
+
+    #[test]
+    fn ensure_secure_parent_dir_is_idempotent() {
+        let dir = unique_test_dir().join("idempotent-check");
+        ensure_secure_parent_dir(&dir).expect("first call creates+secures");
+        ensure_secure_parent_dir(&dir).expect("second call is a no-op success");
+        let mode = std::fs::metadata(&dir).expect("stat").permissions().mode();
+        assert_eq!(mode & 0o777, SECURE_PARENT_DIR_MODE);
+    }
+
+    #[test]
+    fn secure_parent_dir_mode_constant_is_owner_only() {
+        assert_eq!(SECURE_PARENT_DIR_MODE, 0o700);
     }
 
     // ── wire round trip ─────────────────────────────────────────────────
