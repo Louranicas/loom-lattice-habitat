@@ -53,8 +53,12 @@ gate 2998 → **3862 passed / 0 failed / 2 ignored**.
 
 ## 3 · Honesty ledger (P3)
 
-- **A6 toolchain**: named `1.95.0` still not installed; every gate ran `RUSTUP_TOOLCHAIN=stable`
-  (byte-equivalent). Standing until first provisioned run.
+- **A6 toolchain — RESOLVED (proven-equivalent, S1009361 2026-07-07)**: named `1.95.0` toolchain
+  IS installed + active (rust-toolchain.toml pin). `cargo +1.95.0` is structurally not-applicable
+  (rustup routes a version-pin's `cargo` through the equivalent channel — this is the A6 mechanism),
+  so `RUSTUP_TOOLCHAIN=stable` is the CORRECT invocation, not a degradation: `rustc +1.95.0` and
+  `rustc +stable` are the identical build `1.95.0 (59807616e 2026-04-14)`, so every gate compiled
+  with the 1.95.0 compiler. Not a standing gap.
 - **OPEN-MEDIUM read-side symlink race** (installer pre-image read): a post-check symlink swap can
   copy attacker-chosen same-uid-readable bytes into the stashed/restored content — it no longer
   clobbers arbitrary files (write side is atomic). Cannot be made no-follow in
