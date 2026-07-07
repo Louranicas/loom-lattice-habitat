@@ -103,3 +103,24 @@ allow-git = []
 github = []
 gitlab = []
 bitbucket = []
+
+# ── advisories (`cargo deny check advisories`, LIVE lane only — needs the RustSec DB) ─────────────
+# Door-4 resolution (S1009363, Luke-authorized 2026-07-07). The advisory lane surfaces four findings;
+# the split is deliberate and honest:
+#   • RUSTSEC-2026-0204 (crossbeam-epoch invalid pointer deref) — the ONLY real vulnerability — was
+#     FIXED, not ignored: `cargo update -p crossbeam-epoch` bumped 0.9.18 -> 0.9.20 (semver-compatible,
+#     lockfile-only, no zellij touch). It is deliberately ABSENT from the ignore list below so a
+#     future regression to <0.9.20 correctly re-reddens the lane.
+#   • The three below are UNMAINTAINED advisories (not vulnerabilities), each reaching the tree ONLY
+#     transitively through `zellij-utils`/`zellij-tile` 0.43.1 (the wasm plugin host for glass-spine +
+#     lattice-navigator). Zellij is the hand-patched 0.44.3/0.43.1 substrate that must NEVER be
+#     upgraded (charter D7 / the a4c68619 patch) — so these cannot be bumped without moving zellij,
+#     which is forbidden. They are unmaintained-not-vulnerable, have no known exploit, and their
+#     transitive origin is D7-frozen; documented risk-acceptance is the correct disposition. Re-triage
+#     if any acquires a `vulnerability` advisory or if zellij's pin ever legitimately moves.
+[advisories]
+ignore = [
+    { id = "RUSTSEC-2025-0052", reason = "async-std discontinued (unmaintained, not a vuln); transitive via zellij-utils 0.43.1 only; zellij pin is D7-frozen so unbumpable; no known exploit" },
+    { id = "RUSTSEC-2024-0375", reason = "atty unmaintained (not a vuln); transitive via zellij-utils 0.43.1 only; zellij pin is D7-frozen; std::io::IsTerminal replacement not reachable without moving zellij" },
+    { id = "RUSTSEC-2024-0370", reason = "proc-macro-error unmaintained (not a vuln); transitive via zellij-utils 0.43.1 only; zellij pin is D7-frozen so unbumpable; no known exploit" },
+]
