@@ -1,0 +1,27 @@
+# Hermes Glass — Rungs (T4.4b, `P4_COMMS_PLANE_SCHEMATICS_LL20260707.md` §5:
+# "Hermes Glass — rung health render (stale NEVER green, ISA-18.2 kit
+# as-built)"). cadence_ms = 2000 (documentation only; not read by
+# ModuleContract::from_toml_str).
+id = "rungs"
+title = "Hermes Glass — Comms Ladder Rungs"
+topic = "lattice://hermes/rungs"
+
+[[alarm]]
+id = "fleet_ctl_dead"
+priority = "critical"
+message = "the comms ladder's last-resort rung (fleet-ctl) is unreachable"
+
+[[alarm]]
+id = "rung_dead"
+priority = "high"
+message = "a comms-ladder rung is unreachable"
+
+[[alarm]]
+id = "majority_dead"
+priority = "medium"
+message = "more than half of the tracked comms-ladder rungs are unreachable"
+
+[[alarm]]
+id = "in_flight_backlog"
+priority = "low"
+message = "a rung has an unusually large number of in-flight dispatches"

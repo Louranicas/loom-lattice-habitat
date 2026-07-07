@@ -1,0 +1,33 @@
+# Warden Glass — Consent Audit (T4.4b, `P4_COMMS_PLANE_SCHEMATICS_LL20260707.md`
+# §5/§7: "Warden Glass — consent_audit feed + extended invariants (F7)" /
+# invariant #9 (receipt-coverage audit, T4.6-fed, typed seam only here).
+# cadence_ms = 2000 (documentation only; not read by
+# ModuleContract::from_toml_str).
+id = "consent_audit"
+title = "Warden Glass — Consent Audit"
+topic = "lattice://warden/consent_audit"
+
+[[alarm]]
+id = "consent_refused"
+priority = "critical"
+message = "a Watcher/bay mutation attempt was refused"
+
+[[alarm]]
+id = "receipt_coverage_missing"
+priority = "critical"
+message = "an expected receipt-producing event has no matching receipt (invariant #9)"
+
+[[alarm]]
+id = "evolution_apply_pending"
+priority = "medium"
+message = "an evolution-apply consent decision awaits human review"
+
+[[alarm]]
+id = "consent_feed_overflow"
+priority = "low"
+message = "the consent-audit feed exceeds this module's row budget"
+
+[[alarm]]
+id = "receipt_coverage_pending"
+priority = "journal"
+message = "the receipt-coverage reconciler has not yet produced a report"

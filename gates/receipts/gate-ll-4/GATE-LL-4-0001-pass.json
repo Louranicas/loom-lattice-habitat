@@ -1,0 +1,150 @@
+{
+  "schema": "fable.receipt.v1",
+  "id": "GATE-LL-4-0001",
+  "ts": "2026-07-07T02:55:00Z",
+  "actor": "claude-agent-orchestrator (conductor, S1009363 zero-touch) · lease.ll.p4",
+  "action": "GATE-LL-4:comms-plane-seal",
+  "permission_class": "read",
+  "verdict": "pass",
+  "gate": "GATE-LL-4",
+  "phase": "P4",
+  "hash_method": "sha256(hex) of json.dumps(this object minus hash_self, indent=2, insertion-order, ensure_ascii=False, no trailing newline); hash_prev = predecessor GATE-LL-3 hash_self (chain lineage genesis->4534022d(G2)->4574ec16(G3)->this). Self-describing + mechanically reproducible; supersedes the undocumented P2/P3 method (honest improvement, lineage preserved).",
+  "evidence": [
+    {
+      "kind": "validation_cmd",
+      "value": "RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=./target cargo test --workspace"
+    },
+    {
+      "kind": "tests_passed",
+      "value": "4635"
+    },
+    {
+      "kind": "tests_failed",
+      "value": "0"
+    },
+    {
+      "kind": "tests_ignored",
+      "value": "3 (live-lane: 2 pre-existing + 1 receipt-coverage drift)"
+    },
+    {
+      "kind": "tests_delta",
+      "value": "+773 vs P3 baseline 3862 (3862->4635)"
+    },
+    {
+      "kind": "clippy",
+      "value": "--all-targets -D warnings + pedantic clean (exit 0), workspace-wide, PIPESTATUS-gated"
+    },
+    {
+      "kind": "gate_stack",
+      "value": "PASS (exit 0); R2 supply-chain deny rung 14/0 Goodhart-guard-proven; autolock schema DEGRADED = P0/F6 scope not P4"
+    },
+    {
+      "kind": "G6_clean_room",
+      "value": "herdr grep = 13 files, disclaimers + public-behavior citations only, zero code derivation"
+    },
+    {
+      "kind": "HEAD_pin",
+      "value": "c47f4f13147b021d97a614fc82d7f8fe5d9afd5f (no P4 commit during build/remediation; conductor seals here)"
+    },
+    {
+      "kind": "arming_read_never_write",
+      "value": "0 factory.authorize.* write hits across new P4 surfaces; claims_leases mirrors READS only"
+    },
+    {
+      "kind": "T4.1_blackboard",
+      "value": "12-table own-code store (std-only, no SQLite); migrations-as-truth; schema_parity red-on-seeded-drift green-on-tree; events append-only; receipts compose ll-core ReceiptChain (81 tests)"
+    },
+    {
+      "kind": "T4.2_dispatch",
+      "value": "queue+scheduler same-pane serialization + 150ms pacing + latest-wins; READBACK-SEAL; ruling-3036 SendPermit(()) unforgeable sole-gate; 60-fixture corpus-through-REAL-pipeline 0 unsafe sends; zero-interleave proptest (73 tests)"
+    },
+    {
+      "kind": "T4.3_bridges",
+      "value": "8-bridge registry + breaker FSM (Closed/Open/HalfOpen 5/3/10) full table; URL-validate-at-parse (BUG-033 class out); ME /api/health; LCM honest rc=5; PV2 registration client (F6, recorded-fixture, live behind daemon lane); dead=degraded never green (110 tests)"
+    },
+    {
+      "kind": "T4.4_ladder_glass",
+      "value": "4-rung ladder (zellij pipe->KV durable->PV2 UDS->fleet-ctl); KV dispatch survives daemon-kill (GATE-LL-4 criterion #4, 2 hermetic kill drills); Hermes+Warden Glass stale-never-green (128 tests)"
+    },
+    {
+      "kind": "T4.5_consent",
+      "value": "command-admission classifier; Watcher structurally read-only first-branch; external_write absent unarmed; CommandIntent carries NO authority (P2 HIGH-1 scar closed); every decision writes 1 consent_audit row; admit() resolves ALL authority from authoritative store (84 tests)"
+    },
+    {
+      "kind": "T4.6_receipt_coverage",
+      "value": "R-15/NA-5: expected-vs-actual reconciler over gate-map required-receipts; seeded fail-open reddens; coverage receipt on green only (no-green-without-receipt both ways); Warden invariant #9 feed; live-lane drift tripwire vs real gate-map (71 tests)"
+    },
+    {
+      "kind": "T4.7_judge_liveness",
+      "value": "R-16/NA-6 FAIL-CLOSED: 4-state seat classifier; REQUIRED_JUDGE_SEATS=[cross-family-sho]; RequiredSeatMissing refuse; typed DegradedAuthorization (§11.4); SealPermitted vs SealRefused type-distinct; starved-judge REFUSES seal never degrades (76 tests)"
+    },
+    {
+      "kind": "R2_supply_chain",
+      "value": "deny.toml grounded in real 388-pkg graph; hermetic offline cargo-deny bans/licenses/sources rung + Goodhart seeded-ban fixture; advisory scan live-lane honest-degraded (discharges P2/P3 MED carryover mechanism; advisory currently red on pre-existing crossbeam-epoch<-zellij transitive = risk-register)"
+    },
+    {
+      "kind": "build_wf",
+      "value": "wf_563a4eed-348 (13 agents, 0 errors, ~1h56m; A1->B1{T4.1,R2}->B2{T4.2,T4.3,T4.5}->B3{T4.4}->B4{T4.6,T4.7}->assembler zero-fix->3 judges)"
+    },
+    {
+      "kind": "conduct",
+      "value": "contract ratified route.decision seq 3038 (chained 3037->3038); R1-R6 rulings bound"
+    },
+    {
+      "kind": "pulse",
+      "value": "wf_451a18b6-d9a ARCHISTRATOR helm-lane FULL GREEN (5/5 lanes, 2/2 judges, chimera clear; route.decision seq 3039; WFE2 #42-46; LCM honest rc=5)"
+    },
+    {
+      "kind": "in_workflow_judges",
+      "value": "forge-tester PASS 92 (4607 independent summed) · agent-claim-verifier PASS 0.97 VERIFIED-CLEAN · forge-security-architect PASS 90 no-Crit/High"
+    },
+    {
+      "kind": "live_cross_family_sho",
+      "value": "headless pi 0.80.3 (GPT-family): FAIL/58->FAIL/63->FAIL/66->PASS/70/SEAL across 3 remediation rounds; caught 3 HIGH (arming + bay-resolver + evolution-bundle caller-authority forge) same-family judges scored LOW/absent; ALL closed structurally (external exploit probes E0603/E0308/E0061); caller-supplied-authority CLASS terminated"
+    },
+    {
+      "kind": "fail_closed_proof",
+      "value": "seal withheld 3x on cross-family FAIL; each remediation independently main-loop re-gated (4607->4621->4621->4635) + re-judged; the P2/P3 lesson compounded a third campaign"
+    },
+    {
+      "kind": "required_receipts",
+      "value": "GATE-LL-4 gate receipt (this) minted; consent_audit rows = live BlackboardStore table (hermetic tests exercise it); dispatch seal receipts = ll-core hash-chain composed; WFE2 milestone mirror = pulse stage events #42-46 durable (live emission)"
+    },
+    {
+      "kind": "risk_register",
+      "value": "advisory-lane red (crossbeam-epoch + 3 unmaintained via zellij transitive, NOT this diff) · OPEN-MED read-side installer symlink race (P2 carryover, Phase-2 openat) · INFO adversarial ManifestError swallow · MED cargo-deny advisory findings now VISIBLE (progress: rung wired)"
+    }
+  ],
+  "links": [
+    {
+      "kind": "design",
+      "value": "DESIGN_P4.md"
+    },
+    {
+      "kind": "schematics",
+      "value": "../loom-lattice/P4_COMMS_PLANE_SCHEMATICS_LL20260707.md"
+    },
+    {
+      "kind": "verdict_r1",
+      "value": "state/loomlattice/sho-p4-verdict.md (FAIL/58)"
+    },
+    {
+      "kind": "verdict_r2",
+      "value": "sho-p4-reverdict.md (FAIL/63)"
+    },
+    {
+      "kind": "verdict_r3",
+      "value": "sho-p4-reverdict2.md (FAIL/66)"
+    },
+    {
+      "kind": "verdict_r4",
+      "value": "sho-p4-reverdict3.md (PASS/70/SEAL)"
+    },
+    {
+      "kind": "ledger",
+      "value": "state/loomlattice/campaign-ledger.md"
+    }
+  ],
+  "hash_prev": "4574ec16fc13a49c5e6935468995d2fbd4b0fcf4a68e46bcb914131ce8475410",
+  "hash_self": "671d37dbe323a6fdbf972945141878189243c827f2683bbeb5051157d4f19632"
+}

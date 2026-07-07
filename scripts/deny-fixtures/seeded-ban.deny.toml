@@ -1,0 +1,21 @@
+# scripts/deny-fixtures/seeded-ban.deny.toml — Goodhart guard fixture (R2 supply-chain rung).
+#
+# NOT the real supply-chain policy (that is `deny.toml` at the repo root). This is a deliberately
+# mutated overlay used ONLY by `scripts/deny-selftest.sh` to prove the `cargo deny check bans`
+# mechanism actually bites: it bans `libc`, a crate independently verified present in this
+# workspace's real dependency graph (see `deny-selftest.sh`'s `seed_crate_present` check), and the
+# self-test asserts `cargo deny --offline --config <this file> check bans` exits non-zero.
+#
+# If a future cargo-deny upgrade or workspace change makes this config start passing (exit 0)
+# despite `libc` still being present, that is the Goodhart-guard tripwire firing: the checker has
+# stopped checking, and `deny-selftest.sh` fails loudly rather than the supply-chain rung silently
+# going toothless. Never promote this file to be the real policy; never remove the `libc` ban
+# without picking a different still-present crate to re-seed against.
+
+[bans]
+wildcards = "allow"
+allow-wildcard-paths = true
+multiple-versions = "allow"
+deny = [
+    { crate = "libc", reason = "SEEDED FIXTURE BAN — proves the bans mechanism bites (deny-selftest.sh); libc is a real, always-present dependency, not a hypothetical" },
+]

@@ -1548,6 +1548,7 @@ dependencies = [
 name = "ll-comms"
 version = "0.1.0"
 dependencies = [
+ "ll-agent",
  "ll-core",
  "ll-protocol",
  "proptest",
@@ -1598,6 +1599,7 @@ version = "0.1.0"
 name = "ll-glass"
 version = "0.1.0"
 dependencies = [
+ "ll-comms",
  "ll-core",
  "ll-protocol",
  "serde",

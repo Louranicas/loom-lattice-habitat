@@ -1,0 +1,27 @@
+# Hermes Glass — Bridges (T4.4b, `P4_COMMS_PLANE_SCHEMATICS_LL20260707.md`
+# §4/§5: federation with honesty — renders `ll_comms::bridges::breaker::
+# BreakerState` per bridge). cadence_ms = 5000 (documentation only; not
+# read by ModuleContract::from_toml_str).
+id = "bridges"
+title = "Hermes Glass — Bridge Registry"
+topic = "lattice://hermes/bridges"
+
+[[alarm]]
+id = "bridge_open"
+priority = "critical"
+message = "a federated bridge's breaker is open"
+
+[[alarm]]
+id = "multiple_bridges_open"
+priority = "high"
+message = "more than one federated bridge's breaker is open"
+
+[[alarm]]
+id = "bridge_half_open"
+priority = "medium"
+message = "a federated bridge's breaker is probing recovery (half-open)"
+
+[[alarm]]
+id = "latency_high"
+priority = "low"
+message = "a federated bridge's last probe latency exceeded the healthy threshold"

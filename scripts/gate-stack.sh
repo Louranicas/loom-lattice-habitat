@@ -101,6 +101,32 @@ else
   degraded=1
 fi
 
+# ── 5. R2 supply-chain rung (conductor ruling R2): `cargo deny check bans licenses sources
+#        --offline`, delegated to gate-deny.sh (no logic duplication — see its own header for the
+#        full lane contract, the Goodhart-guard self-test it runs, and why `advisories` is
+#        deliberately excluded here and lives in gate-stack-live.sh instead). Exit contract: 0 =
+#        PASS, 1 = FAIL (a real bans/licenses/sources finding, or the Goodhart guard proved the
+#        rung has gone toothless — both are real defects), 2 = BLOCKED (cargo-deny not installed).
+#        Unlike gate-mirror-readonly's BLOCKED (an anomaly, since that file must already exist),
+#        cargo-deny's absence is an environment condition, not a code regression — treated as
+#        DEGRADED here, matching this script's own "if cargo-deny is installed" conditional. ──
+if [ -f "scripts/gate-deny.sh" ]; then
+  bash "scripts/gate-deny.sh"
+  deny_rc=$?
+  if [ "$deny_rc" -eq 0 ]; then
+    ll_log "gate-stack" "PASS — R2 supply-chain rung (cargo-deny bans+licenses+sources, Goodhart guard proven)"
+  elif [ "$deny_rc" -eq 1 ]; then
+    ll_log "gate-stack" "FAIL — R2 supply-chain rung reported a real finding or a toothless guard (rc=1; see message above)"
+    overall_rc=1
+  else
+    ll_log "gate-stack" "DEGRADED — R2 supply-chain rung BLOCKED (rc=${deny_rc}; cargo-deny likely not installed in this environment)"
+    degraded=1
+  fi
+else
+  ll_log "gate-stack" "PENDING — scripts/gate-deny.sh not yet landed (R2)"
+  degraded=1
+fi
+
 if [ "$overall_rc" -ne 0 ]; then
   echo "== gate-stack: FAIL =="
   exit 2

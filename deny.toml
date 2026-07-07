@@ -1,0 +1,105 @@
+# deny.toml — LoomLattice Habitat supply-chain rung (conductor ruling R2).
+#
+# Backs the hermetic `cargo deny check bans licenses sources --offline` rung wired into
+# `scripts/gate-stack.sh` (see that script's header for the full lane contract) plus the
+# network-requiring `cargo deny check advisories` rung wired into `scripts/gate-stack-live.sh`
+# (advisories are LIVE-lane only — they need to reach the RustSec advisory database).
+#
+# Provenance of the `[licenses].allow` list: every entry below is a license atom that actually
+# appears in `cargo metadata --format-version 1` over this workspace's real dependency graph as of
+# the P4 comms-plane build (388 external packages). It is NOT a generic "anything permissive"
+# allowlist copy-pasted from elsewhere — re-derive it with:
+#   cargo metadata --format-version 1 | jq -r '[.packages[] | select(.source != null) | .license] | unique'
+# and re-run `cargo deny check licenses` after touching any crate's dependencies; a new atom in that
+# unique-list output that is not below is a real signal, not noise, and must be triaged (added here
+# only if the license is actually acceptable, never silently rubber-stamped).
+#
+# Weak/strong-copyleft note: `r-efi` ships `MIT OR Apache-2.0 OR LGPL-2.1-or-later` — this is an OR
+# expression, so it is satisfied by the MIT/Apache-2.0 atoms already below; LGPL-2.1-or-later is
+# deliberately NOT added to the allow list (we never need it to be the satisfying arm, and leaving it
+# off means a future crate that ships LGPL-*-only* — no OR alternative — correctly fails the rung
+# instead of silently passing).
+
+[graph]
+all-features = false
+no-default-features = false
+
+[output]
+feature-depth = 1
+
+# ── licenses (`cargo deny check licenses`) ──────────────────────────────────────────────────────
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "0BSD",
+    "CC0-1.0",
+    "Zlib",
+    "MPL-2.0",
+    "Unlicense",
+    "WTFPL",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+]
+confidence-threshold = 0.8
+exceptions = []
+
+[licenses.private]
+ignore = false
+registries = []
+
+# ── bans (`cargo deny check bans`) ──────────────────────────────────────────────────────────────
+# wildcards = "deny": a `*` version requirement pins nothing and silently drifts onto whatever the
+# registry serves next — that is exactly the supply-chain failure mode this rung exists to catch.
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Intra-workspace path dependencies (e.g. `ll-comms = { path = "../ll-comms" }`) resolve to an
+# implicit `*` version requirement in cargo's own model — that is a structural property of a
+# path-only workspace member reference, not the "version pinned nowhere, drifts onto whatever the
+# registry serves next" failure mode this rung exists to catch (those two things look identical to
+# `wildcards` unless told apart). `allow-wildcard-paths` is exactly that carve-out: it still denies
+# a real `crate-name = "*"` on a registry dependency, it only stops flagging same-workspace path
+# deps. Crates/*/Cargo.toml is out of this fiber's write lease, so widening every intra-workspace
+# dependency with an explicit version field is not an option here — this config-level carve-out is.
+allow-wildcard-paths = true
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+allow-workspace = true
+allow = []
+# Known-bad / unmaintained crates, hard-denied so an incoming dependency bump can never reintroduce
+# them silently. Every entry here is verified ABSENT from the current tree (see
+# scripts/deny-selftest.sh, which proves the *mechanism* bites using a crate that IS present instead
+# of relying on these never firing). Rationale per entry:
+#   - ansi_term: unmaintained (RUSTSEC-2021-0139), superseded by owo-colors/anstyle/nu-ansi-term.
+#   - term_size: unmaintained, superseded by terminal_size.
+#   - failure: unmaintained, superseded by thiserror/anyhow.
+#   - error-chain: unmaintained, superseded by thiserror/anyhow.
+deny = [
+    { crate = "ansi_term", reason = "unmaintained (RUSTSEC-2021-0139); use owo-colors/anstyle/nu-ansi-term" },
+    { crate = "term_size", reason = "unmaintained; use terminal_size" },
+    { crate = "failure", reason = "unmaintained; use thiserror/anyhow" },
+    { crate = "error-chain", reason = "unmaintained; use thiserror/anyhow" },
+]
+skip = []
+skip-tree = []
+
+# ── sources (`cargo deny check sources`) ────────────────────────────────────────────────────────
+# Diet posture: crates.io only, no git sources. A crate resolving from anywhere else is itself a
+# supply-chain finding worth surfacing (unknown-registry/unknown-git default to "deny" upstream in
+# recent cargo-deny; pinned explicitly here so the behaviour does not silently change on upgrade).
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[sources.allow-org]
+github = []
+gitlab = []
+bitbucket = []

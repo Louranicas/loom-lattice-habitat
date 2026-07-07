@@ -1,0 +1,27 @@
+# Review Glass — Judge Liveness (T4.7, `P4_COMMS_PLANE_SCHEMATICS_LL20260707.md`
+# §8: "Judge-liveness, FAIL-CLOSED (R-16/NA-6 — the twice-vindicated lesson)").
+# cadence_ms = 2000 (documentation only; not read by
+# ModuleContract::from_toml_str).
+id = "judge_liveness"
+title = "Review Glass — Judge Liveness"
+topic = "lattice://review/judge_liveness"
+
+[[alarm]]
+id = "judge_unseated"
+priority = "critical"
+message = "no judge currently occupies this seat"
+
+[[alarm]]
+id = "judge_stale"
+priority = "high"
+message = "a judge seat's evidence has aged past the staleness window"
+
+[[alarm]]
+id = "judge_starved"
+priority = "medium"
+message = "a seated judge has rendered zero verdicts in the current judging window"
+
+[[alarm]]
+id = "judge_saturated"
+priority = "low"
+message = "a live judge never refutes anything: the refute-rate floor is not met"

@@ -9,10 +9,13 @@ publish = false
 
 [dependencies]
 # ll-comms boundary (ARCHITECTURE_CRATES.md §1-2): attention ledger, reception
-# afferent surface, attention-load budget. No terminal emulator internals. P3
-# fibers T3.3 (attention), T3.6 (reception), T3.7 (attention_budget).
-# Dependency set pre-registered by the P3 architect (amendment A1) so coder
-# fibers never touch this manifest.
+# afferent surface, attention-load budget, blackboard, dispatch, bridge
+# registry + breaker FSM, comms ladder, consent/envelope, receipt-coverage
+# audit. No terminal emulator internals. P3 fibers T3.3 (attention), T3.6
+# (reception), T3.7 (attention_budget); P4 fibers T4.1 (blackboard), T4.2
+# (dispatch), T4.3 (bridges), T4.5 (consent), T4.4a (ladder), T4.6
+# (receipt_coverage). Dependency set pre-registered by the P3/P4 architects
+# (amendment A1) so coder fibers never touch this manifest.
 #
 # ll-core supplies the lattice.receipt.v1 chain the ack/silence receipts (T3.3),
 # GATE-LL-RECEPTION receipts (T3.6), and silence-debt receipts (T3.7) mint into.
@@ -20,6 +23,14 @@ ll-core = { path = "../ll-core" }
 # T3.6 reception rides the ll_protocol::Event / topic-frame wire shapes
 # (a READ, render-purity preserved) — consumed, never forked.
 ll-protocol = { path = "../ll-protocol" }
+# P4 D2 (conductor ruling seq 3036 / R3): T4.2's dispatch pipeline gates every
+# send through `ll_agent::authority::actuation::actuation_send_permitted` —
+# the sole production actuation gate (never re-implemented here, DO-NOT-
+# RE-MINT). DAG-safety: ll-agent depends only on ll-core (no ll-comms edge
+# anywhere in its dependency closure), so `ll-comms -> ll-agent` closes no
+# cycle. `dispatch::permit::SendPermit` is the compile-impossible-bypass
+# token this edge exists for (SilenceReceipt precedent, `attention::silence`).
+ll-agent = { path = "../ll-agent" }
 serde = { version = "1.0.228", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "1.0.150", default-features = false, features = ["std"] }
 # thiserror-style error enums (house pattern: ll-core/ll-loom).
