@@ -1,0 +1,62 @@
+{
+  "schema": "fable.receipt.v1",
+  "id": "GATE-LL-8-0001",
+  "ts": "2026-07-10T06:35:33Z",
+  "actor": "cortex (Claude, S1009370 P8) — T8.2 session-restore/remote hermetic lane",
+  "action": "GATE-LL-8:remote-session-restore-seal",
+  "permission_class": "read",
+  "verdict": "pass",
+  "gate": "GATE-LL-8",
+  "phase": "P8",
+  "hash_method": "sha256(hex) of json.dumps(this object minus hash_self, indent=2, insertion-order, ensure_ascii=False, no trailing newline); hash_prev = predecessor hash_self (chain ...->c42a598b(G7)->7eb0ba28(G9)->this). Same documented method as every prior gate receipt; lineage preserved (Path C, S1009370).",
+  "evidence": [
+    {
+      "kind": "validation_cmd",
+      "value": "cargo test -p ll-daemon -p ll-cli — PASS in the fresh hermetic dry-run copy (2026-07-10) and in RE-GATE#5 (workspace 7732/0/3, ${PIPESTATUS[0]}-gated)"
+    },
+    {
+      "kind": "hermetic_criterion_snapshot",
+      "value": "lattice.snapshot.v1 round-trip byte-stable over fixtures (T8.2, crates/ll-daemon/src/persist/snapshot.rs)"
+    },
+    {
+      "kind": "hermetic_criterion_watch_readonly",
+      "value": "watch lane non-mutating BY TYPE, not discipline: loop returns Result<Infallible, WatchError> — a mutation path cannot be written without changing the signature (crates/ll-daemon/src/persist/watch.rs)"
+    },
+    {
+      "kind": "hermetic_criterion_fdio",
+      "value": "persist writes fd-relative (openat/O_NOFOLLOW/renameat via safe rustix wrappers) — the FS-TOCTOU scar class caught by the cross-family judge in seven consecutive phases, closed by construction here"
+    },
+    {
+      "kind": "hermetic_criterion_mobile_fixtures",
+      "value": "mobile observe/approve fixtures green (T8.2)"
+    },
+    {
+      "kind": "lane",
+      "value": "split — hermetic core SEALED here; LIVE remote thin-client smoke (scope-min H2) = live_requirement, disclosed OPEN, honest-degraded off-habitat, never fabricated"
+    },
+    {
+      "kind": "judge",
+      "value": "same cross-family SHO chain as GATE-LL-9 (RE-JUDGE#8 PASS/95/SEAL-OK, sho-p8-r8-verdict-gpt.md)"
+    }
+  ],
+  "links": [
+    {
+      "kind": "design",
+      "value": "DESIGN_P8.md"
+    },
+    {
+      "kind": "gate_map",
+      "value": "../loom-lattice/gates/gate-map.toml (GATE-LL-8)"
+    },
+    {
+      "kind": "predecessor",
+      "value": "gates/receipts/gate-ll-9/GATE-LL-9-0001-pass.json"
+    },
+    {
+      "kind": "ledger",
+      "value": "state/loomlattice/campaign-ledger.md"
+    }
+  ],
+  "hash_prev": "7eb0ba28997ab80692f654248831ade4dce8be7545239cc08deb386c8efe4531",
+  "hash_self": "3db010319f24a6c6746c9078c027d5e7ac5e7df065efdd93c40be235289e5919"
+}

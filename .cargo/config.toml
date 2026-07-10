@@ -1,0 +1,44 @@
+# LL-GENESIS P8 remediation r1 (Finding 1 -- intermittent `cargo test
+# --workspace` exit 101).
+#
+# Root cause (reproduced 15/23 full-workspace runs during remediation):
+# `crates/ll-cli/src/profiles/store.rs` -- a P8-FROZEN surface, see
+# `state/loomlattice/p8-frozen-surfaces.md5` row 10; its content must not be
+# edited under this remediation's laws -- declares a single process-global
+# `static TMP_NAME_COUNTER: AtomicU64` (store.rs:264) shared by every
+# `#[test]` in the `ll-cli` lib test binary that calls `apply`/`revert`. Two
+# Round-2/3 security regression tests
+# (`create_temp_exclusive_refuses_after_exhausting_every_retry_against_a_persistently_poisoned_name`,
+# `apply_refuses_when_the_temp_file_name_is_preempted_by_a_symlink_and_leaves_the_target_untouched`)
+# read a lower-bound baseline via `peek_tmp_counter()`, then pre-place decoy
+# symlinks across a FINITE window (`TMP_POISON_WINDOW = 500` consecutive
+# counter values), betting that `create_temp_exclusive`'s next
+# `MAX_TEMP_ATTEMPTS` (8) real calls will land inside it "however many OTHER
+# tests' writes interleave first" (store.rs's own comment) -- an assumption
+# that is unsound under libtest's default intra-binary thread pool (=
+# logical CPU count, 16 on this host): with enough OTHER
+# `apply`/`revert`-calling tests racing on other threads, the shared counter
+# drifts past the 500-window before this test's own real attempts run, so a
+# previously-poisoned name comes up FRESH and the test fails
+# non-deterministically.
+#
+# Cargo already runs each package's test BINARY sequentially under plain
+# `cargo test --workspace` (no cross-binary process concurrency observed --
+# each "running N tests" block completes before the next begins); the ONLY
+# concurrency exposing this race is libtest's own thread pool WITHIN the
+# `ll-cli` binary. Pinning it to 1 removes all inter-test interleaving,
+# which deterministically closes this specific race (verified clean across
+# repeated full-workspace runs at threads=1, vs. ~65% flake rate at the
+# default thread count on this host). Measured cost: ~4.4s -> ~11.5s for one
+# full `cargo test --workspace` invocation.
+#
+# This is a workspace-wide MITIGATION, not the underlying fix -- the real
+# fix lives inside the frozen file (e.g. deriving temp-name uniqueness from
+# something that doesn't require guessing a live, unboundedly-contended
+# global counter, or giving these two tests an injectable/deterministic
+# candidate-name source instead of `peek_tmp_counter`'s racy lower bound).
+# Luke door: unfreeze `crates/ll-cli/src/profiles/store.rs` in a follow-up
+# phase, fix the isolation defect at its source, then remove this pin to
+# restore full test-thread parallelism workspace-wide.
+[env]
+RUST_TEST_THREADS = "1"

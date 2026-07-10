@@ -8,6 +8,20 @@ description = "LoomLattice Habitat: ll-evolution (build phase P0-stub)"
 publish = false
 
 [dependencies]
+# P8-6 (`apply_thread`, `docs/design/EVOLUTION_APPLY_THREAD.md`): the typed
+# ApplyRequest terminal bundle mints/resolves refusal-and-accept receipts
+# ONLY through the workspace's one `ll_core::ReceiptChain` writer — the same
+# seam `ll-router`/`ll-runbook`/`ll-cli` already use (never a second receipt
+# format). This crate's pre-existing `StubReceipt` fixture is untouched,
+# in-memory-only `GATE-LL-10-STUB` documentation and stays that way; it is
+# NOT a second writer for the new typed thread.
+ll-core = { path = "../ll-core" }
+
+[dev-dependencies]
+# `apply_thread`'s "every public path terminates in refusal-with-receipt"
+# property test (the ll-loom/ll-comms/ll-agent proptest feature set: std
+# strategies, `prop_oneof!`/`Just` over small closed enums, no fork/regex).
+proptest = { version = "1.11.0", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

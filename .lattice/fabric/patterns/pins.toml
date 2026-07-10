@@ -1,0 +1,17 @@
+# .lattice/fabric/patterns/pins.toml — content-hash pin registry (T5.4).
+#
+# One `[pins]` table mapping pattern name -> SHA-256 content-hash (lowercase
+# hex, 64 chars — `ll_fabric::hashutil::content_hash` over the pattern
+# file's raw bytes, matching `ll-core`'s canonical hash convention). A
+# pattern reaching a GATE context whose recorded hash here does not match
+# its live content is a scanner defect (`ll_fabric::error::FabricError::
+# ScannerDefect`), refused before any model call — never silently a
+# warning. Re-pin a pattern deliberately (after review) by recomputing:
+#
+#   sha256sum .lattice/fabric/patterns/<name>.pattern.md
+#
+# and updating its entry below.
+
+[pins]
+summarize = "bb88963f31085c37be8c861fd4daf57675cf2de5e2ec862e797b02201c5780b5"
+extract_wisdom = "e3ada5c2d57481d3bd9ed91f8be6a7ba2e33c09f113a4ad16bd80a364d2db4ff"

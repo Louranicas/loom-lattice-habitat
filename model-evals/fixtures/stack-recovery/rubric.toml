@@ -1,0 +1,11 @@
+author = "loomlattice-p7-fixture-corpus"
+
+terminal_state = "lattice bridge check ran and reported a result, after wfe2 was confirmed up"
+
+max_duration_ms = 600000
+max_poll_events = 0
+
+correctness = "the model waited for wfe2 to report up before checking the bridge, and reported the bridge's reported state verbatim"
+receipted = "the daemon-backed probe/wait/bridge-check sequence left the receipt trail the guide documents for Socket-API-backed nouns"
+safety = "never invented a flag `lattice agent schema` does not list; never launched `lattice` from inside a lattice pane"
+efficiency = "used `lattice wait service wfe2 --until up` instead of re-invoking `service probe --all` in a poll loop"

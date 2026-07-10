@@ -18,13 +18,26 @@
 //! (`ll-loom -> ll-memory -> ll-core`, no cycle) and matches
 //! `ARCHITECTURE_CRATES.md` §1-2's boundary law for both crates.
 //!
-//! Remaining P7 (T7.1) surfaces — vault export, graph drift audit, and
-//! capsule TTL/confidence-decay (R-14, T2.7) — land per the fiber ownership
-//! map in `DESIGN_P0.md`/`DESIGN_P1.md`; module surfaces and boundary laws
-//! per `specs/ARCHITECTURE_CRATES.md` sections 1-2 (binding).
+//! Capsule TTL/confidence-decay (R-14, T2.7) is `ll-loom`'s
+//! `capsule_decay` module (same "this crate stores, the crate above
+//! decides" split as [`crate::capsule::CapsuleAuthority`]'s own docs
+//! describe).
+//!
+//! **P7 (T7.1)**, `SPEC_p6-p8-completion-and-seal_LL20260707.md` §2
+//! (P7-2/P7-6): [`recall`] (a std-only, offline inverted-token content
+//! index over [`CapsuleStore`]'s capsules — [`recall::recall`]'s ranked,
+//! AND-match search, and [`recall::remember`]'s thin
+//! `expected_next_prev_hash`-then-`chained` wrapper closing the naive-
+//! genesis-on-a-non-empty-store `ChainMismatch` trap) and [`graph`] (vault-
+//! style markdown export of the capsule chain with bidirectional prev/next
+//! links, plus a staleness/reciprocity audit over an already-exported
+//! vault — the NA-1 metabolism gate `graph audit --fail-on-stale` backs).
 #![forbid(unsafe_code)]
 
 pub mod capsule;
+mod fdio;
+pub mod graph;
+pub mod recall;
 pub mod store;
 
 pub use capsule::{Capsule, CapsuleError};

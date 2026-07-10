@@ -1,0 +1,185 @@
+# Risk Register — `GATE-LL-9` STRIDE + Secrets Scan Residuals (T8.1) · P8 · 2026-07-09
+
+> Back to: `gates/gate-map.snapshot.toml` (`GATE-LL-9` row) · `crates/ll-gate/src/stride.rs` ·
+> `crates/ll-gate/tests/stride.rs` · `DESIGN_P7.md` (prior-phase residuals carried forward below).
+
+## Purpose
+
+`GATE-LL-9`'s hermetic criteria (`gates/gate-map.snapshot.toml`) name a BLOCK rule: Critical/High
+STRIDE or secrets-scan findings must number **zero** before the gate can seal. Medium/Low findings
+are explicitly tracked here instead of blocking (`"Critical/High = 0 open (BLOCK rule); Medium/Low
+-> risk register (T8.1)"`). This document is the register that criterion points to. Every entry
+below either (a) was found live by `ll_gate::stride::{run_stride_pass, run_secrets_scan}` running
+against the real, shipped `loom-lattice-habitat` tree (reproducible: `cargo test -p ll-gate --test
+stride real_tree_stride_pass_known_residual_is_pinned_medium_not_a_silent_regression`), or (b) is a
+pre-existing residual carried forward from an earlier phase's own honest-residuals section, for
+which this fiber (T8.1, STRIDE/security) does not own the affected file and therefore does not
+attempt a fix — per this fiber's own build law: "Critical/High findings = report ... (DO NOT fix
+files you don't own); Medium/Low -> append to docs/risk-register.md."
+
+As of this writing, **zero Critical/High findings exist** on the real tree (`GATE-LL-9`'s BLOCK
+rule is satisfied) — see `real_tree_stride_pass_has_zero_block_count` and
+`real_tree_secrets_scan_is_clean` in `crates/ll-gate/tests/stride.rs` for the live, regression-pinned
+proof. The entries below are all Medium or Low.
+
+## Open residuals
+
+### RISK-001 (Medium) — `ll-daemon::socket::bind` never secures its parent directory before `bind(2)`
+
+- **Surface / category:** Socket (`ll-daemon::socket` + `ll-daemon::runtime`) / Denial of Service.
+- **Check:** `socket-parent-dir-secured-before-bind` (`crates/ll-gate/src/stride.rs`).
+- **Location:** `crates/ll-daemon/src/socket.rs:158` (`pub fn bind`).
+- **Finding:** `ll-daemon/src/socket.rs` exports two `pub fn`s that construct a `UnixListener` at a
+  given path: `bind` (line 158, the older, looser-behavior function) and `bind_secure` (line 228,
+  the umask-window-closed hardened function — its own doc states plainly: "This is the secure
+  counterpart to `bind` ... the real `lattice.sock` daemon entry point uses this one"). `bind`
+  never calls `ensure_secure_parent_dir` at all before its own `UnixListener::bind` call, so a
+  caller reaching for `bind` instead of `bind_secure` gets the umask-window-open behavior
+  `bind_secure`'s doc explicitly names as the vulnerability it closes.
+- **Why Medium, not High/Critical:** the real, live daemon entry point
+  (`crates/ll-daemon/src/runtime.rs:394`) exclusively calls `socket::bind_secure` — verified live
+  (`rg -n 'socket::bind_secure' crates/ll-daemon/src/runtime.rs` — the only non-test call site in
+  the crate). Every non-test call to the bare `bind` anywhere in the workspace today is inside
+  `ll-daemon/src/socket.rs`'s own `#[cfg(test)] mod tests` (verified: `rg -n '\bbind\(' crates/
+  ll-daemon/src/socket.rs` shows every hit at line >= 497, inside the test module starting at line
+  321). So the umask-window-open path is **not reachable from any current production code path** —
+  the residual is that `bind` remains a `pub fn`, a live *latent* footgun for any future caller
+  (in this crate or a downstream one) who imports `bind` instead of `bind_secure` without reading
+  either doc closely.
+- **Not fixed here:** `ll-daemon/src/socket.rs` is outside this fiber's (F1, T8.1) file lease
+  (`crates/ll-gate/{src/stride.rs, src/lib.rs module line, tests/stride.rs}` +
+  `docs/risk-register.md` only); `socket.rs` is also not on the `p8-frozen-surfaces.md5` list, so a
+  future fiber that DOES own it may address this directly.
+- **Suggested remediation (for whichever fiber next touches `ll-daemon::socket`):** either (a)
+  narrow `bind`'s visibility to `pub(crate)` (or remove it) once its only remaining callers are its
+  own tests, forcing every external caller through `bind_secure`; or (b) fold `bind`'s body into
+  calling `ensure_secure_parent_dir` unconditionally too, collapsing the two functions into one
+  hardened path with no looser sibling. Either closes this finding to zero without touching
+  `bind_secure` itself.
+- **Regression pin:** `crates/ll-gate/tests/stride.rs::
+  real_tree_stride_pass_known_residual_is_pinned_medium_not_a_silent_regression` asserts the real
+  tree carries exactly this one finding, at exactly this check/surface/category/severity — if a
+  future edit changes the finding set (fixes this one, or introduces a new one), that test fails
+  and forces conscious triage rather than silent drift in either direction.
+
+### RISK-002 (Low) — `ll-memory/src/store.rs` `persist` still conflates missing-vs-unreadable parent-open (carried forward, P7)
+
+- **Surface:** not one of `GATE-LL-9`'s five named surfaces (ll-memory is outside this gate's
+  scope); carried forward here only because it is an open, undischarged Low finding from the prior
+  phase's own honest-residuals section and this register is the natural place to keep it visible
+  going into P8.
+- **Source:** `DESIGN_P7.md` ("Honest residuals"): `ll-memory/src/store.rs` `persist` (~:266-274)
+  "still conflates missing-vs-unreadable parent-open — but it is a WRITE path that fail-closes via
+  `StoreError::Write` (not a gate false-green); diagnostic-classification debt only." Also recorded
+  at `gates/receipts/gate-ll-6/STATUS.md`.
+- **Status:** open (Luke @ 0.A door, per `DESIGN_P7.md`'s own "Luke doors" list: "store.rs:274
+  persist LOW — diagnostic-classification hardening on the write path"). Not owned by this fiber;
+  `ll-memory` is not one of `GATE-LL-9`'s five named surfaces and its `fdio.rs`/`store.rs` files are
+  on `state/loomlattice/p8-frozen-surfaces.md5` (consume-only).
+
+### RISK-003 (Low) — Two pre-existing concurrency-race test flakes (carried forward, P6/P7)
+
+- **Location:** `crates/ll-cli/src/cmd/skill.rs` (env-var test), `crates/ll-cli/src/profiles/
+  store.rs` (`TMP_NAME_COUNTER` test).
+- **Source:** `DESIGN_P6.md` ("Pre-existing unrelated `cmd/skill.rs` env-var test flake (0/15
+  repro, outside P6 scope)"); `DESIGN_P7.md` and `gates/receipts/gate-ll-6/STATUS.md` ("2
+  pre-existing concurrency-race test flakes in untouched files ... both pass single-threaded, not
+  P7 regressions").
+- **Status:** both files are untouched by this fiber; `profiles/store.rs` is additionally on
+  `state/loomlattice/p8-frozen-surfaces.md5` (consume-only). Both tests pass reliably under
+  single-threaded execution (`cargo test -- --test-threads=1`); the flake is a test-harness
+  parallelism artifact (shared env var / shared temp-name counter across concurrently-run tests in
+  the same binary), not a production defect, and not new to this build.
+
+## Methodology note
+
+`run_stride_pass` and `run_secrets_scan` (`crates/ll-gate/src/stride.rs`) are deterministic,
+source-grounded scanners (banned-pattern scans and structural "required marker present /
+correctly ordered" assertions), the same two shapes `crate::patterns` already established for
+`GATE-LL-0`'s T0.6 anti-pattern scanner. Both scanners were run against the real, shipped workspace
+tree (not a fixture) to produce this register; `crates/ll-gate/tests/stride.rs` pins the exact
+result (zero Critical/High, exactly the one Medium finding above, zero secrets-scan findings) as a
+live regression guard — any future change to either the scanned surfaces or the checks themselves
+that shifts this result will fail that test and require a conscious update to this document, never
+a silent drift in either direction.
+
+## RISK-002 — `live_cross_family_sho_detail` log echo (LOW, defence-in-depth, CLOSED)
+
+**Class:** log injection / shortcut-over-ground-truth.
+**Found:** P8 main loop (self-disclosed to the cross-family SHO before it judged the round).
+
+`scripts/security-gate.sh` echoed the receipt's free-form `live_cross_family_sho_detail`
+value raw into `ll_log`. `ll_log` emits one `\n`-terminated line, and `scripts/seal.sh`
+captures the security-gate's log and `sed`-indents it into the seal transcript a human
+reads. A `detail` value carrying an embedded newline forged a line **byte-identical** to
+the gate's own real success message (`[security-gate] PASS (b.3.hash) receipt sha256
+verified`); an embedded `\033` could emit ANSI escapes over already-printed text.
+
+**Severity LOW, not blocking, and the reasoning matters:** no machine decision consumes
+that log — `seal.sh` gates on security-gate.sh's **exit code** (`if ! ( ... ) >"$log"`)
+and only re-prints the text — and writing the `detail` field already presupposes the
+ability to write the receipt being verified. The exposure is deceiving a *human* reading
+a transcript they trust.
+
+**Closed anyway** (`ll_sanitize_for_log`, `scripts/gate-common.sh`): drops every
+non-printable byte and truncates to 200 chars, at the **sink** only — the raw value stays
+raw on the JSON path where `jq --arg` escapes it correctly. Pinned by
+`chk_detail_cannot_inject_a_forged_log_line` (`scripts/security-gate-selftest.sh`), which
+reproduces the pre-fix injection inline and asserts 0 forged lines / exactly 1 log line /
+no ESC byte afterwards.
+
+## RISK-003 — `at_seal_test_count` recorded the last crate, not the workspace total (was HIGH, CLOSED pre-mint)
+
+**Class:** receipt integrity / the P5 receipt-vs-tree-drift scar, re-instantiated by the
+very code whose comment claimed to close it.
+**Found:** P8 main loop, independently, while auditing `seal.sh`'s use of the captured
+security-gate log. `seal.sh` had never been run without `--check`, so **nothing was ever
+minted** with the bad value.
+
+`scripts/seal.sh` computed the GATE-LL-SEAL receipt's `at_seal_test_count` as:
+
+    cargo test --workspace --lib 2>/dev/null | grep -oE '[0-9]+ passed' | tail -1 | ...
+
+Two defects, both measured live:
+1. `tail -1` took the **last crate's** count. Measured: **146**, while **6975** tests pass
+   across **18** crates — the final seal receipt of the entire campaign would have carried
+   a test count wrong by ~48x.
+2. Piping cargo into `grep` made `$?` belong to the last pipe stage, so a **failing** test
+   run still yielded a plausible number (the charter's `${PIPESTATUS[0]}` scar).
+
+**Closed:** the count is now summed across every `test result:` line via `awk`, and the run
+is a bare command substitution whose status **is** cargo's — a non-zero exit is
+`SealRefused`, because a tree whose tests do not pass must never be sealed. Scope is
+disclosed in-code: `--lib` (6975) is deliberately narrower than the 4-stage gate's
+`cargo test --workspace` (7732); the two are not to be reconciled.
+
+Pinned by `chk_at_seal_test_count_sums_all_crates` + `chk_at_seal_test_count_is_fail_closed`
+(`scripts/seal-hermetic-selftest.sh`). Both structural pins read a **code-only** view of
+`seal.sh` (full-line comments stripped) — without that, the in-code comment documenting the
+pre-fix `tail -1` shape trips the pin forbidding it. Observed live: the pin failed on its
+first run for exactly that reason, which is also the proof it is non-vacuous. Verified to
+still bite against a genuinely reverted copy with the comments left intact.
+
+## RISK-004 — gate-map `required_receipts` prose says `lattice.receipt.v1`; as-built gate seals are `fable.receipt.v1` (LOW, docs drift, DEFERRED — three mirrors must move together)
+
+**Class:** documentation drift / SSOT-mirror coupling.
+**Found:** S1009370 Path C execution (main loop), while reconciling the seal machinery to
+Luke @ 0.A's Path C ruling (canonical gate seals = the hand-minted fable lineage).
+
+Three rows in `gates/gate-map.snapshot.toml` (`GATE-LL-0` :125, `GATE-LL-SEAL` :400,
+`GATE-LL-10-STUB` :433) describe gate receipts as "`lattice.receipt.v1`, chain-linked" in
+their `required_receipts` prose. As-built — and as ratified by the Path C ruling — every
+gate seal on disk is `fable.receipt.v1` (41 receipts, `scripts/fable_chain.py verify`
+clean). The `hermetic_criteria` mention at :118 is NOT drift (it describes the runtime
+schema's own T0.3 validation tests, which remain lattice and green).
+
+**Why LOW and deferred rather than fixed here:** no machine decision reads that prose —
+`seal.sh` consumes only `[mvp].hermetic_gates` + receipt-presence globs, and
+`security-gate.sh` (b.4) enforces the fable schema + lineage pin directly. But
+`scripts/seal-reconcile.sh` leg 1 compares the snapshot's `id + required_receipts` rows
+against BOTH the corpus SSOT (`../loom-lattice/gates/gate-map.toml`) AND the Rust fixture
+(`ll-comms` `receipt_coverage` `expected.rs`) — so the wording cannot be amended in one
+mirror without amending all three together, and the third is Rust (full re-gate). Amending
+mid-judging-window would also move audit-surface bytes under the judge. The amendment is a
+single, mechanical three-mirror pass to run post-seal (or at Luke's door), recorded here so
+it is conscious debt, never silent drift.

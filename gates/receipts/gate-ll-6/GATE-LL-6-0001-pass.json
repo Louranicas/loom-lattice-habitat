@@ -1,0 +1,130 @@
+{
+  "schema": "fable.receipt.v1",
+  "id": "GATE-LL-6-0001",
+  "ts": "2026-07-08T17:20:00Z",
+  "actor": "claude-agent-orchestrator (conductor, S1009366 zero-touch) · lease.ll.p7",
+  "action": "GATE-LL-6:memory-seal",
+  "permission_class": "read",
+  "verdict": "pass",
+  "gate": "GATE-LL-6",
+  "phase": "P7",
+  "hash_method": "sha256(hex) of json.dumps(this object minus hash_self, indent=2, insertion-order, ensure_ascii=False, no trailing newline); hash_prev = predecessor hash_self (chain lineage genesis->4534022d(G2)->4574ec16(G3)->671d37db(G4)->748d6956(G-OPS)->0866cda9(G-NAV)->this). Same documented, mechanically-reproducible method as GATE-LL-4/OPS/NAV; lineage preserved.",
+  "evidence": [
+    {
+      "kind": "validation_cmd",
+      "value": "RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=./target cargo test --workspace (main-loop independent RE-GATE #4, PIPESTATUS-gated)"
+    },
+    {
+      "kind": "tests_passed",
+      "value": "7273"
+    },
+    {
+      "kind": "tests_failed",
+      "value": "0"
+    },
+    {
+      "kind": "tests_ignored",
+      "value": "3"
+    },
+    {
+      "kind": "tests_delta",
+      "value": "+942 vs P6 baseline 6331 (6331->7273; GATE-LL-6+7 co-sealed same tree)"
+    },
+    {
+      "kind": "clippy",
+      "value": "--workspace --all-targets -D warnings + pedantic clean (exit 0), PIPESTATUS-gated, across RE-GATE #1-#4"
+    },
+    {
+      "kind": "HEAD_pin",
+      "value": "8e438f56b5824f786727be68a95dacd181e29c2a (0 rogue commits across BUILD workflow 12ag + completion pass + 3 SHO remediation rounds)"
+    },
+    {
+      "kind": "arming_read_never_write",
+      "value": "0 factory.authorize.* write hits across P7 surfaces"
+    },
+    {
+      "kind": "hermetic_criterion_metabolize_door",
+      "value": "capsule metabolize door tamper-evident + restart-survival (T2.7 capsule_decay laws intact; AdvisoryFinding P7-5 has NO authority-write method, reconcile_seed &[Capsule] non-mut; Advisory->Authoritative only via judged re_audit)"
+    },
+    {
+      "kind": "hermetic_criterion_graph_audit",
+      "value": "`graph audit --fail-on-stale` reds on seeded drift, greens after reconcile (NA-1 metabolism gate) — binary-verified: remember->audit exit1(STALE)->export->audit exit0(GREEN); false-green CLOSED (r3: exists-but-unreadable vault -> GraphError::Read not Ok(default), errno-distinguished ENOENT-benign)"
+    },
+    {
+      "kind": "hermetic_criterion_ttl_clock",
+      "value": "P7-4 real wall-clock SystemClock impl Clock injected at ll-cli edge into `metabolize --re-audit`; expiry test uses controllable clock + asserts drop-to-advisory, provably CANNOT pass with clock=None (metabolize.rs fail-closed default judge=false)"
+    },
+    {
+      "kind": "T7.1_recall",
+      "value": "ll-memory recall = std-only inverted-token index (derived-never-authoritative, rebuilt each call); `remember` reads chain tip -> Capsule::chained -> store.admit (closes naive-genesis ChainMismatch trap); recall.rs 778 LOC/56t"
+    },
+    {
+      "kind": "T7.1_graph",
+      "value": "graph.rs export_vault + audit_staleness + audit_bidi; both acceptance directions proven (seeded stale reds, reconcile greens); 1147 LOC/56t + r1/r2/r3 hardening"
+    },
+    {
+      "kind": "fs_toctou_hardened",
+      "value": "SHO caught P6-store.rs-TOCTOU-class symlink-follow arbitrary-write in NEW P7 writers (graph.rs export_vault HIGH + store.rs persist MED); CLOSED race-free via new ll-memory/fdio.rs fd-relative openat(O_DIRECTORY|O_NOFOLLOW)+O_EXCL-temp+renameat (P6-proven pattern); live-attack-verified (pre-placed symlinks -> UnsafeTarget, victim untouched); ensure_dir_no_symlink closes CLI create_dir_all residual; audit reads fd-relative (read_dir_names/read_file_no_follow)"
+    },
+    {
+      "kind": "clock_seam_law",
+      "value": "absent clock => expire/decay NOTHING (tick-clock scar honored); ll-loom stays IO-free, ll-cli is the wall-clock edge"
+    },
+    {
+      "kind": "disclosed_deps",
+      "value": "ll-cli += {ll-memory, ll-router, ll-loom prod-promoted}; ll-router += ll-core; ll-memory += rustix 0.38 features=[fs] (pinned 0.38.44, matches ll-cli, no bump); all in-workspace/lock-pinned, no crates.io additions beyond rustix"
+    },
+    {
+      "kind": "conductor_ruling",
+      "value": "claude-agent-orchestrator RATIFY D1-D7 + amendments A1-A4, spine seq 3043 (hash fae9fd9a chained off 3042)"
+    },
+    {
+      "kind": "pulse",
+      "value": "ARCHISTRATOR wf_687a461f-687 FULL GREEN width 5, 5/5 lanes + 2/2 outside judges + chimera CLEAR; WFE2 stage events #58-62 durable; hopf root+5 meso; LCM honest-degraded rc=5 anchored-unfinalized"
+    },
+    {
+      "kind": "judge",
+      "value": "live cross-family SHO (headless pi 0.80.3 via openai-codex=GPT-family): FAIL/86/BLOCK -> r1 -> PASS/88 -> r2 -> PASS/86 -> r3 -> PASS/92/SEAL-OK; caught the FS-TOCTOU HIGH + false-green MED same-family+forge-tester missed"
+    },
+    {
+      "kind": "known_flakes",
+      "value": "2 pre-existing concurrency-race test flakes in untouched files (cmd/skill.rs env-var + profiles/store.rs TMP_NAME_COUNTER); both pass single-threaded, not P7 regressions; r2 also fixed a dangerous r1 test-cleanup that ran best-effort rm -rf /tmp"
+    }
+  ],
+  "links": [
+    {
+      "kind": "design",
+      "value": "DESIGN_P7.md"
+    },
+    {
+      "kind": "spec",
+      "value": "../loom-lattice/SPEC_p6-p8-completion-and-seal_LL20260707.md (§2 P7-1..6)"
+    },
+    {
+      "kind": "gate_map",
+      "value": "../loom-lattice/gates/gate-map.toml (GATE-LL-6)"
+    },
+    {
+      "kind": "verdict_block",
+      "value": "FAIL/86 (state/loomlattice/sho-p7-verdict.md)"
+    },
+    {
+      "kind": "verdict_r1",
+      "value": "PASS/88 (sho-p7-reverdict.md)"
+    },
+    {
+      "kind": "verdict_r2",
+      "value": "PASS/86 (sho-p7-reverdict2.md)"
+    },
+    {
+      "kind": "verdict_r3",
+      "value": "PASS/92/SEAL-OK (sho-p7-reverdict3.md)"
+    },
+    {
+      "kind": "ledger",
+      "value": "state/loomlattice/campaign-ledger.md"
+    }
+  ],
+  "hash_prev": "0866cda9e55c2bf8d9c63afa23c7ef7178eef91389cfa147b004f43ec80bf99b",
+  "hash_self": "7b979aee508a56b0e3646c6bcb5f9e38cc27c8bc8b1f917a4fc53f43a6097993"
+}

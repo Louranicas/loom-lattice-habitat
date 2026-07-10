@@ -1,0 +1,4 @@
+# Vendored fixture (T5.3, R-7): this path is a FILE named `loom-dependencies`,
+# not a directory. probe_loom_dependencies must render Absent for this
+# scenario (its is_dir() check refuses to treat a file as the corpus) —
+# never a fabricated Present or Degraded.

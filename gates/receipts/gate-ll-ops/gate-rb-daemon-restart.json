@@ -1,0 +1,10 @@
+GATE-RB-01: GREEN
+GATE-RB-02: GREEN
+GATE-RB-03: GREEN
+GATE-RB-04: GREEN
+GATE-RB-05: RED (abort.safe_stop is false: abort cannot be guaranteed to safely halt mid-step)
+receipt: daemon-restart-gate-rb-01-2026-07-07T13:26:13Z
+receipt: daemon-restart-gate-rb-02-2026-07-07T13:26:13Z
+receipt: daemon-restart-gate-rb-03-2026-07-07T13:26:13Z
+receipt: daemon-restart-gate-rb-04-2026-07-07T13:26:13Z
+receipt: daemon-restart-gate-rb-05-2026-07-07T13:26:13Z

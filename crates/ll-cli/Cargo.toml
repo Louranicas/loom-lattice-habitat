@@ -14,25 +14,63 @@ schemars = "1.2.1"
 toml = "0.8.23"
 clap = { version = "4.5.60", features = ["derive"] }
 thiserror = "2.0.18"
+# profiles/store.rs (Round-3 TOCTOU close): fd-relative keymap I/O via
+# safe rustix syscall wrappers (openat/mkdirat/renameat/unlinkat/statat),
+# never a re-resolved path string -- see that module's `open_keymap_dir`
+# doc. Version pinned to match the already-locked transitive 0.38.44.
+rustix = { version = "0.38", features = ["fs"] }
 # T2.3 Socket API v1 client (client.rs/output.rs/cmd/*): ll-cli speaks the
 # ll-protocol v1 wire shapes directly over its own UDS framing rather than
-# depending on ll-daemon (keeps the production DAG shallow: ll-cli never
-# links against the daemon's dispatch table). ll-core supplies client-side
-# identifier validation (friendly local errors before a round trip).
+# depending on ll-daemon's dispatch table (keeps that surface out of this
+# binary's DAG -- see `cmd::nav`'s own narrower `ll-daemon` edge below,
+# which reaches only the stateless `nav` module, never the dispatch table).
+# ll-core supplies client-side identifier validation (friendly local errors
+# before a round trip).
 ll-protocol = { path = "../ll-protocol" }
 ll-core = { path = "../ll-core" }
-
-[dev-dependencies]
-# json_parity.rs (T2.3): builds an in-process reference Response via
-# ll-daemon's own dispatch table (and, for a handful of full-stack tests, a
-# real ephemeral test-scoped UDS socket served by ll-daemon's socket
-# module) to prove the CLI's --json output is a byte-exact protocol mirror.
-# Dev-only: never part of the shipped `lattice` binary's link graph.
+# P5/T5.5 (`cmd::{just,runbook,fabric}`): the three ops-substrate nouns call
+# their B1 crate's library API directly (never over the daemon socket, the
+# same local-file pattern `cmd::bay`'s P0 manifest-validation half already
+# established) so their run paths mint receipts via the crates' own receipt
+# seams, never a re-minted format (P5 law 1).
+ll-just = { path = "../ll-just" }
+ll-runbook = { path = "../ll-runbook" }
+ll-fabric = { path = "../ll-fabric" }
+# P7/T7.1-T7.6 composition-root wiring (W-SHARED, conductor ruling A1, spine
+# seq 3043, `SPEC_p6-p8-completion-and-seal_LL20260707.md` §2): the new
+# `cmd::{model,memory,graph}` nouns' real implementations (landing in this
+# same run's T7.1-T7.6 waves) compose these two crates' library APIs
+# directly — the same local-library pattern `cmd::{just,runbook,fabric}`
+# already established, never a re-minted receipt/registry format.
+ll-memory = { path = "../ll-memory" }
+ll-router = { path = "../ll-router" }
+# T6.2 (`SPEC_p6-nav-and-profiles_LL20260708.md` §1/§4): `cmd::nav` is the
+# FIRST noun to link `ll-daemon` in production (every other daemon-backed
+# noun -- `pane`/`loom`/`bay`/... -- speaks `ll-protocol` directly over the
+# socket, deliberately never linking `ll-daemon`'s dispatch table into this
+# binary, per the T2.3 rationale below). `ll_daemon::nav` is a different
+# shape entirely: a stateless, pure-fn action-grammar module (typed
+# `NavAction` allowlist + an injected `CommandRunner`, no `TopicHub`/`ApiState`
+# coupling) -- exactly the sibling substrate `ll_daemon::publisher` already
+# is. Reaching it does not pull the socket/dispatch-table surface into this
+# binary, only the narrow nav seam (`nav.rs`'s own module docs explain why
+# this edge closes no cycle). `ll-daemon` therefore moves from a dev- to a
+# production dependency for this reason alone -- see `cmd::nav`'s module
+# docs for the full rationale (an honest, disclosed architectural decision,
+# not a silent DAG-shallowing violation).
 ll-daemon = { path = "../ll-daemon" }
-# json_parity.rs's `spawn_daemon` fixture (HIGH-1): seeds the served
-# `ApiState`'s authoritative bay registry with `ll_loom::LoomEnvelope`
-# values, standing in for a loaded `bays/<id>.toml` manifest. Dev-only, same
-# rationale as `ll-daemon` above.
+# P7 completion pass (P7-4, `SPEC_p6-p8-completion-and-seal_LL20260707.md`
+# §2, GATE-LL-6): promoted from `[dev-dependencies]` to a production
+# dependency -- `cmd::metabolize` is the CLI edge that injects the real
+# `crate::clock::SystemClock` into `ll_loom::capsule_decay`'s judged
+# TTL-expiry re-audit pass (`lattice metabolize --re-audit`), mirroring
+# `ll-daemon`'s own disclosed promotion above. Disclosed one-way decision:
+# `ll-cli` sits at the top of this workspace's dependency DAG (nothing in
+# `ll-loom`'s own dependency tree depends back on `ll-cli`), so this edge
+# closes no cycle. `tests/json_parity.rs`'s `spawn_daemon` fixture (seeding
+# the served `ApiState`'s authoritative bay registry with
+# `ll_loom::LoomEnvelope` values) continues to use this same dependency,
+# now as a production one rather than dev-only.
 ll-loom = { path = "../ll-loom" }
 
 [[bin]]

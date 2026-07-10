@@ -4,10 +4,21 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "LoomLattice Habitat: ll-just (build phase P5)"
+description = "LoomLattice Habitat: ll-just (build phase P5) — just --dump recipe discovery, six-class classifier, receipt wrapper, dry-run siblings check"
 publish = false
 
 [dependencies]
+# ll-just composes ll-core's existing `lattice.receipt.v1` / `ReceiptChain`
+# for every run receipt it mints — never a second, parallel receipt format
+# (P5 law 1).
+ll-core = { path = "../ll-core" }
+serde = { version = "1.0.228", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0.150", default-features = false, features = ["std"] }
+# The vendored R-7 fixture's sibling `provenance.toml` (cwd-explicit
+# provenance, P5-2) round-trips through this crate's own `DumpProvenance`
+# type.
+toml = "0.8.23"
+thiserror = { version = "2.0.18", default-features = false }
 
 [lints]
 workspace = true

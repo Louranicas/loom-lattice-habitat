@@ -17,5 +17,17 @@ path = "src/bin/scan.rs"
 
 [dependencies]
 
+# T8.1 (GATE-LL-9) envelope red-team suite (`tests/stride.rs`) only -- never
+# a lib dependency (`ll-gate`'s boundary law is "no provider calls", zero
+# runtime deps). Exercises `ll-comms`'s PUBLIC consent/admission API
+# (`ll_comms::consent::{admit, DecisionIdMinter, CommandIntent, ...}`) from
+# outside the crate, the same trust boundary an external caller sits at;
+# `ll-core` supplies `PermissionClass`, the one non-`ll-comms` type that API
+# takes by value. Both are in-workspace path dependencies, disclosed here
+# per the GATE-LL-9 build law.
+[dev-dependencies]
+ll-comms = { path = "../ll-comms" }
+ll-core = { path = "../ll-core" }
+
 [lints]
 workspace = true

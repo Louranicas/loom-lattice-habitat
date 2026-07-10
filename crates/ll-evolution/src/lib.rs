@@ -28,6 +28,12 @@ use std::convert::Infallible;
 use std::fmt;
 use std::fmt::Write as _;
 
+/// P8-6 (`EVOLUTION_APPLY_THREAD.md`): the GATE-LL-10-shaped typed thread from
+/// a judged, `Accept`-verdict [`Evaluation`] to the terminal
+/// [`apply_thread::ApplyRequest`] bundle — complete up to, but structurally
+/// excluding, actuation. See the module's own docs for the full design.
+pub mod apply_thread;
+
 // ════════════════════════════════════════════════════════════════════════
 // Identity newtypes
 // ════════════════════════════════════════════════════════════════════════
@@ -828,6 +834,20 @@ impl EvolutionLoop {
         self.proposals.iter().find(|proposal| &proposal.id == id)
     }
 
+    /// Borrows this loop's own recorded [`Evaluation`] for `id`, if any.
+    ///
+    /// This is the "the loop decides, never the caller's copy" seam
+    /// [`crate::apply_thread::mint_apply_request`] relies on: the only way an
+    /// [`Evaluation`] ever lands in this loop's internal record is a
+    /// successful [`EvolutionLoop::submit_for_judgement`] call (self-grading
+    /// refused, Goodhart-guarded), so a caller cannot smuggle a hand-built
+    /// [`Evaluation`] value in here to spoof a verdict — only a value this
+    /// loop itself accepted through that guarded path is ever returned.
+    #[must_use]
+    pub fn evaluation_for(&self, id: &ProposalId) -> Option<&Evaluation> {
+        self.evaluations.iter().find(|evaluation| &evaluation.proposal_id == id)
+    }
+
     fn find_index(&self, id: &ProposalId) -> Result<usize, EvolutionError> {
         self.proposals
             .iter()
@@ -1517,6 +1537,32 @@ mod tests {
     fn evolution_loop_proposal_lookup_misses_unknown_id() {
         let loop_ = EvolutionLoop::new();
         assert!(loop_.proposal(&ProposalId::new("ghost")).is_none());
+    }
+
+    #[test]
+    fn evaluation_for_returns_none_before_any_submission() {
+        let mut loop_ = EvolutionLoop::new();
+        let id = loop_.propose(drafted_proposal("p-1", "loom.a"));
+        assert!(loop_.evaluation_for(&id).is_none());
+    }
+
+    #[test]
+    fn evaluation_for_returns_the_recorded_evaluation_after_submission() {
+        let mut loop_ = EvolutionLoop::new();
+        let id = loop_.propose(drafted_proposal("p-1", "loom.a"));
+        let judge = StaticJudge::accepting("loom.b");
+        loop_
+            .submit_for_judgement(&id, &judge, FitnessVector::neutral(), FitnessVector::neutral())
+            .unwrap();
+        let evaluation = loop_.evaluation_for(&id).expect("recorded");
+        assert_eq!(evaluation.proposal_id, id);
+        assert_eq!(evaluation.verdict, Verdict::Accept);
+    }
+
+    #[test]
+    fn evaluation_for_returns_none_for_an_unknown_id() {
+        let loop_ = EvolutionLoop::new();
+        assert!(loop_.evaluation_for(&ProposalId::new("ghost")).is_none());
     }
 
     #[test]

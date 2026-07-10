@@ -127,6 +127,30 @@ if ll_have_cmd cargo; then
   drift_rc=$?
   if printf '%s' "$drift_out" | grep -qF "HONEST-DEGRADED"; then
     ll_log "gate-stack-live" "HONEST-DEGRADED — live gate-map.toml not found (off-habitat or the design-corpus path moved); receipt-coverage drift check skipped, not silently passed"
+    # Sibling re-parse fallback (P8 seal-machinery amendment): the live rung
+    # above needs the out-of-repo `../loom-lattice/gates/gate-map.toml` and
+    # cannot proceed without it — but this repo's OWN self-contained pair
+    # (`gates/gate-map.snapshot.toml` and this same
+    # `GATE_MAP_REQUIRED_RECEIPTS_FIXTURE`) is still checkable with zero
+    # sibling dependency (`scripts/seal-reconcile.sh`'s leg 1/2 — never a
+    # second, unrelated drift mechanism, the exact same fixture/grammar this
+    # rung already names above). A real leg-1 mismatch is NOT a sibling-
+    # absence artifact — it is locally, mechanically provable regardless of
+    # the sibling, so it still reddens this script's exit code; leg 1
+    # passing only ever softens the log line to name the fallback that ran,
+    # never promotes this rung's own verdict past HONEST-DEGRADED (the true
+    # live source — the corpus's current edits — was still never read).
+    if [ -x "$ROOT_DIR/scripts/seal-reconcile.sh" ]; then
+      if reconcile_out="$("$ROOT_DIR/scripts/seal-reconcile.sh" 2>&1)"; then
+        ll_log "gate-stack-live" "HONEST-DEGRADED (vendored snapshot) — sibling absent, but the self-contained fallback (gate-map.snapshot.toml vs the vendored receipt-coverage fixture) reports 0 drift"
+      else
+        ll_log "gate-stack-live" "LIVE-FAIL (vendored snapshot) — sibling absent AND the self-contained fallback (gate-map.snapshot.toml vs the vendored receipt-coverage fixture) itself reports drift; see 'scripts/seal-reconcile.sh' output below"
+        printf '%s\n' "$reconcile_out" | tail -20
+        receipt_drift_rc=1
+      fi
+    else
+      ll_log "gate-stack-live" "HONEST-DEGRADED (vendored snapshot) — scripts/seal-reconcile.sh not found or not executable; sibling-absent fallback could not run either"
+    fi
   elif [ "$drift_rc" -eq 0 ]; then
     ll_log "gate-stack-live" "LIVE — vendored receipt-coverage fixture matches the live gate-map.toml (0 drift)"
   else

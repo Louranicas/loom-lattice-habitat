@@ -1,0 +1,146 @@
+{
+  "schema": "fable.receipt.v1",
+  "id": "GATE-LL-NAV-0001",
+  "ts": "2026-07-08T01:15:00Z",
+  "actor": "claude-agent-orchestrator (conductor, S1009365 zero-touch) · lease.ll.p6",
+  "action": "GATE-LL-NAV:navigation-profiles-seal",
+  "permission_class": "read",
+  "verdict": "pass",
+  "gate": "GATE-LL-NAV",
+  "phase": "P6",
+  "hash_method": "sha256(hex) of json.dumps(this object minus hash_self, indent=2, insertion-order, ensure_ascii=False, no trailing newline); hash_prev = predecessor GATE-LL-OPS hash_self (chain lineage genesis->4534022d(G2)->4574ec16(G3)->671d37db(G4)->748d6956(G-OPS)->this). Same documented, mechanically-reproducible method as GATE-LL-4/OPS; lineage preserved.",
+  "evidence": [
+    {
+      "kind": "validation_cmd",
+      "value": "RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=./target cargo test --workspace (main-loop independent RE-GATE #4, PIPESTATUS-gated)"
+    },
+    {
+      "kind": "tests_passed",
+      "value": "6331"
+    },
+    {
+      "kind": "tests_failed",
+      "value": "0"
+    },
+    {
+      "kind": "tests_ignored",
+      "value": "3"
+    },
+    {
+      "kind": "tests_delta",
+      "value": "+643 vs P5 baseline 5688 (5688->6331)"
+    },
+    {
+      "kind": "clippy",
+      "value": "--all-targets -D warnings + pedantic clean (exit 0), workspace-wide, PIPESTATUS-gated"
+    },
+    {
+      "kind": "wasm",
+      "value": "glass-spine + lattice-navigator + ll-glass wasm32-wasip1 build exit 0 (portability preserved through the ValidatedKeymapView change)"
+    },
+    {
+      "kind": "HEAD_pin",
+      "value": "8e438f56b5824f786727be68a95dacd181e29c2a (no P6 commit during build/remediation; conductor seals here; 0 rogue commits verified across BUILD + 3 remediation rounds)"
+    },
+    {
+      "kind": "arming_read_never_write",
+      "value": "0 factory.authorize.* write hits across P6 surfaces (nav is preview-only, no live actuation; keymap apply/revert writes only under .lattice/keymap/)"
+    },
+    {
+      "kind": "T6.1_ll_cli_keymap_ssot",
+      "value": "5 embedded-as-data keymap packs (lattice-gold/zellij-native/tmux-compat/vim-first/mouse-first) x distinct-chord-checked; profile detect env>config>default precedence behind injected EnvReader; `keymap conflicts --editor <nvim|lazygit|tmux>` names EXACT colliding chords (A4); apply/revert single-level-undo, receipts via existing ll_core ReceiptChain seam; 174 tests"
+    },
+    {
+      "kind": "T6.2_ll_daemon_navaction",
+      "value": "closed NavAction{GoToTab(BayPosition 1..=11)|MoveFocus(Direction)|FocusSlotChord(Slot)} allowlist, NO Passthrough(String) (compile_fail-pinned, A2); ZellijActionSubstrate sibling of publisher.rs pipe substrate; SendPermit ruling-3036 sole actuation gate; session_guard every emit + stellar-bee refusal (A8); breadcrumb receipt via one writer, dry-run receiptless (A7); ll-gate scanner extended to nav.rs, focus-next-pane never emitted any spelling (A1); nav CLI preview-only; 112 tests"
+    },
+    {
+      "kind": "T6.3_ll_agent_autolock",
+      "value": "LockManifest data + tri-state ProbeReading{Command,Empty,Unavailable} FAIL-CLOSED (Unavailable holds lock, only positive Empty releases, A5); MatchScope::Argv0 default closes substring overmatch; ForegroundProbe injected trait, fixtures-only tests; nested-mux ($ZELLIJ/$TMUX/$STY) WARN not hard-fail; 129 tests"
+    },
+    {
+      "kind": "T6.4_ll_glass_discoverability",
+      "value": "hints bar + ? overlays + first-run tour text-snapshot tested; ValidatedKeymapView newtype (private field, validating-ctor-only, render_hints_bar/render_overlay REQUIRE it = validation non-bypassable by TYPE); reads ResolvedKeymap as injected view-model (no ll-cli dep, wasm closure preserved); 108 tests"
+    },
+    {
+      "kind": "acceptance_A1_A8",
+      "value": "all 8 GATE-LL-NAV acceptance lines mechanically covered + cross-family source-verified: A1 focus-next-pane scanner-extended; A2 typed NavAction no free-form string; A3 deterministic targeting proptest; A4 conflict names exact chords; A5 autolock engage/release fixtures + nesting warned; A6 nav verbs POSITIVELY delegate (no PENDING false-green, P5-3 law); A7 breadcrumb receipt dry-run-receiptless; A8 session_guard every emit + stellar-bee refused"
+    },
+    {
+      "kind": "build_wf",
+      "value": "wf_2e5fea6a-35a (6 agents, 0 errors, ~71m; T6.1->T6.2->{T6.3 || T6.4}->repair zero-fix-assemble->forge-tester audit GREEN A1-A8 source-verified) + 3 JUDGE-driven forge-debugger remediations (Lanes 3/4/5 + nav paved-road; Lane3-HIGH-residual; Lane3-TOCTOU-openat)"
+    },
+    {
+      "kind": "pulse",
+      "value": "wf_b0b7d5d5-f71 ARCHISTRATOR pulse FULL GREEN (width 5, 5/5 lanes helm/cache/morph/toolweb/weft, 2/2 outside judges law+honesty, chimera clear; WFE2 stage events #53-57 durable; WFE emitted archistrator-pulse-rung2; hopf 5; LCM anchored; lease released)"
+    },
+    {
+      "kind": "judge_in_workflow",
+      "value": "forge-tester audit PASS GREEN (A1-A8 genuinely covered, exact count reconciliation, zero fitted/todo!/PENDING tests, HEAD-pin confirmed)"
+    },
+    {
+      "kind": "judge_cross_family",
+      "value": "live headless pi 0.80.3 (GPT-family) cross-family SHO: FAIL/48/BLOCK -> FAIL/60 -> FAIL/66 -> PASS/86/SEAL-OK across 3 remediation rounds; verdicts read from own dispatch stdout log (stale-verdict scar honored); caught a repo-write->arbitrary-file-write TOCTOU escalation class (Lane 3) that forge-tester + the same-family build judge + 2 remediation rounds all missed"
+    },
+    {
+      "kind": "fail_closed_proof",
+      "value": "seal withheld across 4 cross-family judge rounds (48->60->66->86); each remediation independently main-loop RE-GATED (6235->6308->6327->6331) + RE-JUDGED; only sealed on a genuine cross-family PASS with no open Crit/High; the P2/P3/P4/P5 fail-closed lesson compounded a FIFTH phase"
+    },
+    {
+      "kind": "lane3_toctou_closure",
+      "value": "the Lane-3 HIGH terminated STRUCTURALLY: profiles/store.rs rewritten fd-relative (rustix 0.38 openat/renameat/unlinkat/O_NOFOLLOW through ONE pinned keymap dirfd; path-based assert_parent_contained deleted); check-then-use race closed by construction (no path re-resolution after fd pin); marquee test swaps .lattice for a symlink AFTER fd-open and proves the write still lands in the original inode; rustix already in Cargo.lock 0.38.44 (cargo-deny-clean, lock unchanged), zero unsafe in #![forbid(unsafe_code)] ll-cli"
+    },
+    {
+      "kind": "required_receipts",
+      "value": "GATE-LL-NAV gate receipt (this) minted + hash-chained off 748d6956; keymap apply/revert per-op receipts = ll-core ReceiptChain composed; nav breadcrumb receipts via the one daemon writer (dry-run receiptless); WFE2 milestone mirror = ARCHISTRATOR pulse stage events #53-57 durable"
+    },
+    {
+      "kind": "risk_register",
+      "value": "1 ACCEPTED-WITH-LUKE-DOOR (Lane 1, non-blocking, cross-family CLOSED/ACCEPTED 18/20): ll_agent::authority::precedence::Decision keeps pub fields = forgeable by a same-process caller; P6 nav emit consumes SendPermit IDENTICALLY to the already-sealed P4/P5 crates (ll-just/ll-loom/ll-runbook) and is judge-confirmed preview-only (ZERO live emit path); nav.rs adds acquire_send_permit_from_authority() paved-road (resolves Decision from snapshot, never caller-supplied); the full guardrail (sealing Decision construction) edits P4-SEALED precedence.rs -> Luke @ 0.A P4-authority-hardening door, NOT a P6 blocker. Plus: ll-daemon Cargo.toml ll-agent dev->prod promotion (mechanical, cycle-verified-absent); pre-existing unrelated cmd/skill.rs env-var test flake (0/15 repro, outside scope)"
+    }
+  ],
+  "links": [
+    {
+      "kind": "design",
+      "value": "DESIGN_P6.md"
+    },
+    {
+      "kind": "kickoff",
+      "value": "../loom-lattice/P6_KICKOFF_BRIEF_LL20260708.md"
+    },
+    {
+      "kind": "spec",
+      "value": "../loom-lattice/SPEC_p6-nav-and-profiles_LL20260708.md"
+    },
+    {
+      "kind": "schematics",
+      "value": "../loom-lattice/P6_NAV_PROFILES_SCHEMATICS_LL20260708.md"
+    },
+    {
+      "kind": "gate_map",
+      "value": "../loom-lattice/gates/gate-map.toml (GATE-LL-NAV)"
+    },
+    {
+      "kind": "verdict_r1",
+      "value": "state/loomlattice/sho-p6-verdict.md (FAIL/48)"
+    },
+    {
+      "kind": "verdict_r2",
+      "value": "state/loomlattice/sho-p6-reverdict.md (FAIL/60)"
+    },
+    {
+      "kind": "verdict_r3",
+      "value": "state/loomlattice/sho-p6-reverdict2.md (FAIL/66)"
+    },
+    {
+      "kind": "verdict_r4",
+      "value": "state/loomlattice/sho-p6-reverdict3.md (PASS/86/SEAL-OK)"
+    },
+    {
+      "kind": "ledger",
+      "value": "state/loomlattice/campaign-ledger.md"
+    }
+  ],
+  "hash_prev": "748d695698490baac49ec4cbb544a04ac6baecf14aefcf9ab43386764664ee53",
+  "hash_self": "0866cda9e55c2bf8d9c63afa23c7ef7178eef91389cfa147b004f43ec80bf99b"
+}

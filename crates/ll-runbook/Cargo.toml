@@ -4,10 +4,19 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "LoomLattice Habitat: ll-runbook (build phase P5)"
+description = "LoomLattice Habitat: ll-runbook (build phase P5) — TOML runbook FSM parser + indexer + GATE-RB-01..05"
 publish = false
 
 [dependencies]
+# ll-runbook boundary (P5 T5.2 build contract): std + serde/serde_json/toml
+# + intra-workspace crates ONLY — no new external dependency. ll-core
+# supplies the composed lattice.receipt.v1 ReceiptChain/LatticeReceipt (P5
+# law 1: never a second receipt format) and the RFC3339 timestamp validator
+# ArmEvidence::new reuses for its `ts` field (never re-derived).
+ll-core = { path = "../ll-core" }
+serde = { version = "1.0.228", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0.150", default-features = false, features = ["std"] }
+toml = "0.8.23"
 
 [lints]
 workspace = true

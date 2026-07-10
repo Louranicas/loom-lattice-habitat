@@ -20,12 +20,12 @@
 //! file persistence — unlike `ll-core` (no IO at all), this crate is exactly
 //! where the lattice's durable memory-capsule storage belongs.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
 use crate::capsule::{Capsule, CapsuleError};
+use crate::fdio::{self, FdIoError};
 
 /// A cross-capsule chain-integrity defect found by
 /// [`CapsuleStore::verify_chain`].
@@ -112,6 +112,73 @@ pub enum StoreError {
         /// The `prev_hash` actually found on the offered capsule.
         found: String,
     },
+    /// The store file (or one of its ancestor directories) exists as a
+    /// symlink rather than a regular file/directory. Refused rather than
+    /// followed: a hostile actor with local write access to the store's
+    /// parent directory could pre-place the symlink to redirect
+    /// [`CapsuleStore::open`]/[`CapsuleStore::admit`]'s read or write onto
+    /// an arbitrary file outside the intended store path (the same defect
+    /// class `ll_cli::profiles::store` closed for `.lattice/keymap/`; see
+    /// `crate::fdio`'s module doc for the fd-relative design that closes it
+    /// here too).
+    #[error("refusing to access '{path}': a symlink was found where a plain directory/file was required")]
+    UnsafeTarget {
+        /// The path (for display only) whose entry was refused.
+        path: String,
+    },
+}
+
+/// Maps an [`FdIoError`] into a read-context [`StoreError`]: a symlink
+/// refusal stays [`StoreError::UnsafeTarget`] regardless of context, but a
+/// plain I/O failure becomes [`StoreError::Read`] here (as opposed to
+/// [`store_write_error`]'s [`StoreError::Write`]).
+fn store_read_error(err: FdIoError) -> StoreError {
+    match err {
+        FdIoError::UnsafeTarget { path } => StoreError::UnsafeTarget { path },
+        FdIoError::Io { path, reason, .. } => StoreError::Read { path, reason },
+    }
+}
+
+/// Maps an [`FdIoError`] into a write-context [`StoreError`]: a symlink
+/// refusal stays [`StoreError::UnsafeTarget`] regardless of context, but a
+/// plain I/O failure becomes [`StoreError::Write`] here (as opposed to
+/// [`store_read_error`]'s [`StoreError::Read`]).
+fn store_write_error(err: FdIoError) -> StoreError {
+    match err {
+        FdIoError::UnsafeTarget { path } => StoreError::UnsafeTarget { path },
+        FdIoError::Io { path, reason, .. } => StoreError::Write { path, reason },
+    }
+}
+
+/// Ensures `dir` exists as a plain directory, ready for a [`CapsuleStore`]
+/// to be opened/persisted underneath it — the fd-relative, symlink-
+/// refusing counterpart of a caller's own `fs::create_dir_all(dir)` (the
+/// P7 SHO MED residual this closes: `ll_cli::cmd::graph`/
+/// `ll_cli::cmd::memory`'s own `open_store` helpers previously called
+/// `std::fs::create_dir_all` directly on a caller-influenceable path
+/// BEFORE ever reaching [`CapsuleStore::open`], so a hostile actor with
+/// local write access to that path's ancestor chain could redirect the
+/// mkdir itself onto an attacker-chosen location the moment any ancestor
+/// component was swapped for a symlink).
+///
+/// Internally this pins every path component from a trusted anchor via
+/// [`fdio::open_dir_chain`] with `create_missing = true` (see
+/// `crate::fdio`'s module doc) — the identical fd-relative chain
+/// [`CapsuleStore::persist`] itself walks (with `create_missing = false`,
+/// since by the time `persist` runs this function has already ensured the
+/// parent exists) — refusing any symlinked component outright rather than
+/// traversing or `mkdir`-ing through it.
+///
+/// This function performs ONLY directory creation/pinning — it never
+/// touches a store file itself, so callers go on to call
+/// [`CapsuleStore::open`] exactly as before.
+///
+/// # Errors
+///
+/// Returns [`StoreError::UnsafeTarget`] if `dir` (or any ancestor) is a
+/// symlink, or [`StoreError::Write`] for any other I/O failure creating it.
+pub fn ensure_dir_no_symlink(dir: &Path) -> Result<(), StoreError> {
+    fdio::open_dir_chain(dir, true).map(|_dir_fd| ()).map_err(store_write_error)
 }
 
 /// An on-disk, append-only, hash-chain-verified sequence of [`Capsule`]s.
@@ -145,23 +212,14 @@ impl CapsuleStore {
     /// [`Capsule::validate`], or [`StoreError::Tamper`] if the loaded
     /// capsules fail cross-capsule chain-linkage verification.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
-        if !path.exists() {
+        let Some(capsules) = Self::read_existing(path)? else {
             let store = Self {
                 path: path.to_path_buf(),
                 capsules: Vec::new(),
             };
             store.persist()?;
             return Ok(store);
-        }
-        let raw = fs::read_to_string(path).map_err(|e| StoreError::Read {
-            path: path.display().to_string(),
-            reason: e.to_string(),
-        })?;
-        let capsules: Vec<Capsule> =
-            serde_json::from_str(&raw).map_err(|e| StoreError::Corrupt {
-                path: path.display().to_string(),
-                reason: e.to_string(),
-            })?;
+        };
         for (index, capsule) in capsules.iter().enumerate() {
             capsule
                 .validate()
@@ -173,6 +231,60 @@ impl CapsuleStore {
         };
         store.verify_chain()?;
         Ok(store)
+    }
+
+    /// Reads `path`'s existing contents fd-relative through a freshly
+    /// pinned parent-directory descriptor (see `crate::fdio`'s module doc),
+    /// refusing to follow a symlinked ancestor or leaf rather than
+    /// re-resolving `path`'s string at read time the way `fs::read_to_string`
+    /// would.
+    ///
+    /// Returns `Ok(None)` if the store does not yet exist -- an absent
+    /// ancestor directory, or an existing parent chain with no leaf file at
+    /// `path`'s final component -- leaving [`Self::open`]'s "not exists"
+    /// branch (which itself calls [`Self::persist`], and so surfaces the
+    /// definitive error if even the parent directory cannot be created) to
+    /// decide what "missing" means, exactly as `path.exists()` being `false`
+    /// did before this fd-relative rewrite.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::UnsafeTarget`] if any ancestor directory or the
+    /// leaf itself is a symlink, [`StoreError::Read`] for any other I/O
+    /// failure reading an EXISTING leaf (a permissions error, or `path`
+    /// itself naming a directory rather than a regular file), or
+    /// [`StoreError::Corrupt`] if the bytes read are not valid UTF-8 or not
+    /// a well-formed JSON array of capsules.
+    fn read_existing(path: &Path) -> Result<Option<Vec<Capsule>>, StoreError> {
+        let parent = fdio::parent_dir_or_cwd(path);
+        let Some(filename) = path.file_name() else {
+            return Err(StoreError::Read {
+                path: path.display().to_string(),
+                reason: "store path has no file name".to_string(),
+            });
+        };
+        let dir_fd = match fdio::open_dir_chain(&parent, false) {
+            Ok(fd) => fd,
+            Err(FdIoError::UnsafeTarget { path }) => return Err(StoreError::UnsafeTarget { path }),
+            // A missing (or otherwise unopenable) ancestor directory means
+            // "this store has never been persisted yet" -- `Self::persist`
+            // (via `Self::open`'s `None` branch) re-attempts the identical
+            // pin and surfaces the definitive `StoreError::Write` if the
+            // parent genuinely cannot be created either.
+            Err(FdIoError::Io { .. }) => return Ok(None),
+        };
+        let Some(bytes) = fdio::read_file_no_follow(&dir_fd, filename, path).map_err(store_read_error)? else {
+            return Ok(None);
+        };
+        let raw = String::from_utf8(bytes).map_err(|err| StoreError::Read {
+            path: path.display().to_string(),
+            reason: err.to_string(),
+        })?;
+        let capsules: Vec<Capsule> = serde_json::from_str(&raw).map_err(|e| StoreError::Corrupt {
+            path: path.display().to_string(),
+            reason: e.to_string(),
+        })?;
+        Ok(Some(capsules))
     }
 
     /// Returns the number of capsules currently in this store.
@@ -266,15 +378,33 @@ impl CapsuleStore {
         Ok(())
     }
 
+    /// Persists this store's capsules to `self.path`, fd-relative through a
+    /// freshly pinned parent-directory descriptor (see `crate::fdio`'s
+    /// module doc) and published atomically (same-directory `O_EXCL` temp
+    /// file + `renameat`) rather than the plain, symlink-following
+    /// `fs::write` this replaced.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Write`] if the JSON serialization fails, if
+    /// `self.path`'s parent directory cannot be pinned (missing, a plain
+    /// file blocking a component, or any other I/O failure), or if the
+    /// atomic write/rename itself fails; [`StoreError::UnsafeTarget`] if
+    /// any ancestor directory or the leaf itself is a symlink.
     fn persist(&self) -> Result<(), StoreError> {
         let json = serde_json::to_string_pretty(&self.capsules).map_err(|e| StoreError::Write {
             path: self.path.display().to_string(),
             reason: e.to_string(),
         })?;
-        fs::write(&self.path, json).map_err(|e| StoreError::Write {
-            path: self.path.display().to_string(),
-            reason: e.to_string(),
-        })
+        let parent = fdio::parent_dir_or_cwd(&self.path);
+        let Some(filename) = self.path.file_name().and_then(|name| name.to_str()) else {
+            return Err(StoreError::Write {
+                path: self.path.display().to_string(),
+                reason: "store path has no valid UTF-8 file name".to_string(),
+            });
+        };
+        let dir_fd = fdio::open_dir_chain(&parent, false).map_err(store_write_error)?;
+        fdio::write_file_exclusive(&dir_fd, filename, &self.path, json.as_bytes()).map_err(store_write_error)
     }
 }
 
@@ -285,7 +415,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{CapsuleStore, StoreError, TamperError};
+    use super::{ensure_dir_no_symlink, CapsuleStore, StoreError, TamperError};
     use crate::capsule::{Capsule, CapsuleError};
 
     // The `unique_test_dir` idiom (`ARCHITECTURE_CRATES.md` §6, mirrored from
@@ -1108,5 +1238,190 @@ mod tests {
             assert_eq!(capsule.content, json!({"seq": i}));
         }
         cleanup(&path);
+    }
+
+    // ---- P7 SHO remediation: fd-relative symlink hardening (persist + open) ------
+    // (live cross-family SHO MEDIUM finding: `persist` previously did a bare
+    // `fs::write(&self.path, json)`, and `open`'s read side previously did
+    // `fs::read_to_string(path)` -- both follow a pre-placed symlink at
+    // `path` (or an ancestor directory) straight through. See `crate::fdio`'s
+    // module doc for the fd-relative design that closes it, mirrored from
+    // the identically-shaped, already-judged `ll_cli::profiles::store`
+    // precedent.)
+
+    #[test]
+    fn open_refuses_a_preexisting_symlinked_store_file_and_leaves_the_target_untouched() {
+        let path = unique_test_path("open-symlink-leaf");
+        let outside = unique_test_path("open-symlink-leaf-outside");
+        let outside_dir = outside.parent().expect("has parent").to_path_buf();
+        let decoy = outside_dir.join("decoy.json");
+        std::fs::write(&decoy, "[]").expect("seed decoy");
+        std::os::unix::fs::symlink(&decoy, &path).expect("seed attacker symlink");
+
+        let err = CapsuleStore::open(&path).expect_err("must refuse");
+        assert!(matches!(err, StoreError::UnsafeTarget { .. }), "expected UnsafeTarget, got {err:?}");
+
+        let on_disk = std::fs::read_to_string(&decoy).expect("decoy still readable");
+        assert_eq!(on_disk, "[]");
+        // `path` itself is the symlink dirent (not a directory), so `cleanup`
+        // (which recurses `path.parent()`) must not try to follow it.
+        let _ = std::fs::remove_file(&path);
+        cleanup(&path);
+        cleanup(&outside);
+    }
+
+    #[test]
+    fn open_refuses_when_the_parent_directory_is_itself_a_symlink() {
+        let path = unique_test_path("open-symlink-ancestor");
+        let outside = unique_test_path("open-symlink-ancestor-outside");
+        let outside_dir = outside.parent().expect("has parent").to_path_buf();
+        let real_parent = path.parent().expect("has parent").to_path_buf();
+        // `unique_test_path` created `real_parent` empty (nothing has been
+        // written into it yet) -- swap it for a symlink to `outside_dir`.
+        std::fs::remove_dir(&real_parent).expect("remove the now-empty real parent dir");
+        std::os::unix::fs::symlink(&outside_dir, &real_parent).expect("seed attacker ancestor symlink");
+
+        let err = CapsuleStore::open(&path).expect_err("must refuse");
+        assert!(matches!(err, StoreError::UnsafeTarget { .. }), "expected UnsafeTarget, got {err:?}");
+        assert!(!outside_dir.join("capsules.json").exists(), "must never traverse through the symlinked ancestor");
+
+        let _ = std::fs::remove_file(&real_parent);
+        cleanup(&outside);
+    }
+
+    // ---- ensure_dir_no_symlink: P7 SHO remediation r2, MED residual --------------
+    // (`ll_cli::cmd::graph`/`ll_cli::cmd::memory`'s own `open_store` helpers
+    // previously called plain `fs::create_dir_all` on the store's parent
+    // directory BEFORE ever reaching `CapsuleStore::open` -- a hostile
+    // symlinked ancestor could redirect that mkdir itself. This function is
+    // the fd-relative replacement.)
+
+    #[test]
+    fn ensure_dir_no_symlink_creates_a_missing_directory() {
+        let path = unique_test_path("ensure-dir-creates-missing");
+        let dir = path.parent().expect("has parent").join("fresh-subdir");
+        assert!(ensure_dir_no_symlink(&dir).is_ok());
+        assert!(dir.is_dir());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn ensure_dir_no_symlink_creates_multiple_missing_levels() {
+        let path = unique_test_path("ensure-dir-creates-multi");
+        let dir = path.parent().expect("has parent").join("a").join("b").join("c");
+        assert!(ensure_dir_no_symlink(&dir).is_ok());
+        assert!(dir.is_dir());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn ensure_dir_no_symlink_is_idempotent_over_an_existing_directory() {
+        let path = unique_test_path("ensure-dir-idempotent");
+        let dir = path.parent().expect("has parent").to_path_buf();
+        assert!(ensure_dir_no_symlink(&dir).is_ok());
+        assert!(ensure_dir_no_symlink(&dir).is_ok());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn ensure_dir_no_symlink_refuses_a_symlinked_ancestor_and_never_mkdirs_through_it() {
+        let path = unique_test_path("ensure-dir-symlink-ancestor");
+        let outside = unique_test_path("ensure-dir-symlink-ancestor-outside");
+        let outside_dir = outside.parent().expect("has parent").to_path_buf();
+        let real_parent = path.parent().expect("has parent").to_path_buf();
+        std::fs::remove_dir(&real_parent).expect("remove the now-empty real parent dir");
+        std::os::unix::fs::symlink(&outside_dir, &real_parent).expect("seed attacker ancestor symlink");
+        let target = real_parent.join("store-dir");
+
+        let err = ensure_dir_no_symlink(&target).expect_err("must refuse");
+        assert!(matches!(err, StoreError::UnsafeTarget { .. }), "expected UnsafeTarget, got {err:?}");
+        assert!(
+            !outside_dir.join("store-dir").exists(),
+            "must never mkdir through the symlinked ancestor"
+        );
+
+        let _ = std::fs::remove_file(&real_parent);
+        cleanup(&outside);
+    }
+
+    #[test]
+    fn ensure_dir_no_symlink_refuses_when_the_target_itself_is_a_symlink() {
+        let path = unique_test_path("ensure-dir-symlink-leaf");
+        let outside = unique_test_path("ensure-dir-symlink-leaf-outside");
+        let parent = path.parent().expect("has parent").to_path_buf();
+        let target = parent.join("linked");
+        std::os::unix::fs::symlink(&outside, &target).expect("seed attacker leaf symlink");
+
+        let err = ensure_dir_no_symlink(&target).expect_err("must refuse");
+        assert!(matches!(err, StoreError::UnsafeTarget { .. }), "expected UnsafeTarget, got {err:?}");
+
+        cleanup(&path);
+        cleanup(&outside);
+    }
+
+    #[test]
+    fn ensure_dir_no_symlink_then_capsule_store_open_round_trips_normally() {
+        let path = unique_test_path("ensure-dir-then-open");
+        let dir = path.parent().expect("has parent").join("nested-store-dir");
+        ensure_dir_no_symlink(&dir).expect("creates");
+        let store_path = dir.join("capsules.json");
+        let store = CapsuleStore::open(&store_path).expect("opens through the ensured dir");
+        assert!(store.is_empty());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn open_and_admit_round_trip_normally_after_the_fd_relative_hardening() {
+        let path = unique_test_path("round-trip-post-hardening");
+        let mut store = CapsuleStore::open(&path).expect("opens");
+        store.admit(Capsule::genesis(json!({"a": 1})).expect("valid")).expect("admits");
+        let reopened = CapsuleStore::open(&path).expect("reopens");
+        assert_eq!(reopened.len(), 1);
+        assert!(reopened.verify_chain().is_ok());
+        cleanup(&path);
+    }
+
+    // ---- MARQUEE: swap-after-pin race is closed (the P6 marquee-test shape) -------
+    // Exercises the exact fd-pin-then-write composition `persist` itself
+    // performs (`crate::fdio::open_dir_chain` then
+    // `crate::fdio::write_file_exclusive`) to prove the race is closed at
+    // THIS call site, not merely in `crate::fdio`'s own unit tests.
+
+    #[test]
+    fn persist_write_through_an_already_pinned_fd_is_immune_to_a_post_open_parent_dir_swap() {
+        let path = unique_test_path("persist-swap-after-pin");
+        let outside = unique_test_path("persist-swap-after-pin-outside");
+        let outside_dir = outside.parent().expect("has parent").to_path_buf();
+        let parent = path.parent().expect("has parent").to_path_buf();
+        let moved_original = parent.with_extension("moved-original");
+
+        // Pin the parent directory's fd exactly the way `persist` does
+        // internally -- BEFORE the attacker's swap below.
+        let dir_fd = crate::fdio::open_dir_chain(&parent, false).expect("pins parent dir");
+
+        // Attacker: rename the real parent dir aside (a rename never
+        // invalidates an already-open fd to it) and replace its ORIGINAL
+        // path with a symlink to `outside_dir`, strictly AFTER the fd above
+        // was already pinned.
+        std::fs::rename(&parent, &moved_original).expect("attacker renames parent dir out of the way");
+        std::os::unix::fs::symlink(&outside_dir, &parent).expect("attacker replaces parent dir with a symlink");
+
+        crate::fdio::write_file_exclusive(&dir_fd, "capsules.json", &path, b"[]").expect("write through the already-pinned fd must still succeed");
+
+        assert!(
+            moved_original.join("capsules.json").exists(),
+            "the write must land wherever dir_fd was pinned, now only reachable via moved_original"
+        );
+        assert!(!outside_dir.join("capsules.json").exists(), "the write must never follow the post-pin symlink swap");
+
+        // NOTE: `moved_original` is a bare DIRECTORY (`parent.with_extension`),
+        // not a `unique_test_path`-shaped "store file" path -- passing it to
+        // this module's own `cleanup` (which removes `path.parent()`, correct
+        // for every OTHER call site here) would instead remove
+        // `moved_original`'s parent, i.e. `std::env::temp_dir()` itself. Remove
+        // `moved_original` directly instead.
+        let _ = std::fs::remove_file(&parent);
+        let _ = std::fs::remove_dir_all(&moved_original);
+        cleanup(&outside);
     }
 }

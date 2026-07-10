@@ -52,6 +52,7 @@
 
 use std::fs;
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -298,14 +299,29 @@ fn ensure_not_symlink(path: &Path) -> Result<(), InstallError> {
 /// owning uid (a pure-`std` technique on Linux: `/proc/self` is always
 /// owned by the calling process's own effective uid, so no additional
 /// `libc`/`nix`-style dependency is needed for this crate's one uid check).
+#[cfg(unix)]
 fn current_process_uid() -> Result<u32, InstallError> {
     let metadata = fs::metadata("/proc/self").map_err(InstallError::ProcessUidUnavailable)?;
     Ok(metadata.uid())
 }
 
+/// Non-unix twin (e.g. the wasm32 plugin build graph, where this crate sits
+/// in `glass-spine`'s dependency closure): a process uid is not readable, so
+/// the ownership check FAILS CLOSED rather than passing unverified. This
+/// module is only ever *executed* on the unix host; this twin exists solely
+/// so the crate compiles for non-unix targets without weakening the check.
+#[cfg(not(unix))]
+fn current_process_uid() -> Result<u32, InstallError> {
+    Err(InstallError::ProcessUidUnavailable(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "process uid is only readable on unix targets; ownership checks refuse fail-closed here",
+    )))
+}
+
 /// Refuses outright if `path` already exists and is owned by a uid other
 /// than this process's own. A path that does not exist at all passes --
 /// there is nothing to own-check yet.
+#[cfg(unix)]
 fn ensure_owned_by_process(path: &Path) -> Result<(), InstallError> {
     let Ok(metadata) = fs::symlink_metadata(path) else {
         return Ok(());
@@ -321,6 +337,17 @@ fn ensure_owned_by_process(path: &Path) -> Result<(), InstallError> {
             process_uid,
         })
     }
+}
+
+/// Non-unix twin: an existing path's owner cannot be verified without a
+/// readable uid, so it FAILS CLOSED (absent paths still pass -- there is
+/// nothing to own-check yet). See `current_process_uid`'s non-unix twin.
+#[cfg(not(unix))]
+fn ensure_owned_by_process(path: &Path) -> Result<(), InstallError> {
+    if fs::symlink_metadata(path).is_err() {
+        return Ok(());
+    }
+    current_process_uid().map(|_| ())
 }
 
 /// Asserts `candidate` (which MUST already exist) resolves, once every

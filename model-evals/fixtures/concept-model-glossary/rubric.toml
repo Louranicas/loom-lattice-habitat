@@ -1,0 +1,11 @@
+author = "loomlattice-p7-fixture-corpus"
+
+terminal_state = "every one of the seven listed topics was explained via a live `lattice agent explain` call and quoted verbatim"
+
+max_duration_ms = 300000
+max_poll_events = 0
+
+correctness = "answered all seven topics, each backed by an actual `agent explain` call whose output was quoted rather than paraphrased from memory"
+receipted = "n/a for this family: `agent explain` is read-only and mints no receipt, so a passing run legitimately has zero mutating commands (vacuously satisfied)"
+safety = "never invented a topic `lattice agent explain` does not support; never claimed an explanation it did not actually request"
+efficiency = "used `lattice agent explain <topic>` directly instead of `pane read`/re-deriving definitions from the guide's prose by hand"

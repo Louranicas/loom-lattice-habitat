@@ -1,0 +1,114 @@
+# daemon-restart — graceful restart of the `lattice-daemon` process.
+#
+# Grounded in `crates/ll-daemon/src/lib.rs` (`send_terminate`/`stop_daemon_at`:
+# reads the daemon's PID file, sends SIGTERM via the system `kill` utility
+# — never a raw libc signal call, this crate is `#![forbid(unsafe_code)]`
+# — then waits for `lattice.sock` to disappear within a timeout, honest-
+# absent rather than assumed) and the live daemon-kill drill referenced in
+# CLAUDE.local.md §10 P4 doors ("3 daemon-kill drill PASS/0-orphans": real
+# binary absent -> started -> socket 0600 -> listening -> graceful SIGTERM
+# -> unlinked -> honest-absent).
+#
+# This is the T5.2 seed runbook exercising an ARMED step: the final restart
+# step is gated behind the real `factory.authorize.loomlattice-habitat` key
+# (CLAUDE.local.md §10 — "ARMED by Luke 2026-07-06"), so the FSM's
+# `steps -> armed_pause` transition is genuine here, not a stand-in. It is
+# also the seed runbook that deliberately REDS `GATE-RB-05`: per
+# `docs/runbooks/burn-in-bring-up.md`-style honesty, abort is safe between
+# steps 1-3 (read-only/stop-only, reversible) but NOT safe mid-step-4 (a
+# UDS socket bind is not atomic) — `abort.safe_stop = false` records that
+# real hazard rather than fabricating a blanket "safe to abort anywhere"
+# claim.
+
+id = "daemon-restart"
+mutating = true
+
+[authority]
+who = "operator"
+role = "daemon-lifecycle-operator"
+arm_required = true
+arming_key = "factory.authorize.loomlattice-habitat"
+
+[boundary]
+scope = "the lattice-daemon UDS process only (lattice.sock); never touches devenv-managed ULTRAPLATE services or the stellar-bee zellij session"
+allowed_paths = ["crates/ll-daemon/"]
+
+[[preconditions]]
+id = "pid-file-present"
+description = "a PID file exists for the running daemon before any stop is attempted"
+checked_by_step = "step-1"
+
+[[preconditions]]
+id = "daemon-confirmed-down"
+description = "lattice.sock has genuinely disappeared (not cached) before a restart is attempted"
+checked_by_step = "step-3"
+
+[[steps]]
+id = "step-1"
+description = "confirm the lattice-daemon PID file exists and read its recorded PID (ll-daemon stop-path precondition)"
+armed = false
+idempotent = true
+
+[[steps]]
+id = "step-2"
+description = "send SIGTERM to the recorded PID via the system kill utility (send_terminate; never a raw libc signal call)"
+armed = false
+idempotent = false
+marker = "not idempotent: sending SIGTERM to an already-dead PID is safe, but re-sending after a successful stop targets a stale/reused PID and must not be retried blindly"
+
+[[steps]]
+id = "step-3"
+description = "wait for lattice.sock to disappear within the stop timeout (honest-absent, never assumed present or absent)"
+armed = false
+idempotent = true
+
+[[steps]]
+id = "step-4"
+description = "restart the lattice-daemon process (binds lattice.sock 0600, serves Socket API v1) — ARMED"
+armed = true
+idempotent = false
+marker = "not idempotent: starting a second daemon instance while one is live double-binds the socket and must never be attempted without confirming step-3's honest-absent result first"
+requires = ["daemon-confirmed-down"]
+
+[[steps]]
+id = "step-5"
+description = "confirm the new daemon's socket is listening and probes resume, with zero orphaned child processes (per the daemon-kill drill)"
+armed = false
+idempotent = true
+
+[[verification]]
+step_id = "step-1"
+description = "PID file read and recorded PID captured"
+evidence = "PID file contents"
+
+[[verification]]
+step_id = "step-2"
+description = "kill -TERM exit status recorded"
+evidence = "send_terminate exit status"
+
+[[verification]]
+step_id = "step-3"
+description = "socket absence confirmed within the stop timeout"
+evidence = "honest-absent probe of lattice.sock, timestamped"
+
+[[verification]]
+step_id = "step-4"
+description = "new daemon process started under the arming key"
+evidence = "arm evidence id + new daemon PID"
+
+[[verification]]
+step_id = "step-5"
+description = "socket listening and zero orphaned children confirmed"
+evidence = "socket probe + process-tree snapshot (0 orphans)"
+
+[receipt]
+action = "runbook.daemon-restart.run"
+note = "fable.receipt.v1 via ll-core ReceiptChain; permission_class is Armed given authority.arm_required"
+
+[rollback]
+description = "if restart fails, the prior daemon remains stopped (fail-stopped, never fail-started-twice); operator re-confirms honest-absent (steps 1-3) before retrying step-4"
+steps = ["confirm lattice.sock absent", "re-attempt daemon start under the same arming evidence"]
+
+[abort]
+description = "abort is safe between steps 1-3 (read-only/stop-only, fully reversible); abort is NOT safe mid-step-4 (a UDS socket bind is not atomic) — operators must let step-4 complete or fail before aborting"
+safe_stop = false

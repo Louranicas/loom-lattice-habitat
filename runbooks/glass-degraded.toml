@@ -1,0 +1,91 @@
+# glass-degraded — read-only triage when an ll-glass surface renders
+# DEGRADED (never green) for a dead/unreachable substrate.
+#
+# Grounded in DESIGN_P4.md §0 ("dead service renders degraded, never
+# green" — the breaker FSM Closed/Open/HalfOpen law, `ll-comms/src/bridges`)
+# and the P5 schematics §7 seam table ("Glass modules follow the same
+# stale-never-green rule; dead substrate = DEGRADED not green"). This is
+# the T5.2 seed runbook exercising a purely observational (non-mutating)
+# runbook: it inspects render/breaker state and records an honest triage
+# verdict, but never restarts anything itself (that is daemon-restart's
+# job).
+
+id = "glass-degraded"
+mutating = false
+
+[authority]
+who = "operator or Watcher"
+role = "glass-triage"
+arm_required = false
+
+[boundary]
+scope = "read-only inspection of ll-glass Hermes/Warden/Review render state and the underlying bridge breaker state; never restarts a service or daemon directly"
+allowed_paths = ["gates/receipts/gate-ll-4/", "crates/ll-comms/src/bridges/"]
+
+[[preconditions]]
+id = "glass-shows-degraded"
+description = "a Hermes/Warden/Review Glass surface renders DEGRADED/amber rather than green"
+checked_by_step = "step-1"
+
+[[preconditions]]
+id = "breaker-state-known"
+description = "the bridge registry's breaker FSM state (Closed/Open/HalfOpen) for the affected substrate is queryable before triage proceeds"
+checked_by_step = "step-2"
+
+[[steps]]
+id = "step-1"
+description = "capture the degraded Glass module's render snapshot (dump-screen, or a `cargo test -p ll-glass` fixture replay)"
+armed = false
+idempotent = true
+
+[[steps]]
+id = "step-2"
+description = "query the bridge registry's breaker state for the affected substrate (Closed/Open/HalfOpen, per DESIGN_P4.md breaker FSM)"
+armed = false
+idempotent = true
+
+[[steps]]
+id = "step-3"
+description = "cross-check probed-live truth: re-probe the substrate fresh to rule out a stale-cache false-DEGRADED reading"
+armed = false
+idempotent = true
+requires = ["breaker-state-known"]
+
+[[steps]]
+id = "step-4"
+description = "record the honest triage verdict (real outage vs. probe defect); never silently reclassify a DEGRADED reading as green"
+armed = false
+idempotent = false
+marker = "not idempotent: the triage verdict is a judgment recorded once per incident; re-running overwrites it and must be treated as a fresh triage"
+
+[[verification]]
+step_id = "step-1"
+description = "degraded render snapshot captured"
+evidence = "dump-screen output or fixture-replay log showing the DEGRADED/amber state"
+
+[[verification]]
+step_id = "step-2"
+description = "breaker state recorded for the affected substrate"
+evidence = "breaker registry query output (Closed/Open/HalfOpen)"
+
+[[verification]]
+step_id = "step-3"
+description = "fresh probe result recorded, confirming or refuting the DEGRADED reading"
+evidence = "fresh probe output timestamped after the original snapshot"
+
+[[verification]]
+step_id = "step-4"
+description = "triage verdict recorded and attributable to this incident"
+evidence = "triage verdict note (real outage vs probe defect) with incident reference"
+
+[receipt]
+action = "runbook.glass-degraded.triage"
+note = "fable.receipt.v1 via ll-core ReceiptChain; permission_class is Read since this runbook never mutates state"
+
+[rollback]
+description = "triage-only runbook: no state is ever changed, so rollback is a no-op by construction"
+steps = []
+
+[abort]
+description = "abort is safe at any point; no mutation has occurred, so there is nothing to unwind"
+safe_stop = true

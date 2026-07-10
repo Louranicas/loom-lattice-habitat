@@ -1,0 +1,27 @@
+# Pattern Glass — Inventory (T5.5, `P5_OPS_SUBSTRATES_SCHEMATICS_LL20260707.md`
+# §6/§7: "Pattern Glass — fabric pattern inventory + pins, one JSON helper").
+# cadence_ms = 5000 (documentation only; not read by
+# ModuleContract::from_toml_str).
+id = "inventory"
+title = "Pattern Glass — Inventory"
+topic = "lattice://pattern/inventory"
+
+[[alarm]]
+id = "pattern_unpinned_in_gate"
+priority = "critical"
+message = "an unpinned (or drifted) pattern reached a gate context — a scanner defect, never a warning"
+
+[[alarm]]
+id = "pattern_drifted"
+priority = "high"
+message = "a pattern's pinned content-hash no longer matches its current body"
+
+[[alarm]]
+id = "pattern_stale_run"
+priority = "medium"
+message = "a pattern has not run within its expected cadence"
+
+[[alarm]]
+id = "pattern_feed_overflow"
+priority = "low"
+message = "the pattern inventory exceeds this module's row budget"

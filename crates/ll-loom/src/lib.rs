@@ -37,6 +37,7 @@
 
 mod contract;
 pub mod capsule_decay;
+pub mod gating;
 pub mod lifecycle;
 pub mod metabolize;
 pub mod scoring;

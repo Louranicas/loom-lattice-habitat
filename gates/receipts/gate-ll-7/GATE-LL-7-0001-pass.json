@@ -1,0 +1,86 @@
+{
+  "schema": "fable.receipt.v1",
+  "id": "GATE-LL-7-0001",
+  "ts": "2026-07-08T17:20:00Z",
+  "actor": "claude-agent-orchestrator (conductor, S1009366 zero-touch) · lease.ll.p7",
+  "action": "GATE-LL-7:model-router-seal",
+  "permission_class": "read",
+  "verdict": "pass",
+  "gate": "GATE-LL-7",
+  "phase": "P7",
+  "hash_method": "sha256(hex) of json.dumps(this object minus hash_self, indent=2, insertion-order, ensure_ascii=False, no trailing newline); hash_prev = predecessor hash_self (chain lineage genesis->4534022d(G2)->4574ec16(G3)->671d37db(G4)->748d6956(G-OPS)->0866cda9(G-NAV)->G-6->this). Same documented, mechanically-reproducible method as GATE-LL-4/OPS/NAV; lineage preserved.",
+  "evidence": [
+    {
+      "kind": "validation_cmd",
+      "value": "same RE-GATE #4 tree as GATE-LL-6 (co-sealed); cargo test -p ll-router + workspace"
+    },
+    {
+      "kind": "tests_passed",
+      "value": "7273 (workspace; ll-router surface incl. registry/adapter/route/receipt/evals/advisory/operability_cadence)"
+    },
+    {
+      "kind": "lane",
+      "value": "split — hermetic core SEALED; operability LIVE-eval = live_requirement honest-degraded (NOT fabricated)"
+    },
+    {
+      "kind": "hermetic_criterion_offline_evals",
+      "value": "T7.3 eval fixtures for the 6 EVAL_SPEC task families (mvp-loom-loop/stack-recovery/wing-coordination/unblock-diagnosis/concept-model-glossary/skill-self-install) runnable OFFLINE against the real model-evals/EVAL_SPEC.md contract; author!=runner Grader-Not-Graded enforced; results feed registry with timestamps; evals.rs 1809 LOC/87t"
+    },
+    {
+      "kind": "hermetic_criterion_floor_refusal",
+      "value": "T7.2 capability-floor refusal path TESTED (typed RouteRefusal + next-action hint when no model meets floor); route emits provenance receipt via the ONE ll_core::ReceiptChain writer; top-20%+-10% band w/ benchmark timestamp (timestampless entries invalid by construction)"
+    },
+    {
+      "kind": "hermetic_criterion_parity",
+      "value": "T7.5 manual<->schema parity test REDS on seeded drift, greens on real guide; cadence schedule receipted; newest-model-family slot present (registry without it fails validation)"
+    },
+    {
+      "kind": "one_provider_adapter_trait",
+      "value": "T7.2 ONE provider-adapter trait (anthropic/openai/google/xai/local = 5 impls, new provider = 1 impl); transport = injected seam (no live HTTP, offline-testable)"
+    },
+    {
+      "kind": "secrets_law",
+      "value": "SHO Lane1 SECRETS 20/20 CLEAN: SecretHandle/SecretValue store ONLY env-var-name, redact in Debug+Display (test-proven no format! leak); route receipts carry NO secret; no prod .expose() outside adapter tests; keys read lazily at daemon edge"
+    },
+    {
+      "kind": "advisory_afferent",
+      "value": "T7.6 bounded advisory afferent (ORAC/RALPH counsel) NEVER auto-actuates: counsel type has no actuation method / no SendPermit / no floor-override (compile_fail + exhaustive property test, no bypass found); habitat-profile gated (disabled off-habitat); every counsel receipted (advisory-until-verified)"
+    },
+    {
+      "kind": "operability_pack",
+      "value": "T7.4 shipped manual (docs/agent-guide.md) + machine-readable schema export + --json parity + error next-action hints; scripts/operability-eval.sh honest-degraded (<2 families => flagged-degraded exit, none => refuses loudly); LIVE eval = post-seal live_requirement, never fabricated"
+    },
+    {
+      "kind": "cli_nouns_wired",
+      "value": "lattice model|memory|graph + metabolize --re-audit wired end-to-end into bin/lattice.rs TopCommand (completion pass); 20 bin-subprocess tests prove the real compiled binary"
+    },
+    {
+      "kind": "judge",
+      "value": "same cross-family SHO chain as GATE-LL-6; router/secrets/advisory lanes all REFUTED-clean (20/20)"
+    }
+  ],
+  "links": [
+    {
+      "kind": "design",
+      "value": "DESIGN_P7.md"
+    },
+    {
+      "kind": "eval_spec",
+      "value": "model-evals/EVAL_SPEC.md"
+    },
+    {
+      "kind": "gate_map",
+      "value": "../loom-lattice/gates/gate-map.toml (GATE-LL-7)"
+    },
+    {
+      "kind": "predecessor",
+      "value": "gates/receipts/gate-ll-6/GATE-LL-6-0001-pass.json"
+    },
+    {
+      "kind": "ledger",
+      "value": "state/loomlattice/campaign-ledger.md"
+    }
+  ],
+  "hash_prev": "7b979aee508a56b0e3646c6bcb5f9e38cc27c8bc8b1f917a4fc53f43a6097993",
+  "hash_self": "c42a598b46ce54cfeb1eec22aa8b18de5a774f7dbc70cd4411b928fc2a6e289c"
+}

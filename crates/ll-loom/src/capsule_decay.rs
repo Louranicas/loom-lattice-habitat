@@ -39,15 +39,24 @@
 //! non-authoritative). The caller then drives [`re_audit`] per flagged
 //! capsule with whatever judge the genome-upgrade path supplies.
 //!
-//! ## P7 boundary: `genome --reconcile-seed` stays ADVISORY-ONLY
+//! ## P7 boundary: `genome --reconcile-seed` stays ADVISORY-ONLY (P7-5, in a
+//! type, not a comment)
 //!
 //! Per R-14/NA-9, the genome `audit --reconcile-seed` path is a human-door,
-//! advisory-only surface at P7. This module deliberately implements **no
-//! seed-write path at all** — there is no function here, and none should
-//! ever be added here, that can promote a capsule back to `Authoritative`
-//! except through a judged [`re_audit`] repass. Any future `--reconcile-seed`
-//! CLI verb must render its findings as advisory recommendations for a human
-//! to act on, never as a direct authority mutation.
+//! advisory-only surface at P7. [`reconcile_seed`] is that surface's ONLY
+//! function in this module, and it returns [`AdvisoryFinding`] — a type
+//! that is **structurally, not just documentarily**, incapable of promoting
+//! anything: it carries no reference to a [`Capsule`], no reference to a
+//! [`ll_memory::store::CapsuleStore`], no [`crate::metabolize::MetabolizeDoor`],
+//! and exposes no method whatsoever that could mutate authority state (see
+//! that type's own docs for the full argument). There is no other
+//! seed-WRITE path anywhere in this module, and none should ever be added
+//! here — re-promotion from `Advisory` back to `Authoritative` is reachable
+//! ONLY through a judged [`re_audit`] repass. Any future `--reconcile-seed`
+//! CLI verb renders [`AdvisoryFinding`]s as recommendations for a human to
+//! read and separately, explicitly act on via `metabolize --re-audit` —
+//! never by calling anything on the finding value itself (there is nothing
+//! callable on it that could).
 
 use ll_core::LatticeReceipt;
 use ll_memory::capsule::{Capsule, CapsuleAuthority};
@@ -301,14 +310,88 @@ pub fn on_genome_upgrade(capsules: &[Capsule]) -> Vec<usize> {
         .collect()
 }
 
+/// One advisory finding produced by the `genome audit --reconcile-seed`
+/// human-review pass (P7-5, R-14/NA-9): identifies one capsule this pass
+/// recommends a human review, together with why, but carries NO capability
+/// whatsoever to act on that recommendation itself.
+///
+/// # Why this type cannot promote a capsule
+///
+/// `AdvisoryFinding` holds only owned, inert data (a capsule index within
+/// whatever slice [`reconcile_seed`] was given, that capsule's
+/// `content_hash`, its current authority, and a human-readable reason) — no
+/// reference to a [`Capsule`], no reference to a
+/// [`ll_memory::store::CapsuleStore`], no [`crate::metabolize::MetabolizeDoor`],
+/// and no method of any kind that mutates anything. There is structurally
+/// nothing callable on a value of this type that could ever flip
+/// [`CapsuleAuthority::Advisory`] back to [`CapsuleAuthority::Authoritative`]
+/// — that remains reachable ONLY through [`re_audit`], which requires a
+/// distinct [`ReAuditJudge`] and a [`crate::metabolize::MetabolizeDoor`] this
+/// type never carries and never will (this module's own doc-law forbids
+/// ever adding one here — see the module docs' "P7 boundary" section). A
+/// future `--reconcile-seed` CLI verb renders this finding as a
+/// recommendation for a human to read and act on by separately, explicitly
+/// invoking `metabolize --re-audit` — never by calling anything on this
+/// value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdvisoryFinding {
+    /// The index (within whatever slice of capsules [`reconcile_seed`] was
+    /// given) of the capsule this finding concerns.
+    pub capsule_index: usize,
+    /// The concerned capsule's sealed `content_hash`, so a human reviewer
+    /// can identify it unambiguously even across a re-sliced/reordered
+    /// input.
+    pub capsule_content_hash: String,
+    /// The concerned capsule's authority at the time this finding was
+    /// produced — informational only; [`reconcile_seed`] never changes it.
+    pub authority: CapsuleAuthority,
+    /// A human-readable reason this capsule was flagged for review.
+    pub reason: String,
+}
+
+/// Runs the `genome audit --reconcile-seed` human-review pass (P7-5,
+/// R-14/NA-9) over `capsules`: for every capsule currently at
+/// [`CapsuleAuthority::Advisory`], returns an [`AdvisoryFinding`]
+/// recommending a human review it, in ascending capsule-index order.
+///
+/// This function performs NO state change of any kind (it takes `&[Capsule]`,
+/// not `&mut`, and calls neither [`apply_ttl`] nor [`re_audit`]) and returns
+/// a type with no authority-write capability whatsoever — see
+/// [`AdvisoryFinding`]'s own docs for why that is structurally, not just
+/// documentarily, true. Re-promotion to `Authoritative` remains reachable
+/// ONLY through a judged [`re_audit`] call, which this function neither
+/// invokes nor could be mistaken for.
+///
+/// An already-`Authoritative` capsule needs no advisory review (it is not
+/// demoted, so there is nothing to recommend re-auditing yet) and is never
+/// flagged.
+#[must_use]
+pub fn reconcile_seed(capsules: &[Capsule]) -> Vec<AdvisoryFinding> {
+    capsules
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !c.authority.is_authoritative())
+        .map(|(index, c)| AdvisoryFinding {
+            capsule_index: index,
+            capsule_content_hash: c.content_hash.clone(),
+            authority: c.authority,
+            reason: format!(
+                "capsule at index {index} is currently {} -- review via a judged re_audit to \
+                 restore Authoritative; reconcile-seed itself never promotes anything",
+                c.authority
+            ),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use ll_memory::capsule::{Capsule, CapsuleAuthority};
     use serde_json::json;
 
     use super::{
-        apply_ttl, decay_confidence, evaluate_ttl, on_genome_upgrade, re_audit, Clock,
-        ReAuditJudge, ReAuditOutcome,
+        apply_ttl, decay_confidence, evaluate_ttl, on_genome_upgrade, re_audit, reconcile_seed,
+        AdvisoryFinding, Clock, ReAuditJudge, ReAuditOutcome,
     };
     use crate::metabolize::{MetabolizeDoor, MetabolizeError};
 
@@ -1034,5 +1117,217 @@ mod tests {
         let judge = |candidate: &Capsule| candidate.content == json!({"claim": "still true"});
         let result = re_audit(&mut door, &capsules[flagged[0]], &judge, ACTOR, TS).expect("re-audits");
         assert_eq!(result.outcome, ReAuditOutcome::Repassed);
+    }
+
+    // ==== P7-5: reconcile_seed / AdvisoryFinding =============================
+
+    #[test]
+    fn reconcile_seed_over_an_empty_slice_returns_no_findings() {
+        let capsules: Vec<Capsule> = Vec::new();
+        assert!(reconcile_seed(&capsules).is_empty());
+    }
+
+    #[test]
+    fn reconcile_seed_flags_nothing_when_every_capsule_is_authoritative() {
+        let capsules = vec![
+            Capsule::genesis(json!(1)).expect("valid"),
+            Capsule::genesis(json!(2)).expect("valid"),
+        ];
+        assert!(reconcile_seed(&capsules).is_empty());
+    }
+
+    #[test]
+    fn reconcile_seed_flags_every_advisory_capsule() {
+        let capsules = vec![
+            Capsule::genesis(json!(1))
+                .expect("valid")
+                .with_authority(CapsuleAuthority::Advisory),
+            Capsule::genesis(json!(2))
+                .expect("valid")
+                .with_authority(CapsuleAuthority::Advisory),
+        ];
+        let findings = reconcile_seed(&capsules);
+        assert_eq!(findings.len(), 2);
+        assert_eq!(findings[0].capsule_index, 0);
+        assert_eq!(findings[1].capsule_index, 1);
+    }
+
+    #[test]
+    fn reconcile_seed_flags_only_the_advisory_subset_in_a_mixed_set() {
+        let capsules = vec![
+            Capsule::genesis(json!(1)).expect("valid"), // authoritative, index 0
+            Capsule::genesis(json!(2))
+                .expect("valid")
+                .with_authority(CapsuleAuthority::Advisory), // index 1
+            Capsule::genesis(json!(3)).expect("valid"), // authoritative, index 2
+            Capsule::genesis(json!(4))
+                .expect("valid")
+                .with_authority(CapsuleAuthority::Advisory), // index 3
+        ];
+        let findings = reconcile_seed(&capsules);
+        let indices: Vec<usize> = findings.iter().map(|f| f.capsule_index).collect();
+        assert_eq!(indices, vec![1, 3]);
+    }
+
+    #[test]
+    fn reconcile_seed_findings_are_in_ascending_index_order() {
+        let capsules: Vec<Capsule> = (0..6u32)
+            .map(|i| {
+                Capsule::genesis(json!(i))
+                    .expect("valid")
+                    .with_authority(CapsuleAuthority::Advisory)
+            })
+            .collect();
+        let findings = reconcile_seed(&capsules);
+        let indices: Vec<usize> = findings.iter().map(|f| f.capsule_index).collect();
+        let mut sorted = indices.clone();
+        sorted.sort_unstable();
+        assert_eq!(indices, sorted);
+        assert_eq!(indices, vec![0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn reconcile_seed_finding_carries_the_capsules_content_hash() {
+        let capsule = Capsule::genesis(json!({"a": 1}))
+            .expect("valid")
+            .with_authority(CapsuleAuthority::Advisory);
+        let content_hash = capsule.content_hash.clone();
+        let findings = reconcile_seed(&[capsule]);
+        assert_eq!(findings[0].capsule_content_hash, content_hash);
+    }
+
+    #[test]
+    fn reconcile_seed_finding_carries_the_capsules_current_authority() {
+        let capsule = Capsule::genesis(json!(1))
+            .expect("valid")
+            .with_authority(CapsuleAuthority::Advisory);
+        let findings = reconcile_seed(&[capsule]);
+        assert_eq!(findings[0].authority, CapsuleAuthority::Advisory);
+    }
+
+    #[test]
+    fn reconcile_seed_finding_reason_names_the_index_and_authority() {
+        let capsule = Capsule::genesis(json!(1))
+            .expect("valid")
+            .with_authority(CapsuleAuthority::Advisory);
+        let findings = reconcile_seed(&[capsule]);
+        assert!(findings[0].reason.contains('0'));
+        assert!(findings[0].reason.contains("advisory"));
+        assert!(findings[0].reason.contains("re_audit"));
+    }
+
+    #[test]
+    fn reconcile_seed_never_mutates_the_input_capsules() {
+        let capsule = Capsule::genesis(json!(1))
+            .expect("valid")
+            .with_authority(CapsuleAuthority::Advisory);
+        let capsules = vec![capsule.clone()];
+        let _ = reconcile_seed(&capsules);
+        assert_eq!(capsules[0], capsule, "reconcile_seed takes &[Capsule], not &mut -- it cannot mutate");
+    }
+
+    #[test]
+    fn reconcile_seed_does_not_touch_the_metabolize_doors_counters() {
+        // reconcile_seed has no door parameter at all -- this test pins that
+        // absence structurally: a door built alongside it stays untouched.
+        let door = MetabolizeDoor::new();
+        let capsules = vec![Capsule::genesis(json!(1))
+            .expect("valid")
+            .with_authority(CapsuleAuthority::Advisory)];
+        let _ = reconcile_seed(&capsules);
+        assert_eq!(door.admissions_minted(), 0);
+        assert_eq!(door.re_audits_minted(), 0);
+    }
+
+    #[test]
+    fn advisory_finding_is_clonable_and_equality_comparable() {
+        let capsule = Capsule::genesis(json!(1))
+            .expect("valid")
+            .with_authority(CapsuleAuthority::Advisory);
+        let findings = reconcile_seed(&[capsule]);
+        let cloned = findings[0].clone();
+        assert_eq!(cloned, findings[0]);
+    }
+
+    #[test]
+    fn advisory_finding_debug_format_does_not_panic() {
+        let capsule = Capsule::genesis(json!(1))
+            .expect("valid")
+            .with_authority(CapsuleAuthority::Advisory);
+        let findings = reconcile_seed(&[capsule]);
+        assert!(format!("{:?}", findings[0]).contains("AdvisoryFinding"));
+    }
+
+    #[test]
+    fn distinct_advisory_findings_over_different_capsules_are_not_equal() {
+        let capsules = vec![
+            Capsule::genesis(json!(1))
+                .expect("valid")
+                .with_authority(CapsuleAuthority::Advisory),
+            Capsule::genesis(json!(2))
+                .expect("valid")
+                .with_authority(CapsuleAuthority::Advisory),
+        ];
+        let findings = reconcile_seed(&capsules);
+        assert_ne!(findings[0], findings[1]);
+    }
+
+    #[test]
+    fn reconcile_seed_over_a_single_authoritative_capsule_returns_empty() {
+        let capsules = vec![Capsule::genesis(json!(1)).expect("valid")];
+        assert!(reconcile_seed(&capsules).is_empty());
+    }
+
+    #[test]
+    fn reconcile_seed_over_a_single_advisory_capsule_returns_one_finding() {
+        let capsules = vec![Capsule::genesis(json!(1))
+            .expect("valid")
+            .with_authority(CapsuleAuthority::Advisory)];
+        let findings: Vec<AdvisoryFinding> = reconcile_seed(&capsules);
+        assert_eq!(findings.len(), 1);
+    }
+
+    // ==== end-to-end: TTL expiry -> reconcile_seed flags it as advisory =====
+
+    #[test]
+    fn end_to_end_ttl_expired_capsule_is_flagged_by_reconcile_seed() {
+        let mut c = capsule_with_ttl(1_000, 0);
+        let clock = FixedClock(5_000);
+        apply_ttl(&mut c, Some(&clock));
+        assert_eq!(c.authority, CapsuleAuthority::Advisory);
+        let findings = reconcile_seed(&[c]);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].capsule_index, 0);
+    }
+
+    #[test]
+    fn end_to_end_reconcile_seed_finding_can_be_followed_by_a_real_re_audit_that_repasses() {
+        // Structurally proves the ONLY path back to Authoritative: a human
+        // reads the AdvisoryFinding, then separately calls re_audit (never
+        // anything reachable from the finding value itself).
+        let mut c = capsule_with_ttl(1_000, 0);
+        let clock = FixedClock(5_000);
+        apply_ttl(&mut c, Some(&clock));
+        let findings = reconcile_seed(&[c.clone()]);
+        assert_eq!(findings.len(), 1);
+
+        let mut door = MetabolizeDoor::new();
+        let judge = |_: &Capsule| true;
+        let result = re_audit(&mut door, &c, &judge, ACTOR, TS).expect("re-audits");
+        assert_eq!(result.outcome, ReAuditOutcome::Repassed);
+    }
+
+    #[test]
+    fn end_to_end_reconcile_seed_finding_can_be_followed_by_a_real_re_audit_that_drops() {
+        let mut c = capsule_with_ttl(1_000, 0);
+        let clock = FixedClock(5_000);
+        apply_ttl(&mut c, Some(&clock));
+        let findings = reconcile_seed(&[c.clone()]);
+        assert_eq!(findings.len(), 1);
+
+        let mut door = MetabolizeDoor::new();
+        let judge = |_: &Capsule| false;
+        let result = re_audit(&mut door, &c, &judge, ACTOR, TS).expect("re-audits");
+        assert_eq!(result.outcome, ReAuditOutcome::DroppedToAdvisory);
     }
 }

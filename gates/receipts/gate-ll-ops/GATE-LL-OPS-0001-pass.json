@@ -1,0 +1,138 @@
+{
+  "schema": "fable.receipt.v1",
+  "id": "GATE-LL-OPS-0001",
+  "ts": "2026-07-07T13:29:45Z",
+  "actor": "claude-agent-orchestrator (conductor, S1009364 zero-touch) · lease.ll.p5",
+  "action": "GATE-LL-OPS:ops-substrates-seal",
+  "permission_class": "read",
+  "verdict": "pass",
+  "gate": "GATE-LL-OPS",
+  "phase": "P5",
+  "hash_method": "sha256(hex) of json.dumps(this object minus hash_self, indent=2, insertion-order, ensure_ascii=False, no trailing newline); hash_prev = predecessor GATE-LL-4 hash_self (chain lineage genesis->4534022d(G2)->4574ec16(G3)->671d37db(G4)->this). Same documented, mechanically-reproducible method as GATE-LL-4; lineage preserved.",
+  "evidence": [
+    {
+      "kind": "validation_cmd",
+      "value": "RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=./target cargo test --workspace (main-loop independent RE-GATE, PIPESTATUS-gated)"
+    },
+    {
+      "kind": "tests_passed",
+      "value": "5688"
+    },
+    {
+      "kind": "tests_failed",
+      "value": "0"
+    },
+    {
+      "kind": "tests_ignored",
+      "value": "3"
+    },
+    {
+      "kind": "tests_delta",
+      "value": "+1053 vs P4 baseline 4635 (4635->5688)"
+    },
+    {
+      "kind": "clippy",
+      "value": "--all-targets -D warnings + pedantic clean (exit 0), workspace-wide, PIPESTATUS-gated"
+    },
+    {
+      "kind": "wasm",
+      "value": "glass-spine + lattice-navigator wasm32-wasip1 build exit 0 (portability preserved)"
+    },
+    {
+      "kind": "HEAD_pin",
+      "value": "8e438f56b5824f786727be68a95dacd181e29c2a (no P5 commit during build/remediation; conductor seals here; zero rogue commits verified before/during/after)"
+    },
+    {
+      "kind": "arming_read_never_write",
+      "value": "0 factory.authorize.* write hits across P5 surfaces (ll-just escalates any non-read factory.authorize.* touch to Armed; ll-runbook stores strings only)"
+    },
+    {
+      "kind": "T5.1_ll_just",
+      "value": "six-class classify-BEFORE-execute gate; unknown=FAIL-CLOSED; 0 unknown-mutating misfiles on the vendored 149-recipe `just --dump` fixture (R-7); safety granted ONLY by positive structural proof (substitution + <(...)/>(...) process-sub recursion, curl GET/HEAD-only, sqlite SELECT-only, write-redirect guard); NO name-suffix grants safety (N1 -json fallback removed); `lattice just run --receipt` refuses mutating/armed/unknown, argv-not-shell spawn"
+    },
+    {
+      "kind": "T5.2_ll_runbook",
+      "value": "8-field FSM + indexer + GATE-RB-01..05 sub-gates + 4 seed runbooks; armed steps unreachable from default recipes (walk_default halts at every armed step; CLI never spawns steps); arm-field fail-closed default (omitted arm_required/armed inherit `mutating`)"
+    },
+    {
+      "kind": "T5.2_gate_rb_live",
+      "value": "live front door `lattice runbook validate` mints GATE-RB-01..05 receipts on all 4 seeds: burn-in-swap/glass-degraded/stack-recover ALL-GREEN; daemon-restart RB-01..04 GREEN + RB-05 honestly RED (abort.safe_stop=false: UDS bind mid-step-4 non-atomic, TESTED seed_runbooks.rs:145, validate exits 1) -> proves RB-05 is load-bearing not a rubber-stamp"
+    },
+    {
+      "kind": "T5.3_loom_gating",
+      "value": "loom workflow gating: run-from-plan-lane structurally impossible (forbidden transition, arc-gate armed+contract-valid+receipt-schema-valid); probe honest on absent surfaces"
+    },
+    {
+      "kind": "T5.4_ll_fabric",
+      "value": "content-hash pinning + dry-run + provenance receipt; live `lattice fabric patterns` = 2 patterns both PINNED (extract_wisdom e3ada5c2..., summarize bb88963f...); unpinned blocked in gate context; run mints {pattern,hash,model,in/out-hash} receipt"
+    },
+    {
+      "kind": "T5.5_wiring",
+      "value": "all four front-door nouns live (`lattice just/runbook/fabric/status`); daemon status.substrate Socket-API (live-lane, honest-degraded when daemon down); Pattern Glass ll-glass module; receipt on every front-door live path (per-recipe execution + GATE-RB + provenance)"
+    },
+    {
+      "kind": "build_wf",
+      "value": "original P5 build workflow (CONDUCT seq 3040) + 2 JUDGE-driven forge-debugger remediations this session: remediation-3 (a08ededc: substitution+process-sub, just modifier-flags, curl config, redirect, arm-field) + remediation-4 (a831cfe1: N1 -json fallback removal + H2-residual attached-value)"
+    },
+    {
+      "kind": "conduct",
+      "value": "route.decision seq 3040 (P5 contract)"
+    },
+    {
+      "kind": "pulse",
+      "value": "ARCHISTRATOR helm-lane FULL GREEN 5/5 lanes (seq 3040/3041) on the initial P5 build; plumbing (WFE2/lanes/receipt) unchanged by the ll-just-only remediations, per the P4 pulse-once-then-judge-loop pattern"
+    },
+    {
+      "kind": "judge_same_family",
+      "value": "forge-security-architect: r4 FAIL/45/BLOCK (caught N1 -json fallback, a HIGH the cross-family missed) -> after remediation-4 -> r5 PASS/92/SEAL (all 5+2 findings closed, fresh sweep clean)"
+    },
+    {
+      "kind": "judge_cross_family",
+      "value": "live headless pi (GPT-family): r4 FAIL/78/BLOCK (caught H2-residual attached-value, a HIGH the same-family judged read-only) -> after remediation-4 -> r5 PASS/94/SEAL; earlier rounds FAIL on remediation-1/2 trees; read-only brief cured the prior cargo-loop timeout stall"
+    },
+    {
+      "kind": "decorrelation_proof",
+      "value": "the two judge families caught DIFFERENT HIGHs in the same round (cross-family: H2-residual; same-family: N1) and the same-family adjudicated DOWN the cross-family's finding while raising a more severe one -> the cross-family seat is decorrelation, not redundancy; neither seat alone would have surfaced both"
+    },
+    {
+      "kind": "fail_closed_proof",
+      "value": "seal withheld across 5 judge rounds (r1-r5); each remediation independently main-loop RE-GATED (...->5647->5679->5688) + RE-DUAL-JUDGED; only sealed on genuine dual PASS with no open Crit/High; the P2/P3/P4 fail-closed lesson compounded a fourth phase"
+    },
+    {
+      "kind": "required_receipts",
+      "value": "GATE-LL-OPS gate receipt (this) minted + hash-chained; GATE-RB-01..05 sub-receipts minted live via runbook front door (front-door-receipts.txt); per-recipe execution receipts = ll-core ReceiptChain composed by `lattice just run --receipt`; fabric provenance receipts live; WFE2 milestone mirror = pulse stage events (emitted below)"
+    },
+    {
+      "kind": "risk_register",
+      "value": "3 LOW (non-blocking, both judges cleared): (1) `lattice fabric run <ghost>` preview returns success before require_pattern check (cmd/fabric.rs:266) - no model call/receipt/privilege; (2) split_top_level does not split raw \\n/\\r - NOT reachable (real just --dump = 1 element/physical line); (3) accepted-risk cargo build.rs auto-run = habitat quality-gate trust model. Plus conservative Unknown classifications for opaque bin/hb bodies (intentional fail-closed)"
+    }
+  ],
+  "links": [
+    {
+      "kind": "design",
+      "value": "DESIGN_P5.md"
+    },
+    {
+      "kind": "gate_map",
+      "value": "../loom-lattice/gates/gate-map.toml (GATE-LL-OPS)"
+    },
+    {
+      "kind": "verdict_same_family_r5",
+      "value": "state/loomlattice/sho-p5-verdict-samefamily-r5.md (PASS/92)"
+    },
+    {
+      "kind": "verdict_cross_family_r5",
+      "value": "state/loomlattice/sho-p5-reverdict.md (PASS/94)"
+    },
+    {
+      "kind": "front_door_receipts",
+      "value": "gates/receipts/gate-ll-ops/front-door-receipts.txt"
+    },
+    {
+      "kind": "ledger",
+      "value": "state/loomlattice/campaign-ledger.md"
+    }
+  ],
+  "hash_prev": "671d37dbe323a6fdbf972945141878189243c827f2683bbeb5051157d4f19632",
+  "hash_self": "748d695698490baac49ec4cbb544a04ac6baecf14aefcf9ab43386764664ee53"
+}

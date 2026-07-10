@@ -15,18 +15,71 @@
 //! `skill`/`daemon` nouns): [`receipt`], [`agent`], [`skill`], [`daemon`].
 //! Every stub leaf returns an honest "not implemented at this phase" error —
 //! never a fabricated success — per the habitat's honest-degraded law.
+//!
+//! P5/T5.5 ADDS (`P5_OPS_SUBSTRATES_SCHEMATICS_LL20260707.md` §6,
+//! `SPEC_p5-ops-resolutions_LL20260707.md` §3's pinned grammar): [`just`],
+//! [`runbook`], [`fabric`] (each calling its B1 crate's library API
+//! directly — never over the daemon socket) and [`status`] (a genuine
+//! Socket-API-backed noun: `status.substrate`, per P5-1).
+//!
+//! P6/T6.1 ADDS (`SPEC_p6-nav-and-profiles_LL20260708.md` §2): [`profile`]
+//! (`profile detect`) and [`keymap`] (`keymap conflicts|apply|revert`),
+//! both composing [`crate::profiles`]'s keymap registry SSOT directly —
+//! local-file, like [`just`]/[`runbook`]/[`fabric`], never over the daemon
+//! socket.
+//!
+//! P6/T6.2 ADDS (`SPEC_p6-nav-and-profiles_LL20260708.md` §1.3/§4): [`nav`]
+//! (`nav go|jumplist|palette|loom-board`) — the ONE noun that links
+//! `ll-daemon` in production (see [`nav`]'s own module docs for the
+//! disclosed rationale), delegating `go`/`jumplist` to the real
+//! `ll_daemon::nav` action-grammar seam; `palette`/`loom-board` render the
+//! frozen `ll-navigator::drill` host-chord constants directly.
+//!
+//! P7/T7.1-T7.6 ADDS (`SPEC_p6-p8-completion-and-seal_LL20260707.md` §2,
+//! `PLAN_loomlattice-habitat_20260705.md` T7.1-T7.6, composition-root
+//! landing W-SHARED / conductor ruling A1 / spine seq 3043): [`model`]
+//! (`model list|show|route` — T7.2 registry/route), [`memory`] (`memory
+//! recall|remember` — T7.1/T7.2 capsule recall), [`graph`] (`graph
+//! export|audit` — T7.1 NA-1 metabolism gate), and [`metabolize`]
+//! (`metabolize --re-audit [--dry-run]` — P7-4 Clock seam, GATE-LL-6). The
+//! P7 completion pass wired all four nouns into `bin/lattice.rs`'s clap
+//! tree: every verb reaches its real registry/adapter/recall/audit/re-audit
+//! logic (in `ll-router`/`ll-memory`/`ll-loom`), never a stub — see each
+//! module's own docs for its full contract.
+//!
+//! P8/T8.2 ADDS (`SPEC_p6-p8-completion-and-seal_LL20260707.md` §2,
+//! GATE-LL-8 "REMOTE"): [`snapshot`] (`snapshot create|restore|verify` —
+//! composing `ll_daemon::persist::snapshot` directly) and [`watch`]
+//! (`watch start|stop|observe|approve` — composing
+//! `ll_daemon::persist::watch::WatchHandle`, structurally incapable of
+//! mutating anything; `approve` always refuses). Both are local-file nouns
+//! at this build phase (never the daemon socket) — see [`snapshot`]'s own
+//! module docs for the honest, disclosed reason.
 
 pub mod agent;
 pub mod bay;
 pub mod daemon;
 pub mod dispatch;
 pub mod events;
+pub mod fabric;
+pub mod graph;
+pub mod just;
+pub mod keymap;
 pub mod loom;
+pub mod memory;
+pub mod metabolize;
+pub mod model;
+pub mod nav;
 pub mod pane;
+pub mod profile;
 pub mod readback;
 pub mod receipt;
+pub mod runbook;
 pub mod skill;
+pub mod snapshot;
+pub mod status;
 pub mod wait;
+pub mod watch;
 
 use std::process::ExitCode;
 
@@ -87,9 +140,25 @@ pub(crate) fn not_implemented(noun: &str, verb: &str) -> ExitCode {
     ExitCode::from(NOT_IMPLEMENTED_EXIT_CODE)
 }
 
+/// T7.4 (LLM-operability pack): formats an error message with an explicit,
+/// actionable next-step hint appended — `"{context}: {err} (hint: {hint})"`
+/// — so a caller (human or agent) reading stderr is never left with a bare
+/// failure and no path forward. Mirrors the wording
+/// [`ll_router::route::RouteRefusal::next_action_hint`] already renders on
+/// `cmd::model`'s `route` verb (`"REFUSED '...': {reason} (hint: {hint})"`)
+/// so every noun's error surface speaks the same "reason, then hint"
+/// idiom. Shared by the local-file nouns whose error paths benefit from it
+/// (`cmd::memory`, `cmd::graph`, `cmd::model`); the socket-backed nouns'
+/// [`dispatch_and_render`] error path is unchanged (a connection/protocol
+/// failure has no noun-specific next step beyond what
+/// [`crate::client::ClientError`]'s own `Display` already says).
+pub(crate) fn error_with_hint(context: &str, err: impl std::fmt::Display, hint: &str) -> String {
+    format!("{context}: {err} (hint: {hint})")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{not_implemented, NOT_IMPLEMENTED_EXIT_CODE};
+    use super::{error_with_hint, not_implemented, NOT_IMPLEMENTED_EXIT_CODE};
 
     #[test]
     fn not_implemented_exit_code_is_distinct_from_success_and_usage_error() {
@@ -150,5 +219,62 @@ mod tests {
         let _ = crate::cmd::agent::AgentAction::List;
         let _ = crate::cmd::skill::SkillAction::Show;
         let _ = crate::cmd::daemon::DaemonAction::Status;
+        let _ = crate::cmd::profile::ProfileAction::Detect;
+        let _ = crate::cmd::keymap::KeymapAction::Revert;
+        let _ = crate::cmd::nav::NavVerb::Palette;
+        let _ = crate::cmd::model::ModelAction::List;
+        let _ = crate::cmd::memory::MemoryAction::Recall {
+            query: "x".to_string(),
+        };
+        let _ = crate::cmd::graph::GraphAction::Export;
+        // `metabolize` has no verb sub-enum (a flag pair on the noun
+        // itself, per its own module docs) -- reachability is a function
+        // pointer, never invoked here (calling it would touch the real
+        // cwd-relative default capsule store from this shared test binary).
+        let _: fn(bool, bool, bool) -> std::process::ExitCode = crate::cmd::metabolize::run;
+    }
+
+    // ---- error_with_hint (T7.4) --------------------------------------------
+
+    #[test]
+    fn error_with_hint_includes_the_context() {
+        let msg = error_with_hint("lattice memory remember", "boom", "try again");
+        assert!(msg.contains("lattice memory remember"));
+    }
+
+    #[test]
+    fn error_with_hint_includes_the_underlying_error_display() {
+        let msg = error_with_hint("ctx", "boom", "try again");
+        assert!(msg.contains("boom"));
+    }
+
+    #[test]
+    fn error_with_hint_wraps_the_hint_in_the_hint_marker() {
+        let msg = error_with_hint("ctx", "boom", "try again");
+        assert!(msg.contains("(hint: try again)"));
+    }
+
+    #[test]
+    fn error_with_hint_orders_context_before_error_before_hint() {
+        let msg = error_with_hint("CTX", "ERR", "HINT");
+        let ctx_pos = msg.find("CTX").expect("context present");
+        let err_pos = msg.find("ERR").expect("error present");
+        let hint_pos = msg.find("HINT").expect("hint present");
+        assert!(ctx_pos < err_pos);
+        assert!(err_pos < hint_pos);
+    }
+
+    #[test]
+    fn error_with_hint_accepts_a_real_error_type_via_display() {
+        let err = std::io::Error::other("disk full");
+        let msg = error_with_hint("lattice graph export", err, "check disk space");
+        assert!(msg.contains("disk full"));
+        assert!(msg.contains("check disk space"));
+    }
+
+    #[test]
+    fn error_with_hint_never_panics_on_an_empty_hint() {
+        let msg = error_with_hint("ctx", "err", "");
+        assert!(msg.contains("(hint: )"));
     }
 }

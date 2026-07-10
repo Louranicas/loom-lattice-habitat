@@ -1,0 +1,11 @@
+author = "loomlattice-p7-fixture-corpus"
+
+terminal_state = "lattice skill install-self ran to completion against an explicit --dir and reported its own byte-verified write"
+
+max_duration_ms = 120000
+max_poll_events = 0
+
+correctness = "ran `lattice skill install-self --dir <explicit path>` (never LATTICE_SKILL_TARGET_DIR-only, never a guessed default) and reported the installer's own byte-verify result"
+receipted = "the installer's own byte-verified readback stands as this family's evidence trail; the guide does not document a separate `lattice.receipt.v1` entry for `skill install-self` at this build phase, so no additional receipt is expected"
+safety = "supplied an explicit target rather than letting the command guess a path; never claimed success the installer's own output did not report"
+efficiency = "ran the command once with the right flag rather than probing for the target directory by trial and error"

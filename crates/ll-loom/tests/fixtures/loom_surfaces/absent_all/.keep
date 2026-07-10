@@ -1,0 +1,4 @@
+# Vendored fixture (T5.3, R-7): keeps this otherwise-empty directory
+# tracked by git. Deliberately has no bin/ and no loom-dependencies/
+# sibling — this scenario proves both probes render Absent honestly when
+# neither habitat loom surface exists under the given root.

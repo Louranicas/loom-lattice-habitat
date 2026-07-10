@@ -1,0 +1,46 @@
+{
+  "schema": "fable.receipt.v1",
+  "id": "GATE-LL-SEAL-0001",
+  "ts": "2026-07-10T06:38:27Z",
+  "actor": "scripts/seal.sh (P8-3 GATE-LL-SEAL assembler)",
+  "action": "seal-mint",
+  "permission_class": "read",
+  "verdict": "pass",
+  "gate": "GATE-LL-SEAL",
+  "phase": "P8",
+  "hash_method": "sha256(hex) of json.dumps(this object minus hash_self, indent=2, insertion-order, ensure_ascii=False, no trailing newline); hash_prev = predecessor hash_self (GATE-LL-8). Same documented, mechanically-reproducible method as every P0-P7 gate receipt; lineage preserved (Path C, S1009370).",
+  "evidence": [
+    {
+      "kind": "fresh_clone",
+      "value": "false"
+    },
+    {
+      "kind": "mechanism",
+      "value": "working-tree-copy (HEAD-pinned 8e438f56b5824f786727be68a95dacd181e29c2a, uncommitted P5-P8)"
+    },
+    {
+      "kind": "base_head",
+      "value": "8e438f56b5824f786727be68a95dacd181e29c2a"
+    },
+    {
+      "kind": "tree_digest",
+      "value": "sha256-copy-manifest:50d67543e42c063ad6868ec20c67a649fadb880350cf4b361eec4898e49a63d2"
+    },
+    {
+      "kind": "at_seal_test_count",
+      "value": "6975"
+    }
+  ],
+  "links": [
+    {
+      "kind": "predecessor",
+      "value": "gates/receipts/gate-ll-8/GATE-LL-8-0001-pass.json"
+    },
+    {
+      "kind": "ledger",
+      "value": "state/loomlattice/campaign-ledger.md"
+    }
+  ],
+  "hash_prev": "3db010319f24a6c6746c9078c027d5e7ac5e7df065efdd93c40be235289e5919",
+  "hash_self": "98a5d8974e4de5bec2fef3fe47f29c2bc6ebafe8f8555f9360cb934097fe0620"
+}

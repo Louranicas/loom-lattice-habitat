@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Vendored fixture (T5.3, R-7): bin/ directory exists but contains no
+# `loom-`-prefixed entry at all — probe_bin_loom_cli must render Absent,
+# not merely "no bin dir".
+echo "fixture: unrelated-tool"

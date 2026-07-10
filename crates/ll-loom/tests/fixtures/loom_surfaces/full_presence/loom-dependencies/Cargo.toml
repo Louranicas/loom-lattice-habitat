@@ -1,0 +1,6 @@
+# Vendored fixture (T5.3, R-7): a minimal Cargo.toml whose mere presence is
+# what probe_loom_dependencies checks for — never parsed as real TOML by
+# any test in this crate.
+[package]
+name = "fixture-loom-dependencies"
+version = "0.0.0"

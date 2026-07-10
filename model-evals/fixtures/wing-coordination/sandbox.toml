@@ -1,0 +1,2 @@
+present = ["bay:fleet-alpha"]
+absent = ["loom:wing-a", "loom:wing-b", "loom:wing-c"]

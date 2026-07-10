@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Vendored fixture stub (T5.3, R-7): bin/loom-* present, loom-dependencies/
+# deliberately absent from this fixture root.
+echo "fixture: loom-cli (bin_only scenario)"

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Vendored fixture (T5.3, R-7): deliberately NOT `loom-`-prefixed, proving
+# probe_bin_loom_cli's detection excludes unrelated bin/ entries.
+echo "fixture: not-a-loom-tool (must be excluded from detection)"

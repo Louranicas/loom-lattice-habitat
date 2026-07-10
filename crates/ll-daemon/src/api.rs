@@ -26,8 +26,20 @@
 //! `dispatch.run` genuinely records intake onto the shared hub (a real,
 //! sequenced, testable side effect) without ever claiming the dispatched
 //! task ran or completed.
+//!
+//! ## T8.2 addition (disclosed, wiring-required, P8/GATE-LL-8)
+//!
+//! [`ApiState::export_loom_summaries`]/[`ApiState::export_bay_summaries`]/
+//! [`ApiState::wait_generation`] are the three read-only accessors
+//! `crate::persist::snapshot::capture` composes to build a session snapshot
+//! — the identical loom/bay projections [`handle_loom_list`]/
+//! [`handle_bay_list`] already serve over the wire, reused directly rather
+//! than reaching into this module's private `LoomRecord`/`BayRecord` types
+//! from a different module. No dispatch-table method, wire shape, or
+//! existing handler's behavior changes.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -53,8 +65,15 @@ use serde_json::{json, Value};
 
 use crate::hub::{HubError, TopicHub};
 use crate::readback::{ReadbackError, ReadbackLedger};
+use crate::substrate::build_substrate_response;
 use crate::topics::{find_topic, FrameState};
 use crate::waits::{WaitLedger, WaitPredicate};
+
+/// `status.substrate` (P5/T5.5, `SPEC_p5-ops-resolutions_LL20260707.md`
+/// §1): not one of `ll-protocol`'s own `METHOD_*` constants (this crate does
+/// not own that crate's file lease) — a plain wire-method string, matched by
+/// [`dispatch`] exactly like every `METHOD_*` constant imported above.
+pub const METHOD_STATUS_SUBSTRATE: &str = "status.substrate";
 
 /// The `lattice://` topic [`handle_dispatch_run`]/[`handle_dispatch_status`]/
 /// [`handle_dispatch_drain`] read and write.
@@ -113,6 +132,20 @@ pub struct ApiState {
     chain: Mutex<ReceiptChain>,
     waits: Arc<WaitLedger>,
     readback: Arc<ReadbackLedger>,
+    /// This repo's own root, `status.substrate`'s (P5/T5.5) filesystem
+    /// probes for the `ll-just`/`ll-runbook`/`ll-fabric` P5 organs are
+    /// rooted at. Defaults to `.` via [`ApiState::new`] — correct whenever
+    /// this daemon is started from the repo root (`bin/lattice-daemon.rs`'s
+    /// documented convention), and never load-bearing for any method other
+    /// than `status.substrate`.
+    repo_root: PathBuf,
+    /// The parent habitat workspace `status.substrate`'s loom-registry probe
+    /// ([`crate::substrate::build_substrate_response`], composing
+    /// [`ll_loom::gating::probe_registry`]) is rooted at. Defaults to `..`
+    /// via [`ApiState::new`] (the same convention
+    /// `scripts/gate-loom-plan.sh`'s `probe` subcommand already uses for
+    /// `../bin`/`../loom-dependencies`).
+    loom_registry_root: PathBuf,
 }
 
 impl Default for ApiState {
@@ -150,7 +183,20 @@ impl ApiState {
             }),
             waits: Arc::new(WaitLedger::new()),
             readback: Arc::new(ReadbackLedger::new()),
+            repo_root: PathBuf::from("."),
+            loom_registry_root: PathBuf::from(".."),
         }
+    }
+
+    /// Attaches explicit `repo_root`/`loom_registry_root` paths
+    /// `status.substrate`'s (P5/T5.5) filesystem probes resolve against,
+    /// overriding [`ApiState::new`]'s `.`/`..` defaults — useful when the
+    /// daemon (or a test) is not started from this repo's own root.
+    #[must_use]
+    pub fn with_habitat_roots(mut self, repo_root: PathBuf, loom_registry_root: PathBuf) -> Self {
+        self.repo_root = repo_root;
+        self.loom_registry_root = loom_registry_root;
+        self
     }
 
     /// Returns the number of looms this instance has created (drafted or
@@ -182,6 +228,44 @@ impl ApiState {
     #[must_use]
     pub fn receipt_count(&self) -> usize {
         self.chain.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    /// T8.2 (`crate::persist::snapshot::capture`): exports every loom this
+    /// instance has recorded as the EXACT [`LoomSummary`] rows
+    /// [`handle_loom_list`] itself would report with no filter applied —
+    /// reused directly (never a second, divergent projection) so a session
+    /// snapshot's loom data can never drift from what the live `loom.list`
+    /// method already serves.
+    #[must_use]
+    pub fn export_loom_summaries(&self) -> Vec<LoomSummary> {
+        let looms = self.looms.lock().unwrap_or_else(PoisonError::into_inner);
+        looms
+            .iter()
+            .map(|(loom_id, record)| LoomSummary {
+                loom_id: loom_id.clone(),
+                bay_id: record.seat.as_ref().map(|seat| seat.bay_id().as_str().to_string()),
+                state: record.state.as_str().to_string(),
+            })
+            .collect()
+    }
+
+    /// T8.2's sibling of [`Self::export_loom_summaries`]: every bay this
+    /// instance has recorded, as the EXACT [`BaySummary`] rows
+    /// [`handle_bay_list`] itself would report.
+    #[must_use]
+    pub fn export_bay_summaries(&self) -> Vec<BaySummary> {
+        let bays = self.bays.lock().unwrap_or_else(PoisonError::into_inner);
+        bays.iter().map(|(bay_id, record)| bay_summary(bay_id, record, self)).collect()
+    }
+
+    /// The generation counter of this instance's wait ledger. T8.2's
+    /// `persist::snapshot` module treats this as the "attention/ledger
+    /// position" component of a session snapshot — see that module's own
+    /// docs for why the ledger's live blocked-waiter set itself is never
+    /// part of the restorable session state.
+    #[must_use]
+    pub fn wait_generation(&self) -> u64 {
+        self.waits.generation()
     }
 
     /// Publishes `payload` to `topic` on `hub` (same contract as
@@ -643,6 +727,18 @@ fn handle_dispatch_drain(hub: &TopicHub) -> DispatchDrainResult {
     }
 }
 
+// ── status handler (P5/T5.5) ─────────────────────────────────────────────
+
+/// Handles `status.substrate`: aggregates the live probes
+/// ([`build_substrate_response`]) into ONE result value. Takes no
+/// parameters and never fails — an absent substrate or a dead service
+/// renders `"absent"`/`"degraded"` inside the result, never a wire-level
+/// error (the honest-degraded law applies to the *content*, not the RPC
+/// outcome).
+fn handle_status_substrate(state: &ApiState, hub: &TopicHub) -> Value {
+    build_substrate_response(hub, &state.repo_root, &state.loom_registry_root)
+}
+
 // ── events handler ────────────────────────────────────────────────────────
 
 fn handle_events_subscribe(hub: &TopicHub, params: &EventsSubscribeParams) -> EventsSubscribeResult {
@@ -756,6 +852,7 @@ pub fn dispatch(hub: &TopicHub, state: &ApiState, envelope: Envelope) -> Respons
             parse_params_or_default::<EventsSubscribeParams>(envelope.params)
                 .map(|params| handle_events_subscribe(hub, &params)),
         ),
+        METHOD_STATUS_SUBSTRATE => Response::success(id, handle_status_substrate(state, hub)),
         other => Response::failure(id, ProtocolError::method_not_found(other)),
     }
 }
@@ -1850,5 +1947,96 @@ mod tests {
             response.outcome.error().map(|e| e.code),
             Some(ll_protocol::CODE_INVALID_PARAMS)
         );
+    }
+
+    // ---- status.substrate (P5/T5.5) ------------------------------------------
+
+    #[test]
+    fn status_substrate_succeeds_with_no_params() {
+        let response = call(&hub(), &state(), super::METHOD_STATUS_SUBSTRATE, json!(null));
+        assert!(response.is_success());
+    }
+
+    #[test]
+    fn status_substrate_result_carries_services_and_substrates_sections() {
+        let response = call(&hub(), &state(), super::METHOD_STATUS_SUBSTRATE, json!(null));
+        let result = response.outcome.result().unwrap().clone();
+        assert!(result.get("services").is_some());
+        assert!(result.get("substrates").is_some());
+    }
+
+    #[test]
+    fn status_substrate_ignores_any_supplied_params_and_still_succeeds() {
+        let response = call(&hub(), &state(), super::METHOD_STATUS_SUBSTRATE, json!({"whatever": true}));
+        assert!(response.is_success());
+    }
+
+    #[test]
+    fn status_substrate_services_known_false_before_any_fleet_vitals_publish() {
+        let response = call(&hub(), &state(), super::METHOD_STATUS_SUBSTRATE, json!(null));
+        let result = response.outcome.result().unwrap().clone();
+        assert_eq!(result["services"]["known"], false);
+    }
+
+    #[test]
+    fn status_substrate_services_known_true_after_a_fleet_vitals_publish() {
+        let h = hub();
+        let s = state();
+        h.publish(
+            "lattice://command/fleet_vitals",
+            crate::topics::FrameState::Live,
+            json!({"services": [{"service": "wfe2", "state": "healthy", "message": null, "latency_ms": 4}]}),
+        )
+        .expect("valid topic");
+        let response = call(&h, &s, super::METHOD_STATUS_SUBSTRATE, json!(null));
+        let result = response.outcome.result().unwrap().clone();
+        assert_eq!(result["services"]["known"], true);
+    }
+
+    #[test]
+    fn status_substrate_default_state_reports_absent_loom_registry_surfaces() {
+        // A fresh ApiState defaults its loom_registry_root to ".." and its
+        // repo_root to "." (ApiState::new); whatever those resolve to in the
+        // test process's own cwd, the result must never fabricate
+        // "present" for a surface it never actually confirmed.
+        let response = call(&hub(), &state(), super::METHOD_STATUS_SUBSTRATE, json!(null));
+        let result = response.outcome.result().unwrap().clone();
+        let state = result["substrates"]["loom_registry"]["tierwright_kernel"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(state, "healthy");
+    }
+
+    #[test]
+    fn status_substrate_is_reachable_via_the_generic_dispatch_table_by_literal_method_string() {
+        // status.substrate is not one of ll-protocol's own METHOD_* consts
+        // (this crate's file lease does not include ll-protocol); this test
+        // pins that the literal wire string still routes correctly.
+        let response = call(&hub(), &state(), "status.substrate", json!(null));
+        assert!(response.is_success());
+    }
+
+    #[test]
+    fn unknown_status_method_still_falls_through_to_method_not_found() {
+        let response = call(&hub(), &state(), "status.bogus", json!(null));
+        assert!(response.is_failure());
+        assert_eq!(
+            response.outcome.error().map(|e| e.code),
+            Some(ll_protocol::CODE_METHOD_NOT_FOUND)
+        );
+    }
+
+    #[test]
+    fn status_substrate_with_habitat_roots_overrides_the_defaults() {
+        let dir = std::env::temp_dir().join(format!("ll-daemon-api-status-substrate-roots-{}", std::process::id()));
+        let crate_dir = dir.join("crates").join("ll-just");
+        std::fs::create_dir_all(&crate_dir).expect("create crate dir");
+        std::fs::write(crate_dir.join("Cargo.toml"), "[package]\n").expect("write Cargo.toml");
+        let s = ApiState::new().with_habitat_roots(dir.clone(), dir.join("no-such-loom-parent"));
+        let response = call(&hub(), &s, super::METHOD_STATUS_SUBSTRATE, json!(null));
+        let result = response.outcome.result().unwrap().clone();
+        assert_eq!(result["substrates"]["ll_just"]["state"], "present");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

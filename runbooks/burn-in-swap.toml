@@ -1,0 +1,103 @@
+# burn-in-swap — create-attached burn-in session swap (ll-burnin).
+#
+# Grounded in `docs/runbooks/burn-in-bring-up.md` (§2's RCA-corrected
+# incantation: `zellij --session ll-burnin --new-session-with-layout
+# layouts/gold-11.kdl` — never the detached apply-form) and
+# `docs/rca/burn-in-crash-rca.md` (F1: the detached/apply-form incantation
+# either no-ops or layers tabs into a live session, the exact shape behind
+# the attach-time mass-instantiation race; mitigation 1: "bring-up creates
+# the session *attached*... Detached/background creation is forbidden for
+# lattice sessions"). This is the T5.2 seed runbook exercising the
+# forbidden-session-name / kill-stale-first discipline and the
+# "stellar-bee must remain untouched" boundary law.
+
+id = "burn-in-swap"
+mutating = true
+
+[authority]
+who = "Luke (attended operator)"
+role = "burn-in-operator"
+arm_required = false
+
+[boundary]
+scope = "the ll-burnin zellij session ONLY; stellar-bee (the live gold habitat session) must remain untouched throughout, verified via zellij list-sessions before and after"
+allowed_paths = ["layouts/gold-11.kdl"]
+
+[[preconditions]]
+id = "operator-attended"
+description = "a human operator is physically attached to the terminal (plugin panes only instantiate with an attached client, per the P1 spike truth)"
+checked_by_step = "step-1"
+
+[[preconditions]]
+id = "no-stale-session"
+description = "no pre-existing ll-burnin session is left over from a prior run before creating a new one"
+checked_by_step = "step-2"
+
+[[steps]]
+id = "step-1"
+description = "confirm zellij is on PATH and both WASM artifacts (glass-spine, lattice-navigator) are built for wasm32-wasip1"
+armed = false
+idempotent = true
+
+[[steps]]
+id = "step-2"
+description = "if a stale ll-burnin session exists, kill and delete it first (never layer tabs into it — RCA F1)"
+armed = false
+idempotent = true
+
+[[steps]]
+id = "step-3"
+description = "create the session ATTACHED via `zellij --session ll-burnin --new-session-with-layout layouts/gold-11.kdl` (never the detached apply-form)"
+armed = false
+idempotent = false
+marker = "not idempotent: re-running this exact command while ll-burnin is already live re-applies the layout's tabs into the live session rather than creating fresh state (RCA F1) — step-2 must precede every invocation"
+requires = ["no-stale-session"]
+
+[[steps]]
+id = "step-4"
+description = "mechanized assertion: 11 tabs present, named per the gold-11 topology"
+armed = false
+idempotent = true
+
+[[steps]]
+id = "step-5"
+description = "swap out: teardown via `zellij --session ll-burnin action quit` then `zellij kill-session ll-burnin`, and confirm stellar-bee's PID/uptime unchanged"
+armed = false
+idempotent = true
+
+[[verification]]
+step_id = "step-1"
+description = "zellij on PATH and both WASM artifacts present"
+evidence = "which zellij + ls target/wasm32-wasip1/release/*.wasm output"
+
+[[verification]]
+step_id = "step-2"
+description = "no stale ll-burnin session remains before creation"
+evidence = "zellij list-sessions output confirming ll-burnin absent"
+
+[[verification]]
+step_id = "step-3"
+description = "session created attached, progressive plugin instantiation observed"
+evidence = "terminal attach log / session creation timestamp"
+
+[[verification]]
+step_id = "step-4"
+description = "11 tabs present and correctly named"
+evidence = "zellij action list-tabs --json output, length 11"
+
+[[verification]]
+step_id = "step-5"
+description = "ll-burnin torn down cleanly and stellar-bee unchanged"
+evidence = "zellij list-sessions output before/after comparison for stellar-bee's PID/uptime"
+
+[receipt]
+action = "runbook.burn-in-swap.run"
+note = "fable.receipt.v1 via ll-core ReceiptChain"
+
+[rollback]
+description = "if bring-up fails or the attach-time race (RCA class F3) fires, tear down ll-burnin immediately and re-run from step-2 (kill-stale-first) rather than attaching to the crashed remnant"
+steps = ["zellij kill-session ll-burnin", "zellij delete-session ll-burnin --force"]
+
+[abort]
+description = "abort is always safe: ll-burnin is a disposable throwaway session by construction; stellar-bee is never touched by any step here"
+safe_stop = true

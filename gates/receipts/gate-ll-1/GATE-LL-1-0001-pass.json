@@ -1,0 +1,54 @@
+{
+  "schema": "fable.receipt.v1",
+  "id": "GATE-LL-1-0001",
+  "ts": "2026-07-09T18:11:59Z",
+  "actor": "cortex (Claude, S1009370 P8 closeout) — late hermetic-lane mint under Luke's 2026-07-10 proceed; the P1 conductor deliberately withheld a chain receipt pending the live lane (gates/receipts/gate-ll-1/STATUS.md)",
+  "action": "GATE-LL-1:glass-hermetic-seal",
+  "permission_class": "read",
+  "verdict": "pass",
+  "gate": "GATE-LL-1",
+  "phase": "P1",
+  "hash_method": "sha256(hex) of json.dumps(this object minus hash_self, indent=2, insertion-order, ensure_ascii=False, no trailing newline); hash_prev = genesis (own chain root, following the GATE-LL-0 / GATE-LL-2 root precedent in this forest). Same documented, mechanically-reproducible method as every other gate receipt.",
+  "evidence": [
+    {
+      "kind": "validation_cmd",
+      "value": "P1 hermetic lane (S1009359): T1.1-T1.8 built + judged, 3/3 outside-the-loop judges PASS"
+    },
+    {
+      "kind": "tests_passed",
+      "value": "1522 (workspace at P1 seal time; clippy --all-targets + pedantic clean; both WASM pkgs build: glass-spine, lattice-navigator; census byte-exact; commits bd44ba68+d3de48f)"
+    },
+    {
+      "kind": "probe_honesty",
+      "value": "corrective applied — unknown-status/degraded-word/TSV-unhealthy never render green (7 regression pins)"
+    },
+    {
+      "kind": "pulse",
+      "value": "per-phase ARCHISTRATOR pulse FULL GREEN (spine seq 3033, WFE2 stage events #26-30)"
+    },
+    {
+      "kind": "lane",
+      "value": "split — hermetic core SEALED by this receipt; LIVE lane (attended burn-in: Universal Spine + >=3 bay glasses + signal-density floor + daemon-kill drill) remains OPEN as a [mvp].live_requirement, Luke-attended door — disclosed, NOT fabricated (the daemon-kill drill itself PASSED S1009361 door-2; the burn-in residual is irreducibly attended)"
+    },
+    {
+      "kind": "late_mint_disclosure",
+      "value": "minted 2026-07-10 (S1009370, P8 closeout) applying the split-gate convention every other split gate used (hermetic-pass receipt + live lane disclosed open, e.g. GATE-LL-7); the P1-era withholding rationale is preserved verbatim in STATUS.md alongside this receipt"
+    }
+  ],
+  "links": [
+    {
+      "kind": "status",
+      "value": "gates/receipts/gate-ll-1/STATUS.md"
+    },
+    {
+      "kind": "gate_map",
+      "value": "../loom-lattice/gates/gate-map.toml (GATE-LL-1)"
+    },
+    {
+      "kind": "ledger",
+      "value": "state/loomlattice/campaign-ledger.md"
+    }
+  ],
+  "hash_prev": "genesis",
+  "hash_self": "6d99a7e28a2abb5ceaa964793ec838286fcba9ff5639dfc830a3fe7f90c60041"
+}

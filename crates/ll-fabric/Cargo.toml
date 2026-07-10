@@ -4,10 +4,30 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "LoomLattice Habitat: ll-fabric (build phase P5)"
+description = "LoomLattice Habitat: ll-fabric (build phase P5) — pattern inventory + content-hash pinning + dry-run runner + model provenance receipt"
 publish = false
 
 [dependencies]
+# ll-fabric composes ll-core's existing `lattice.receipt.v1` / `ReceiptChain`
+# for every provenance receipt it mints — never a second, parallel receipt
+# format (P5 law 1).
+ll-core = { path = "../ll-core" }
+serde = { version = "1.0.228", default-features = false, features = ["derive", "std"] }
+toml = "0.8.23"
+thiserror = { version = "2.0.18", default-features = false }
+# Content-hash: `ll_core::hashutil::sha256_hex` is crate-private (only
+# `ll_core::genesis_hash` is publicly re-exported from `ll-core`), so —
+# following the exact precedent `ll_memory::capsule` and
+# `ll_loom::contract::LoomContract::content_hash` document for themselves —
+# the SHA-256 digest is computed locally with the SAME `sha2`/`hex`
+# primitives, pinned to the SAME resolved versions already in this
+# workspace's `Cargo.lock` (`ll-core`/`ll-memory`/`ll-loom` already depend on
+# exactly these versions), rather than a second, divergent hash scheme. This
+# adds zero new crates to the dependency graph: `deny.toml` already covers
+# `sha2`/`hex`/`thiserror` (it explicitly bans only `failure`/`error-chain`,
+# in favor of `thiserror`), and no new registry fetch is required.
+sha2 = { version = "0.10.9", default-features = false, features = ["std"] }
+hex = { version = "0.4.3", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

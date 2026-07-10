@@ -1,0 +1,7 @@
+# Sandbox declaration for `mvp-loom-loop`: what exists in the bay BEFORE the
+# candidate model is handed `task.md`, and what must NOT exist yet (the loom
+# the task asks the model to create must not already be seated — see the
+# Fixture Contract's "must not silently pre-seat the very loom the task asks
+# the model to create" law).
+present = ["bay:workspace-1"]
+absent = ["loom:mvp-demo-1"]

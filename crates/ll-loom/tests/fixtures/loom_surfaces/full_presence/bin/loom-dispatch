@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Vendored fixture stub (T5.3, R-7) — never executed by any test.
+echo "fixture: loom-dispatch"

@@ -214,6 +214,29 @@ fn malformed_params_json_is_a_pure_wire_mirror() {
     );
 }
 
+    // ---- P5/T5.5: status.substrate ---------------------------------------------
+
+    /// `status.substrate` is not one of `ll-protocol`'s own `METHOD_*`
+    /// constants (P5-1, `SPEC_p5-ops-resolutions_LL20260707.md` §1) — this
+    /// suite uses the literal wire string, matching
+    /// `ll_daemon::api::METHOD_STATUS_SUBSTRATE` /
+    /// `ll_cli::cmd::status::METHOD_STATUS_SUBSTRATE` byte-for-byte.
+    const METHOD_STATUS_SUBSTRATE: &str = "status.substrate";
+
+    #[test]
+    fn status_substrate_json_is_a_pure_wire_mirror() {
+        let response = assert_render_json_is_a_pure_wire_mirror(METHOD_STATUS_SUBSTRATE, json!(null)).unwrap();
+        assert!(response.is_success(), "status.substrate must never wire-fail on no params");
+    }
+
+    #[test]
+    fn status_substrate_json_result_carries_the_services_and_substrates_sections() {
+        let response = assert_render_json_is_a_pure_wire_mirror(METHOD_STATUS_SUBSTRATE, json!(null)).unwrap();
+        let result = response.outcome.result().unwrap().clone();
+        assert!(result.get("services").is_some());
+        assert!(result.get("substrates").is_some());
+    }
+
 // ── layer 2: a real ephemeral socket, raw byte capture ────────────────────
 
 /// Binds an ephemeral `lattice.sock` served by `ll_daemon`'s own socket
@@ -357,6 +380,14 @@ fn raw_socket_response_matches_render_json_for_a_protocol_error() {
     assert_eq!(ll_cli::output::render_json(&response), wire);
 }
 
+#[test]
+fn raw_socket_response_matches_render_json_for_status_substrate() {
+    let path = spawn_daemon().unwrap();
+    let (response, wire) = raw_call(&path, 1, METHOD_STATUS_SUBSTRATE, json!(null)).unwrap();
+    assert!(response.is_success());
+    assert_eq!(ll_cli::output::render_json(&response), wire);
+}
+
 // ── layer 3: the real compiled `lattice` binary ───────────────────────────
 
 fn lattice_bin() -> &'static str {
@@ -441,6 +472,15 @@ fn cli_bay_get_json_matches_a_raw_socket_call_for_an_unknown_bay() {
     let socket_dir = path.parent().unwrap();
     let cli_output = run_cli_json(socket_dir, &["bay", "get", "bay-ghost"]).unwrap();
     let (_response, wire) = raw_call(&path, 1, METHOD_BAY_GET, json!({"bay_id": "bay-ghost"})).unwrap();
+    assert_eq!(cli_output, wire);
+}
+
+#[test]
+fn cli_status_json_matches_a_raw_socket_call() {
+    let path = spawn_daemon().unwrap();
+    let socket_dir = path.parent().unwrap();
+    let cli_output = run_cli_json(socket_dir, &["status"]).unwrap();
+    let (_response, wire) = raw_call(&path, 1, METHOD_STATUS_SUBSTRATE, json!(null)).unwrap();
     assert_eq!(cli_output, wire);
 }
 } // mod json_parity

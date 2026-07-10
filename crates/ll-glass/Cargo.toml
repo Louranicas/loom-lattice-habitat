@@ -31,5 +31,15 @@ serde_json = "1.0.150"
 toml = "0.8.23"
 thiserror = "2.0.18"
 
+# T8.3 perf-budget bench (`GATE-LL-SEAL` hermetic half, `gates/gate-map.snapshot.toml`
+# `live_criteria`: "glass render <50ms"). `harness = false` + zero new dev-dependencies: a plain
+# `fn main()` timing the real render-kit pipeline over the P1 fixture corpora — see
+# `benches/render_budget.rs`'s own module docs for why this stays std-only rather than adding
+# `criterion` (LL-GENESIS build law: zero new deps by default; cargo-deny stays clean).
+[[bench]]
+name = "render_budget"
+path = "benches/render_budget.rs"
+harness = false
+
 [lints]
 workspace = true

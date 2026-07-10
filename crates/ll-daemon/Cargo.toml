@@ -40,6 +40,54 @@ signal-hook = { version = "0.3.18", default-features = false }
 # here now means t2.5 only has to author the module, not touch this
 # manifest (t2.d is the sole B4 writer of this file).
 ll-memory = { path = "../ll-memory" }
+# T6.2 (`SPEC_p6-nav-and-profiles_LL20260708.md` §1.2/§1.3): the new nav
+# action-grammar module (`nav.rs`) reuses the frozen `ll-navigator::drill`
+# chord vocabulary (`Slot`/`BayPosition`/`bay_chord`/`drill_to_slot`) as a
+# read-only reference -- never mutated, per that crate's own freeze law
+# (`lib.rs:19`). `ll-navigator` depends only on `ll-core`/`ll-protocol`
+# (`DESIGN_P0.md` §1 crate-DAG law), so this edge closes no cycle.
+ll-navigator = { path = "../ll-navigator" }
+# T6.2 §1.2: `nav.rs::ZellijActionSubstrate::emit` requires a real
+# `ll_comms::dispatch::permit::SendPermit` (ruling-3036 sole actuation gate,
+# S1009361) -- the compile-impossible-to-bypass token; there is no other
+# function in this module that reaches `CommandRunner::run`. `ll-comms`
+# depends only on `ll-core`/`ll-protocol`/`ll-agent` (none of which depend
+# on `ll-daemon`), so this edge closes no cycle either.
+ll-comms = { path = "../ll-comms" }
+# T8.2 (`persist/fdio.rs`, GATE-LL-8): fd-relative directory/file primitives
+# for the session-snapshot writer/reader, reimplemented independently in
+# this crate from the same safe rustix syscall wrappers `ll-memory`'s own
+# (frozen) `fdio.rs` and `ll_cli::profiles::store` already use (openat/
+# mkdirat/renameat/unlinkat/statat) -- never imported across crates, per
+# that module's own doc law. Version pinned to match the already-locked
+# transitive 0.38.44.
+rustix = { version = "0.38", features = ["fs"] }
+# P6 HIGH residual paved-road fix (`nav::acquire_send_permit_from_authority`):
+# promoted from `[dev-dependencies]` to a real dependency. Production code in
+# this crate still never HAND-BUILDS a `Decision` -- `drill_and_record`
+# continues to take an already-acquired `SendPermit` as a parameter, and the
+# one exception (`nav::acquire_send_permit_from_authority`) exists precisely
+# so a FUTURE live-emit caller resolves that `Decision` from a real
+# hook/manifest snapshot via `ll_agent::authority::precedence::resolve`
+# rather than hand-building one -- see that function's own `# Security` doc
+# section for the honest paved-road-not-guardrail scope of this fix.
+ll-agent = { path = "../ll-agent" }
+
+[dev-dependencies]
+# T6.2's own hermetic tests legitimately acquire `SendPermit` fixtures the
+# same way `ll_comms::dispatch::permit`'s own test suite does: build a real
+# `ll_agent::authority::precedence::Decision` via `is_send_permitted`, never
+# hand-picking `send_permitted` (`ll-agent` itself now lives in
+# `[dependencies]` above; this section intentionally lists no `ll-agent`
+# entry of its own).
+#
+# Finding 6 (remediation r1): a real randomized property test over
+# `persist::snapshot`'s round-trip state space, replacing a fixed
+# parametrized sweep (`persist_remote_snapshot_round_trip_is_stable_across_
+# varying_loom_and_bay_counts`'s hand-picked counts, kept as a regression
+# anchor, never removed). Same minimal, no-fork/no-regex feature pin this
+# workspace already establishes in `ll-loom`/`ll-agent`/`ll-comms`.
+proptest = { version = "1.11.0", default-features = false, features = ["std"] }
 
 [[bin]]
 name = "lattice-daemon"

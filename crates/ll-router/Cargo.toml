@@ -8,13 +8,28 @@ description = "LoomLattice Habitat: ll-router (build phase P7)"
 publish = false
 
 [dependencies]
-# T2.6 (eval_spec): the only real dependency this crate needs ahead of its
+# T2.6 (eval_spec): the only real dependency this crate needed ahead of its
 # P7 phase — EvalSpecError's Display impls, matching the derive style every
 # other error enum in this workspace already uses (see e.g.
 # `ll_cli::bay::validate::BayFileError`). Section parsing itself is
 # std-only (no serde/toml needed: `model-evals/EVAL_SPEC.md` is markdown,
 # not a structured-data format).
 thiserror = "2.0.18"
+# P7 composition-root wiring (W-SHARED, conductor ruling A4): model/route
+# receipts mint ONLY through the workspace's one `ReceiptChain` writer —
+# never a second receipt format. This crate's receipt module (T7.2) composes
+# `ll_core::ReceiptChain`/`LatticeReceipt` directly, the same seam
+# `ll_cli::cmd::{just,runbook,fabric}` and `ll_cli::timeutil` already use.
+ll-core = { path = "../ll-core" }
+# T7.2 (`registry.rs`): the model registry is "loadable/overridable from
+# TOML via serde without any network" (this fiber's disclosed brief) --
+# serde/toml at the SAME pinned versions every other crate in this workspace
+# already resolves (`ll-fabric`/`ll-just`/`ll-agent`/`ll-cli`/...), so this
+# adds zero new crates to the dependency graph, only a new edge from an
+# already-locked version. No serde_json here: registry.rs never emits JSON,
+# only TOML in/parses.
+serde = { version = "1.0.228", default-features = false, features = ["derive", "std"] }
+toml = "0.8.23"
 
 [lints]
 workspace = true

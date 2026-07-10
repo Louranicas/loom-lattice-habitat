@@ -1,0 +1,50 @@
+# GATE-LL-OPS front-door receipt evidence — 2026-07-07T13:28:13Z
+## runbook validate (GATE-RB-01..05 sub-receipts, 4 seeds)
+### burn-in-swap
+GATE-RB-01: GREEN
+GATE-RB-02: GREEN
+GATE-RB-03: GREEN
+GATE-RB-04: GREEN
+GATE-RB-05: GREEN
+receipt: burn-in-swap-gate-rb-01-2026-07-07T13:28:13Z
+receipt: burn-in-swap-gate-rb-02-2026-07-07T13:28:13Z
+receipt: burn-in-swap-gate-rb-03-2026-07-07T13:28:13Z
+receipt: burn-in-swap-gate-rb-04-2026-07-07T13:28:13Z
+receipt: burn-in-swap-gate-rb-05-2026-07-07T13:28:13Z
+### daemon-restart
+GATE-RB-01: GREEN
+GATE-RB-02: GREEN
+GATE-RB-03: GREEN
+GATE-RB-04: GREEN
+GATE-RB-05: RED (abort.safe_stop is false: abort cannot be guaranteed to safely halt mid-step)
+receipt: daemon-restart-gate-rb-01-2026-07-07T13:28:13Z
+receipt: daemon-restart-gate-rb-02-2026-07-07T13:28:13Z
+receipt: daemon-restart-gate-rb-03-2026-07-07T13:28:13Z
+receipt: daemon-restart-gate-rb-04-2026-07-07T13:28:13Z
+receipt: daemon-restart-gate-rb-05-2026-07-07T13:28:13Z
+### glass-degraded
+GATE-RB-01: GREEN
+GATE-RB-02: GREEN
+GATE-RB-03: GREEN
+GATE-RB-04: GREEN
+GATE-RB-05: GREEN
+receipt: glass-degraded-gate-rb-01-2026-07-07T13:28:13Z
+receipt: glass-degraded-gate-rb-02-2026-07-07T13:28:13Z
+receipt: glass-degraded-gate-rb-03-2026-07-07T13:28:13Z
+receipt: glass-degraded-gate-rb-04-2026-07-07T13:28:13Z
+receipt: glass-degraded-gate-rb-05-2026-07-07T13:28:13Z
+### stack-recover
+GATE-RB-01: GREEN
+GATE-RB-02: GREEN
+GATE-RB-03: GREEN
+GATE-RB-04: GREEN
+GATE-RB-05: GREEN
+receipt: stack-recover-gate-rb-01-2026-07-07T13:28:13Z
+receipt: stack-recover-gate-rb-02-2026-07-07T13:28:13Z
+receipt: stack-recover-gate-rb-03-2026-07-07T13:28:13Z
+receipt: stack-recover-gate-rb-04-2026-07-07T13:28:13Z
+receipt: stack-recover-gate-rb-05-2026-07-07T13:28:13Z
+## fabric patterns (T5.4 content-hash pin status)
+extract_wisdom: pinned (e3ada5c2d57481d3bd9ed91f8be6a7ba2e33c09f113a4ad16bd80a364d2db4ff)
+summarize: pinned (bb88963f31085c37be8c861fd4daf57675cf2de5e2ec862e797b02201c5780b5)
+2 pattern(s) total

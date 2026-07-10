@@ -24,6 +24,13 @@ thiserror = { version = "2.0.18", default-features = false }
 # `content_hash` (see that module's docs for the full rationale).
 sha2 = { version = "0.10.9", default-features = false, features = ["std"] }
 hex = { version = "0.4.3", default-features = false, features = ["std"] }
+# P7 SHO-remediation (fd-relative directory/file I/O in `crate::fdio`,
+# backing `crate::graph::export_vault` and `crate::store::CapsuleStore`):
+# safe rustix syscall wrappers (open/openat/mkdirat/renameat/unlinkat/statat),
+# never a re-resolved path string -- see `crate::fdio`'s module doc. Version
+# pinned to match the already-locked transitive 0.38.44 `ll-cli` itself
+# depends on for the identical pattern (`ll_cli::profiles::store`).
+rustix = { version = "0.38", features = ["fs"] }
 
 [lints]
 workspace = true

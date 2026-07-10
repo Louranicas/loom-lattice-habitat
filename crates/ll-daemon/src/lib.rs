@@ -38,9 +38,27 @@
 //!   receipt rather than swallowing the outcome as an error.
 //! - [`socket`] — the UDS protocol door: bind/permissions/stale-socket
 //!   recovery + newline-delimited `ll-protocol` envelope/response framing.
+//! - [`substrate`] — P5/T5.5: builds the `status.substrate` method's
+//!   aggregated `Response` (service-health mirror of the `fleet_vitals`
+//!   topic + the four new P5 organs' live presence probes) that
+//!   [`api::dispatch`]'s `"status.substrate"` arm serves and `lattice
+//!   status --json` mirrors exactly.
 //! - [`session_guard`] — the forbidden-session-name guard every
 //!   [`publisher::zellij_pipe_argv`] invocation is validated against before
 //!   it ever pins a `--session` argument (SHO P2 carry-over).
+//! - [`nav`] — T6.2 (`SPEC_p6-nav-and-profiles_LL20260708.md` §1, "the
+//!   load-bearing seam"): the daemon action grammar — a typed, closed
+//!   `nav::NavAction` allowlist, its `nav::ZellijActionSubstrate` sibling
+//!   to [`publisher::ZellijPipeSubstrate`], every real emission gated by
+//!   an `ll_comms::dispatch::permit::SendPermit` (ruling-3036), and a
+//!   `"nav.breadcrumb"` receipt through the same `ll_core::ReceiptChain`
+//!   writer discipline [`readback`]/[`waits`] already establish.
+//! - [`persist`] — T8.2 (P8, GATE-LL-8 "REMOTE"): schema-versioned
+//!   session-state snapshot/restore (`persist::snapshot`) plus the
+//!   read-only, structurally non-mutating watch lane (`persist::watch`).
+//!   Own, independent fd-relative I/O (`persist`'s crate-private `fdio`
+//!   submodule) — never imports the frozen `ll_memory::fdio` across the
+//!   crate boundary.
 //! - [`degrade`] — daemon-down behavior: the file-snapshot cache, a
 //!   read-only-by-type KV getter, and daemon-presence probing.
 //! - [`runtime`] — T2.d: the `lattice-daemon` process itself — binds
@@ -69,12 +87,15 @@ pub mod degrade;
 pub mod hub;
 pub mod mirror;
 pub mod mvp;
+pub mod nav;
+pub mod persist;
 pub mod probes;
 pub mod publisher;
 pub mod readback;
 pub mod runtime;
 pub mod session_guard;
 pub mod socket;
+pub mod substrate;
 pub mod topics;
 pub mod waits;
 

@@ -1,0 +1,443 @@
+# VENDORED SNAPSHOT — copied verbatim from loom-lattice/gates/gate-map.toml (do not hand-edit the body below).
+# Source: /home/louranicas/claude-code-workspace/loom-lattice/gates/gate-map.toml — vendored-at session S1009367 (P8 W-shared pre-wave).
+# Reconcile law A3: corpus SSOT (loom-lattice/gates/gate-map.toml) == this snapshot == ll-comms receipt_coverage expected.rs — no third truth; `just seal-reconcile` (P8 Wave2) is the mechanical check.
+# ═══════════════════════════════════════════════════════════════════════════
+# gates/gate-map.toml — GATES SSOT · LoomLattice Habitat · LL-GENESIS-20260705
+# ═══════════════════════════════════════════════════════════════════════════
+# Single source of truth for every gate-id → phase → required receipts → lane.
+# Cures GAP-3 (gate IDs irreconcilable) per R-4, and carries the R-7 lane split
+# (hermetic vs live) per GAP-6. Authored in the pre-arm amendment pass (Step 1,
+# R-2..R-5) of GAP_AND_NA_ANALYSIS_LL20260705.md §4.
+#
+# Reconciliation authority (verified on disk 2026-07-05/06):
+#   spine   = PLAN_loomlattice-habitat_20260705.md (canonical JSON, L61-131;
+#             gates minted at L70/78/85/92/99/106/113/119/125; MVP shorthand L64)
+#   roadmap = specs/GATES_RECEIPTS_ROADMAP.md (§2 gate map L17-29; §4 phases
+#             L43-55; MVP shorthand L75)
+#   framework = CODEBASE_DEPLOYMENT_FRAMEWORK_LL20260705.md (§11.2 seal protocol;
+#             §12 done signal L354; GATE-RB reference L289)
+#   audit   = GAP_AND_NA_ANALYSIS_LL20260705.md (GAP-3 L22 · GAP-6 L25 · NA-1
+#             L46 · R-4 L80 · R-7 L85 · R-11 L91)
+#
+# Root cause of the drift this file cures: the spine INSERTED Ops Substrates as
+# a standalone phase (P5), so from P5 on the spine phase index leads the roadmap
+# index by one, and spine P7/P8 each fold two roadmap gates (6+7, 8+9). The
+# canonical gate IDs below are the spine's minted IDs (the spine is canon);
+# roadmap-only IDs are carried as aliases. Where the corpus is ambiguous a row
+# says "TBC-at-T0.0" — nothing here is invented.
+#
+# Ambiguity marker convention: "TBC-at-T0.0" = to be confirmed when T0.0
+# (canonical member manifest task, first task of P0) executes and reconciles.
+
+[meta]
+schema = "ll.gate-map.v1"
+session = "LL-GENESIS-20260705"
+authored = "2026-07-06"
+status = "pre-arm SSOT (spine v2 amendment pass; arming key read-never-write)"
+owner = "gates SSOT writer (single owner of loom-lattice/gates/)"
+sources = [
+  "loom-lattice/PLAN_loomlattice-habitat_20260705.md",
+  "loom-lattice/specs/GATES_RECEIPTS_ROADMAP.md",
+  "loom-lattice/CODEBASE_DEPLOYMENT_FRAMEWORK_LL20260705.md",
+  "loom-lattice/GAP_AND_NA_ANALYSIS_LL20260705.md",
+]
+
+# ── Lanes (R-7, cures GAP-6) ─────────────────────────────────────────────────
+# Every gate criterion belongs to exactly one lane. A gate may carry criteria
+# in both lanes; `lane` on the gate row = "hermetic" | "live" | "split".
+
+[lanes.hermetic]
+recipe = "just gate-stack"
+definition = "Fresh-clone, headless, no live zellij session, no habitat services. Runs: 4-stage cargo gate (check → clippy -D → pedantic → test, ${PIPESTATUS[0]}), anti-pattern scanner, schema/fixture/property/snapshot tests, receipt-chain validation, and vendored-fixture contract tests (captured `just --dump` for T5.1, recorded loom-surface probes for T5.3, per R-7)."
+environment = "any clean checkout; CI-safe"
+
+[lanes.live]
+recipe = "just gate-stack-live"
+definition = "Provisioned environment: live zellij burn-in session (G4), habitat services reachable where required. Everything the hermetic lane runs PLUS live-session and live-substrate criteria. Off-habitat: live criteria report HONEST-DEGRADED — never fabricated green, never silently skipped."
+environment = "burn-in session + (optionally) parent habitat; degraded elsewhere"
+note = "`gate-stack-live` is a NEW justfile recipe minted by this amendment (R-7). The T0.2 recipe list in the spine (default,status,sweep,gate,gate-stack,graph-export,runbook-index,loom-plan,fabric-pattern,bay-validate,plan-status) predates it; T0.2 gains gate-stack-live in spine v2."
+
+# ── MVP restated as the explicit gate list (R-4) ─────────────────────────────
+# The shorthand "GATE-LL-0..8" (spine L64, roadmap L75, framework §12 L354) is
+# enumerable NOWHERE given the OPS/NAV/SEAL naming — this section replaces it.
+# Grounding: the MVP claim is minted at spine P8 (phase_validation: "SEAL
+# receipt; MVP claim per success criteria", L130), and P8's gate string is
+# "GATE-LL-8+9 + SEAL" — so GATE-LL-9 and GATE-LL-SEAL are inside the MVP
+# boundary by the spine's own construction.
+
+[mvp]
+statement = "MVP may be claimed only when (a) every gate in `hermetic_gates` passes its hermetic-lane criteria from `just gate-stack` in a fresh clone, producing validating chain-linked receipts, AND (b) every entry in `live_requirements` has passed in a provisioned environment (burn-in session per G4), its receipts present and chain-valid in the repo — the framework §12 done-signal clauses (operability eval, burn-in recognition, reseat survival) ride the live lane and are NOT waived by a green hermetic lane."
+hermetic_gates = [
+  "GATE-LL-0",
+  "GATE-LL-SPIKE",      # hermetic core = spike receipts present + chain-validate
+  "GATE-LL-1",          # hermetic core = render-kit/staleness/hysteresis/alarm-budget fixtures
+  "GATE-LL-2",
+  "GATE-LL-3",          # hermetic core = manifest/authority/adversarial fixtures
+  "GATE-LL-4",          # hermetic core = schema-parity, seal, breaker FSM, KV-fallback fixtures
+  "GATE-LL-OPS",        # hermetic core = vendored fixtures (R-7) incl. GATE-RB-01..05
+  "GATE-LL-NAV",
+  "GATE-LL-6",
+  "GATE-LL-7",          # hermetic core = offline eval fixtures (T7.3)
+  "GATE-LL-8",          # hermetic core = snapshot/restore + watch read-only tests
+  "GATE-LL-9",
+  "GATE-LL-RECEPTION",  # RATIFIED S1009361 (Luke C3): hermetic core = reception topic-as-read + interaction_ledger mechanics fixtures; NA-1 keystone, already GREEN
+  "GATE-LL-SEAL",       # hermetic core = fresh-clone gate-stack + chain verify
+]
+tbc_at_t0_0 = [
+  # RESOLVED S1009361 (2026-07-07, Luke-authorized C3 door): GATE-LL-RECEPTION hermetic core
+  # is MVP-blocking (promoted to hermetic_gates above); its live lane is a live_requirement below.
+  # This list is now empty — no gate's MVP-blocking status remains unsettled.
+]
+live_requirements = [
+  "GATE-LL-SPIKE live capability proofs (a-d) — receipts gate P1/P3 ENTRY, so they exist before the MVP claim by construction",
+  "GATE-LL-1 live: burn-in session with Universal Spine + >=3 bay glasses + signal-density floor (R-12/NA-2) + daemon-kill drill",
+  "GATE-LL-7 live: operability eval (T7.4) — top-20% model + shipped manual only -> MVP loop completes in sandbox; >=2 model families when fleet live, honest-degraded single-family otherwise",
+  "GATE-LL-SEAL live: 30-min soak (T8.3) + WFE rows per phase + LCM finalize attempt (honest rc) + nm-converge — habitat-profile substrates honest-degraded off-habitat",
+  "GATE-LL-RECEPTION live (ratified S1009361): act-rate~0 alarms over a real inhabited session + reception breadth >=K bays (K floor 3, calibrated at first provisioned burn-in) — honest-degraded single-host off-habitat",
+]
+excluded = [
+  "GATE-LL-10 (EVOLUTION) — post-MVP, armed-only (roadmap L29/L55); only the T-evo stub tests (R-2) ride gate-stack — inventoried as their own gate row GATE-LL-10-STUB below (corpus-rule #3), minted at P0/T0.8, riding gate-stack under the GATE-LL-0 phase seal",
+]
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Gate inventory — one row per gate. `status` records the GAP-3 reconciliation
+# verdict from the spine-reviewer evidence table.
+# ═══════════════════════════════════════════════════════════════════════════
+
+[[gates]]
+id = "GATE-LL-0"
+name = "SCAFFOLD"
+phase = "P0"
+minted = "spine P0 (L70)"
+defined = "roadmap §2 L19 / §4 L45"
+status = "reconciled"
+lane = "hermetic"
+hermetic_criteria = [
+  "workspace + crate tree matches gates/member-manifest.toml — R-2 amendment: cargo metadata package set == manifest byte-exact (validation: cargo metadata --format-version 1 --no-deps | jq -r '.packages[].name' | sort | diff - gates/members.txt)",
+  "root justfile recipes introspectable (just --dump --dump-format json), >=11 recipes + gate-stack-live (R-7), permission-class metadata on every mutating recipe",
+  "lattice.receipt.v1 validates; chain writer/validator tests green incl. chain-tamper negative controls (T0.3)",
+  "protocol drift-failing artifact test green (T0.4)",
+  "bay manifest schema: 11/11 bays/*.toml valid, invalid fixture rejected (T0.5)",
+  "ll-gate anti-pattern scanner v0 runs in `just gate`; seeded violations fail; clean tree passes (T0.6)",
+  "vendored contracts present in loom-lattice/schemas/ (R-8: fable.receipt.v1 base, bay-manifest, autolock schemas)",
+]
+live_criteria = []
+required_receipts = ["GATE-LL-0 gate receipt (lattice.receipt.v1, chain-linked) + WFE2 milestone mirror (framework §11.2 step 5)"]
+
+[[gates]]
+id = "GATE-LL-SPIKE"
+name = "SUBSTRATE-CAPABILITY SPIKE"
+phase = "P0 (T0.7, appended by R-6; gates P1/P3 ENTRY)"
+minted = "NEW — minted by this amendment (R-6/GAP-4; gate name proposed in the spine-reviewer brief; framework §11.3 P1 row already assumes 'T0.7 spike FIRST (GAP-4)')"
+defined = "GAP_AND_NA_ANALYSIS §1 GAP-4 (L23) + §4 R-6 (L84)"
+status = "minted-by-amendment"
+lane = "split"
+hermetic_criteria = [
+  "spike capability receipts present in the chain and validate (`lattice receipt validate`)",
+]
+live_criteria = [
+  "throwaway plugin (zellij-tile 0.43.1, burn-in session) PROVES: (a) Mouse event delivery",
+  "(b) plugin-driven focus/tab-switch",
+  "(c) plugin -> daemon command channel",
+  "(d) tab-bar badge injection",
+  "where a capability fails: keyboard-only downgrade is PRE-AUTHORIZED (R-6) and the receipt records the downgrade — a failed capability with a recorded downgrade still passes the gate",
+]
+required_receipts = ["one capability receipt per proof (a)-(d), or a downgrade receipt; receipts gate P1 and P3 entry"]
+notes = "Spike plugin is throwaway — its packaging (temp member vs out-of-workspace) is TBC-at-T0.0 (see member-manifest.toml). Spike is its own gate-sealed unit per R-10/GAP-11."
+
+[[gates]]
+id = "GATE-LL-1"
+name = "GLASS"
+phase = "P1"
+minted = "spine P1 (L78)"
+defined = "roadmap §2 L20 / §4 L46"
+status = "reconciled"
+lane = "split"
+hermetic_criteria = [
+  "staleness / hysteresis / alarm-budget fixture tests green; quiet-dark verified on healthy fixture; stale never renders green; unregistered alarm fails (T1.2)",
+  "fixture corpora healthy/degraded/stale/flood snapshot renders match; flood auto-collapses to top-3 + suppressed-receipt (T1.4)",
+  "glass-spine builds for wasm32-wasip1 (T1.3)",
+  "fleeting-transition counters present and rate-alarmed in render kit (R-20/NA-11)",
+]
+live_criteria = [
+  "Universal Spine + >=3 bay glasses live in a real (burn-in) session (roadmap L20; T1.5 gold-11.kdl bring-up)",
+  "signal-density floor: an EMPTY session cannot pass — read-only mirror of stellar-bee topic stream supplies real signal (R-12/NA-2)",
+  "degradation drill: kill daemon -> stale-flagged frames (T1.5)",
+]
+required_receipts = ["GATE-LL-1 gate receipt + WFE2 milestone mirror; burn-in drill receipt"]
+
+[[gates]]
+id = "GATE-LL-2"
+name = "LOOM"
+phase = "P2"
+minted = "spine P2 (L85)"
+defined = "roadmap §2 L21 / §4 L47"
+status = "reconciled"
+lane = "hermetic"
+hermetic_criteria = [
+  "MVP loop end-to-end with stub actuator: create -> seat -> dispatch -> wait -> score -> metabolize -> reseat, every arrow receipted (T2.5)",
+  "`lattice receipt verify --chain` exit 0",
+  "LoomContract v1 valid+invalid fixtures; hash stable across serialization (T2.1)",
+  "lifecycle FSM illegal transitions rejected; reseat property test green (T2.2)",
+  "CLI --json == socket response byte-comparable; schema artifact still green (T2.3)",
+  "metabolize door: byte-flip tamper REFUSED; restart_survived asserted in a fresh process (T2.4)",
+  "agent-guide draft + operability-eval SPEC exist (T2.6 per R-3/GAP-8 — the eval spec lands here, at P2, beside the guide)",
+]
+live_criteria = []
+required_receipts = ["GATE-LL-2 gate receipt + WFE2 milestone mirror; MVP-loop arrow receipts chain-verify"]
+
+[[gates]]
+id = "GATE-LL-3"
+name = "AGENT"
+phase = "P3"
+minted = "spine P3 (L92)"
+defined = "roadmap §2 L22 / §4 L48"
+status = "reconciled"
+lane = "split"
+hermetic_criteria = [
+  "hook-authority + manifest-fallback precedence fixtures green; uninstall restores config byte-exact (T3.2)",
+  "adversarial screen corpus (NA-7): ZERO unsafe input sends across the whole corpus; strict blocked detection (T3.4)",
+  "attention rollup pane -> bay -> lattice law property-tested; silence-without-receipt impossible (T3.3)",
+  "detection-manifest rule engine deterministic (highest-priority wins); 4 clean-room manifests (claude-code, codex, pi, opencode) pass corpus (T3.1, G6)",
+  "wait timeout paths receipted; no busy-poll (T3.5)",
+]
+live_criteria = [
+  "tab badges live via tab-bar feed (roadmap L22 'tab badges live'; depends on GATE-LL-SPIKE proof (d) or its recorded downgrade)",
+]
+required_receipts = ["GATE-LL-3 gate receipt + WFE2 milestone mirror; ack/silence receipts minted by the attention ledger"]
+
+[[gates]]
+id = "GATE-LL-RECEPTION"
+name = "RECEPTION (afferent inhabitation)"
+phase = "P3 (task lands beside the attention ledger per R-11)"
+minted = "NEW — minted by this amendment (R-11/NA-1 keystone; audit §2 L46 + §4 L91)"
+defined = "GAP_AND_NA_ANALYSIS §2 NA-1 (L46)"
+status = "ratified — hermetic core MVP-blocking + live lane = live_requirement (S1009361 2026-07-07, Luke-authorized C3 door; hermetic lane GREEN, receipt GATE-LL-RECEPTION-0001-pass.json)"
+lane = "split"
+hermetic_criteria = [
+  "`lattice://reception` read-only afferent topic exists (a READ, not a mutation — render-purity law preserved, tension T1)",
+  "interaction_ledger (sibling of attention_ledger) mechanics fixture-tested: dwell, ignore-rate, act-vs-clear, saturation recorded",
+]
+live_criteria = [
+  "act-rate ~= 0 alarms auto-flag for re-rationalization (measured over a real inhabited session)",
+  "north metric = command liveness AND reception breadth (>=K bays inhabited); K calibrated at first provisioned burn-in — recommended floor K=3 to mirror GATE-LL-1's >=3 bay glasses (efferent floor); Luke may adjust at T0.0-live",
+]
+required_receipts = ["GATE-LL-RECEPTION gate receipt + WFE2 milestone mirror; interaction_ledger rows as evidence"]
+notes = "MVP-blocking status RATIFIED (S1009361): hermetic core (topic-as-read + interaction_ledger mechanics) IS MVP-blocking — added to [mvp].hermetic_gates. Rationale: NA-1 keystone (a witness that only emits without receiving is a 'severed ear'); the hermetic lane is already GREEN so blocking costs nothing but honestly commits the MVP to the afferent, parallel to GATE-LL-9 (security) sitting inside MVP as a structural-integrity gate. The LIVE lane (act-rate + reception-breadth >=K) is a [mvp].live_requirement, honest-degraded off-habitat. K left as a live-lane calibration (see live_criteria)."
+
+[[gates]]
+id = "GATE-LL-4"
+name = "COMMS"
+phase = "P4"
+minted = "spine P4 (L99)"
+defined = "roadmap §2 L23 / §4 L49"
+status = "reconciled"
+lane = "split"
+hermetic_criteria = [
+  "blackboard runtime==migrations schema-parity test red on seeded drift, green on tree (T4.1)",
+  "dispatch READBACK-SEAL proven; concurrent-writer property test: zero interleaved writes; seal receipts chain (T4.2)",
+  "breaker FSM (Closed/Open/HalfOpen, 5/3/10) transition table fully covered; dead service renders degraded never green (T4.3 — FSM tests are hermetic; recorded-probe fixtures per R-7)",
+  "KV-fallback dispatch survives daemon kill (T4.4)",
+  "Watcher bay mutation attempt REFUSED + audited; external_write path does not exist unarmed (T4.5)",
+  "receipt-coverage audit rides this file's expected-receipts list (R-15/NA-5 — Warden invariant #9)",
+  "judge-liveness module + fail-closed-on-starved-judge (R-16/NA-6, Review Glass)",
+]
+live_criteria = [
+  "bridge registry probes against real habitat services (ORAC/PV2/SX2/WFE/WFE2/LCM/TIERWRIGHT/ME) — honest-degraded off-habitat (GAP-6/T4.3)",
+]
+required_receipts = ["GATE-LL-4 gate receipt + WFE2 milestone mirror; dispatch seal receipts; consent_audit rows"]
+
+[[gates]]
+id = "GATE-LL-OPS"
+name = "OPS SUBSTRATES"
+phase = "P5"
+minted = "spine P5 (L106)"
+defined = "NOT in roadmap — the spine inserted Ops Substrates as a new standalone phase (GAP-3 root cause: from P5 on, spine index leads roadmap index by one)"
+status = "spine-only"
+lane = "split"
+hermetic_criteria = [
+  "ll-just classifier: fixture set (vendored captured `just --dump` per R-7) classifies with 0 unknown-mutating misfiles (T5.1)",
+  "ll-runbook FSM parser + indexer: missing-field fixtures flagged; armed runbooks unreachable from default recipes; sub-gates GATE-RB-01..05 (T5.2)",
+  "loom workflow gating: run-from-plan-lane structurally impossible (forbidden transition, arc-gate); probe honest on absent surfaces via vendored fixtures (T5.3 per R-7)",
+  "ll-fabric: pinned run emits {pattern,hash,model,in/out-hash} receipt; unpinned blocked in gate context (T5.4)",
+  "all four front-door paths emit receipts through the justfile + `lattice status --json` + Pattern Glass (T5.5)",
+]
+live_criteria = [
+  "habitat root justfile (149+ recipes) classifies live with 0 unknown-mutating misfiles (T5.1, habitat-profile-only)",
+  "registry probe of real habitat loom surfaces: bin/loom-*, loom-dependencies, TIERWRIGHT :8201 (T5.3, honest-degraded off-habitat)",
+  "status substrate flags match live probes (T5.5)",
+]
+required_receipts = ["GATE-LL-OPS gate receipt + WFE2 milestone mirror; per-recipe execution receipts; GATE-RB-01..05 sub-receipts"]
+
+[[gates]]
+id = "GATE-RB-01..05"
+name = "RUNBOOK sub-gates (five)"
+phase = "P5 (minted inside T5.2)"
+minted = "spine T5.2 (L108) — in-task only; referenced by framework L289 ('FSM-parsed, GATE-RB validated')"
+defined = "NOWHERE individually — the five definitions do not exist anywhere in the corpus"
+status = "TBC-at-T0.0"
+lane = "hermetic"
+hermetic_criteria = [
+  "TBC-at-T0.0 — the corpus mints the range GATE-RB-01..05 without individual definitions; T0.0/spine-v2 must enumerate them against the runbook FSM fields (authority/boundary/preconditions/steps/verification/receipt/rollback/abort) and the four seed runbooks (stack-recover, glass-degraded, daemon-restart, burn-in-swap). Assigning fields to gate numbers here would be invention.",
+]
+live_criteria = []
+required_receipts = ["one sub-receipt per GATE-RB id, rolled into the GATE-LL-OPS receipt"]
+parent = "GATE-LL-OPS"
+
+[[gates]]
+id = "GATE-LL-NAV"
+name = "NAV"
+phase = "P6"
+minted = "spine P6 (L113)"
+defined = "roadmap §2 L24 / §4 L50 as GATE-LL-5 NAV — same gate, renamed by the spine (GAP-3)"
+status = "reconciled-by-alias"
+aliases = ["GATE-LL-5", "GATE-LL-5 NAV"]
+lane = "hermetic"
+hermetic_criteria = [
+  "deterministic slot/bay targeting property test; focus-next never emitted (scanner) (T6.2)",
+  "last-bay toggle, jumplist, palette / Loom Board floats — text-snapshot UX fixtures pass (T6.2/T6.4)",
+  "autolock engages/releases on fg-process fixtures (nvim, lazygit); nested-multiplexer warned (T6.3)",
+  "profile packs (lattice-gold|zellij-native|tmux-compat|vim-first|mouse-first) apply/revert cleanly; conflict report names exact chords (T6.1)",
+  "first-run guided tour fixture walkthrough passes text-snapshot tests (T6.4)",
+]
+live_criteria = []
+required_receipts = ["GATE-LL-NAV gate receipt + WFE2 milestone mirror; breadcrumb receipts on navigation"]
+
+[[gates]]
+id = "GATE-LL-6"
+name = "MEMORY"
+phase = "P7 (spine folds roadmap gates 6+7 into one phase: gate string 'GATE-LL-6+7' L119)"
+minted = "spine P7 (L119)"
+defined = "roadmap §2 L25 / §4 L51"
+status = "reconciled (folded: spine P7 mints both LL-6 and LL-7)"
+lane = "hermetic"
+hermetic_criteria = [
+  "capsule metabolize door tamper-evident + restart-survival (roadmap L25)",
+  "`graph audit --fail-on-stale` red on seeded drift, green after reconcile (T7.1 — NA-1 metabolism gate)",
+  "capsule TTL / confidence-decay + `metabolize --re-audit`; genome upgrade triggers capsule re-audit (R-14/NA-4)",
+  "genome `audit --reconcile-seed` advisory-only, through the human door (R-14/NA-9)",
+]
+live_criteria = []
+required_receipts = ["GATE-LL-6 gate receipt + WFE2 milestone mirror"]
+
+[[gates]]
+id = "GATE-LL-7"
+name = "MODEL"
+phase = "P7 (folded with GATE-LL-6, spine L119)"
+minted = "spine P7 (L119)"
+defined = "roadmap §2 L26 / §4 L52"
+status = "reconciled (folded)"
+lane = "split"
+hermetic_criteria = [
+  "eval fixtures for 6 task families (architecture, rust-edit, review, docs-graph, shell-debug, privacy-local) runnable OFFLINE; results feed the registry with timestamps (T7.3)",
+  "capability-floor refusal path tested; routed selection emits model receipt with provenance (T7.2)",
+  "manual <-> schema parity test (R-18/NA-8)",
+]
+live_criteria = [
+  "OPERABILITY EVAL (T7.4): a top-20% model, given ONLY the shipped manual, completes the MVP loom loop in a sandbox session; >=2 model families when fleet live, honest-degraded single-family otherwise (flagged)",
+  "eval runs on CADENCE post-seal, newest-model-family slot in the matrix (R-18/NA-8)",
+]
+required_receipts = ["GATE-LL-7 gate receipt + WFE2 milestone mirror; model receipts; operability-eval transcript receipt"]
+
+[[gates]]
+id = "GATE-LL-8"
+name = "REMOTE"
+phase = "P8 (spine folds roadmap gates 8+9 + SEAL into one phase: gate string 'GATE-LL-8+9 + SEAL' L125)"
+minted = "spine P8 (L125)"
+defined = "roadmap §2 L27 / §4 L53"
+status = "reconciled (folded)"
+lane = "split"
+hermetic_criteria = [
+  "snapshot/restore round-trip byte-stable on fixtures (T8.2)",
+  "`lattice watch` (read-only lane) cannot mutate (T8.2)",
+  "mobile observe/approve fixtures (roadmap L27)",
+]
+live_criteria = [
+  "remote thin-client smoke (scope-min H2) (T8.2)",
+]
+required_receipts = ["GATE-LL-8 gate receipt + WFE2 milestone mirror"]
+
+[[gates]]
+id = "GATE-LL-9"
+name = "SECURITY"
+phase = "P8 (folded, spine L125)"
+minted = "spine P8 (L125)"
+defined = "roadmap §2 L28 / §4 L54"
+status = "reconciled (folded)"
+lane = "hermetic"
+hermetic_criteria = [
+  "STRIDE pass on: glass modules, integrations installer, socket, bridges, dispatch (T8.1)",
+  "secrets scan clean; envelope-violation red-team tests (Watcher cannot mutate) (T8.1)",
+  "Critical/High = 0 open (BLOCK rule); Medium/Low -> risk register (T8.1)",
+]
+live_criteria = []
+required_receipts = [
+  "GATE-LL-9 gate receipt + WFE2 milestone mirror",
+  "cross-family security verdict: @security-hardening-orchestrator (Zen/Pi, GPT-family) owns this gate end-to-end + the G6 similarity audit at P8 (framework §11.1/§11.3); Zen pane down -> same-family fallback stamped HONEST-DEGRADED (single-family), never skipped (framework §11.4)",
+]
+
+[[gates]]
+id = "GATE-LL-SEAL"
+name = "VERIFY-SEAL"
+phase = "P8 (T8.4)"
+minted = "spine P8 (L125, minted as 'SEAL' in the gate string; L129 T8.4) — NOT defined in the roadmap (spine-only). Canonical id here normalizes 'SEAL' -> 'GATE-LL-SEAL'; the bare token 'SEAL' is carried as an alias."
+defined = "spine T8.4 (L129) + framework §11.2 step 5 + §12 done signal (L354)"
+status = "spine-only"
+aliases = ["SEAL"]
+lane = "split"
+hermetic_criteria = [
+  "independent re-gate --all-targets in main loop (never trust builder fibers) (T8.4)",
+  "fresh-clone `just gate-stack`: every [mvp].hermetic_gates entry passes (T8.4 validation_cmd)",
+  "`lattice receipt verify --chain` exit 0; receipt chain sealed",
+  "Merkle-checkpoint anchor receipts enable incremental verify + cold-segment rotation without breaking append-only (R-13/NA-3)",
+]
+live_criteria = [
+  "perf budgets: glass render <50ms, spine push <400ms, daemon RSS <100MB, MVP-loop overhead <1s excl. actuator; 30-min soak PASS, zero breaker flaps on healthy substrate (T8.3)",
+  "cross-family judge verdict (or honest-degraded, flagged) (T8.4)",
+  "WFE rows per phase + LCM loop finalize attempt (honest rc) + nm-converge (T8.4 — habitat-profile substrates honest-degraded off-habitat)",
+  "four-surface persistence of the seal (T8.4)",
+]
+required_receipts = ["SEAL receipt (lattice.receipt.v1) + WFE2 milestone mirror; a phase is NOT sealed if pulse COLLAPSEs, security lane reports Crit/High, or any judge is unseated/stale (fail-closed per R-16; framework §11.2)"]
+
+[[gates]]
+id = "GATE-LL-10"
+name = "EVOLUTION"
+phase = "P10 (roadmap numbering; NO spine phase exists — never minted, GAP-10)"
+minted = "NOWHERE in the spine (roadmap-only)"
+defined = "roadmap §2 L29 / §4 L55"
+status = "roadmap-only — post-MVP, ARMED-ONLY"
+lane = "split"
+hermetic_criteria = [
+  "T-evo stub (R-2/GAP-1/GAP-10): ll-evolution carries R21a types + Goodhart-guard tests (grader byte-unchanged) so the scaffolded crate neither fails the 50-test rule nor gets silently exempted — these stub tests ride gate-stack from P0",
+]
+live_criteria = [
+  "full gate (post-MVP, armed): proposal/eval/rollback loop with judge outside the loop; APPLY REQUIRES ARMING (roadmap L29)",
+]
+required_receipts = ["GATE-LL-10 gate receipt + WFE2 milestone mirror (when the post-MVP phase is eventually minted)"]
+notes = "Excluded from [mvp]. Arming key read-never-write; Luke @ 0.A sole writer (roadmap §3 hard stop 6)."
+
+[[gates]]
+id = "GATE-LL-10-STUB"
+name = "EVOLUTION STUB (T-evo)"
+phase = "P0 (T0.8, appended by R-2/GAP-10)"
+minted = "spine v2 T0.8 (changelog table + T0.8 acceptance: 'mints GATE-LL-10-STUB receipt (full GATE-LL-10 EVOLUTION stays deferred+armed)')"
+defined = "spine T0.8 + GAP_AND_NA_ANALYSIS §4 R-2 (GAP-1/GAP-10)"
+status = "minted-by-amendment — row added by the r2r5 corrective pass (corpus-rule #3: every gate a phase mints MUST exist in this file with a lane)"
+lane = "hermetic"
+hermetic_criteria = [
+  "ll-evolution stub: proposal/eval/rollback TYPES + judge-outside-the-loop scaffold present; crate appears in cargo metadata and byte-matches gates/member-manifest.toml (T0.0)",
+  ">=50 meaningful tests; Goodhart guard: grader-byte-unchanged assertion reds on seeded grader tamper (T0.8)",
+  "armed-apply path structurally absent when unarmed: apply-unarmed = refused (T0.8)",
+]
+live_criteria = []
+required_receipts = ["GATE-LL-10-STUB receipt (lattice.receipt.v1, chain-linked), rolled into the GATE-LL-0 phase receipt + WFE2 milestone mirror"]
+parent = "GATE-LL-10"
+notes = "Stub-only: rides [mvp] through the GATE-LL-0/P0 hermetic lane (its tests run in every `just gate-stack`), NOT as a separate [mvp].hermetic_gates entry — the full GATE-LL-10 EVOLUTION gate remains excluded per [mvp].excluded (post-MVP, armed-only). Mirrors GATE-LL-10.hermetic_criteria's stub clause; carries none of its live criteria."
+
+# ── Alias table (roadmap-id -> canonical spine-id) ───────────────────────────
+
+[aliases]
+"GATE-LL-5" = "GATE-LL-NAV"     # roadmap L24/L50 'GATE-LL-5 NAV' = spine P6 'GATE-LL-NAV'
+"SEAL" = "GATE-LL-SEAL"         # spine P8 gate-string token, normalized
+"GATE-LL-6+7" = "GATE-LL-6, GATE-LL-7"          # spine P7 folded gate string
+"GATE-LL-8+9 + SEAL" = "GATE-LL-8, GATE-LL-9, GATE-LL-SEAL"  # spine P8 folded gate string

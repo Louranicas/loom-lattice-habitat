@@ -1,0 +1,22 @@
+# R-7 vendored fixture provenance (P5-2 cwd-explicit provenance law).
+#
+# Captured with:
+#   cd /home/louranicas/claude-code-workspace && just --dump --dump-format json \
+#     > crates/ll-just/tests/fixtures/outer-justfile-dump.json
+#
+# This is the OUTER `/justfile` (the ULTRAPLATE Workspace front door, 149
+# recipes) — the real T5.1 classification target per
+# `SPEC_p5-ops-resolutions_LL20260707.md` §2 (P5-2). The sibling INNER
+# `loom-lattice-habitat/justfile` is a different front door and is never the
+# subject of this fixture (see the same spec section for the disambiguation).
+#
+# `ll_just::DumpProvenance` parses this file byte-for-byte (see
+# `crates/ll-just/src/provenance.rs`); a hermetic test asserts
+# `recipe_count` matches the number of top-level keys under `recipes` in the
+# sibling `outer-justfile-dump.json`, so the two vendored files can never
+# silently drift apart.
+
+cwd = "/home/louranicas/claude-code-workspace"
+justfile_path = "/home/louranicas/claude-code-workspace/justfile"
+capture_method = "just --dump --dump-format json"
+recipe_count = 149

@@ -30,6 +30,11 @@ pub mod mask;
 pub mod patterns;
 /// Human-readable rendering of a [`ScanReport`] for the CLI.
 pub mod report;
+/// `GATE-LL-9` (T8.1): the STRIDE security pass over the five named
+/// surfaces (glass/installer/socket/bridges/dispatch) plus the tree-wide
+/// secrets scan. See [`stride::run_stride_pass`] and
+/// [`stride::run_secrets_scan`].
+pub mod stride;
 /// Char-indexed substring search shared by every detector.
 pub mod text;
 /// [`Violation`] / [`ScanReport`] / [`PatternId`] — the shared result types.

@@ -36,8 +36,16 @@
 //! and [`adversarial`] (build wave 2/3) consume that surface read-only. No
 //! fiber edits another fiber's files; the fail-closed law is absolute
 //! (unknown state never renders/decides "safe to proceed").
+//!
+//! # P6 addition (GATE-LL-NAV, `SPEC_p6-nav-and-profiles_LL20260708.md` §3)
+//!
+//! - [`autolock`] — **T6.3**: the fg-process autolock engage/release state
+//!   machine plus nested-multiplexer (`$ZELLIJ`/`$TMUX`/`$STY`) advisory
+//!   detection. Greenfield — reads none of [`manifests`]/[`authority`]/
+//!   [`adversarial`] and adds no type those P3 modules must import.
 #![forbid(unsafe_code)]
 
 pub mod adversarial;
 pub mod authority;
+pub mod autolock;
 pub mod manifests;

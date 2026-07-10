@@ -1,0 +1,91 @@
+# stack-recover — devenv-managed ULTRAPLATE stack recovery.
+#
+# Grounded in the habitat's own "bulletproof start" incantation (workspace
+# CLAUDE.md § Directives / § ULTRAPLATE Services):
+#   ~/.local/bin/devenv -c ~/.config/devenv/devenv.toml stop && \
+#   ~/.local/bin/devenv -c ~/.config/devenv/devenv.toml start
+# and the fleet-health discipline (`cc-health`, never a hand-rolled
+# `curl :PORT/health` loop — CLAUDE.local.md §2). This is the T5.2 seed
+# runbook exercising a mutating, unarmed operational recovery: no step here
+# is gated behind a `factory.authorize.*` key, but the stack MUST be
+# confirmed stopped (stale PIDs cleared) before it is restarted.
+
+id = "stack-recover"
+mutating = true
+
+[authority]
+who = "operator"
+role = "devenv-operator"
+arm_required = false
+
+[boundary]
+scope = "devenv-managed ULTRAPLATE services only (20 active services, ports per CLAUDE.md); never touches openclaw-gateway (UID 1337) or host system packages"
+allowed_paths = ["~/.config/devenv/devenv.toml"]
+
+[[preconditions]]
+id = "stack-unhealthy"
+description = "cc-health reports one or more services DOWN (or false-DOWN) before recovery begins"
+checked_by_step = "step-1"
+
+[[preconditions]]
+id = "pids-cleared"
+description = "devenv stop must clear stale PIDs before a start is attempted (bulletproof-start law)"
+checked_by_step = "step-2"
+
+[[steps]]
+id = "step-1"
+description = "probe fleet health via cc-health (path-map aware; never a hand-rolled curl :PORT/health loop)"
+armed = false
+idempotent = true
+
+[[steps]]
+id = "step-2"
+description = "devenv -c ~/.config/devenv/devenv.toml stop (clears stale PIDs first, per the bulletproof-start incantation)"
+armed = false
+idempotent = true
+
+[[steps]]
+id = "step-3"
+description = "devenv -c ~/.config/devenv/devenv.toml start"
+armed = false
+idempotent = false
+marker = "not idempotent: starting an already-started stack double-spawns daemons; step-2 must precede every invocation"
+requires = ["pids-cleared"]
+
+[[steps]]
+id = "step-4"
+description = "re-probe cc-health to confirm the fleet is green, or honestly DEGRADED — never fabricated green"
+armed = false
+idempotent = true
+
+[[verification]]
+step_id = "step-1"
+description = "pre-recovery health snapshot captured"
+evidence = "cc-health stdout snapshot, pre-recovery"
+
+[[verification]]
+step_id = "step-2"
+description = "no devenv-managed PIDs remain after stop"
+evidence = "ps snapshot confirming zero devenv-managed PIDs post-stop"
+
+[[verification]]
+step_id = "step-3"
+description = "devenv start exits 0 and daemons re-attach"
+evidence = "devenv start exit code + re-attached PID list"
+
+[[verification]]
+step_id = "step-4"
+description = "post-recovery fleet health confirmed (green or honest DEGRADED)"
+evidence = "cc-health stdout snapshot, post-recovery"
+
+[receipt]
+action = "runbook.stack-recover.run"
+note = "fable.receipt.v1 via ll-core ReceiptChain; verdict is Blocked if any step halts before completion"
+
+[rollback]
+description = "if start fails, the stack remains fail-stopped (never partially started); re-run devenv stop to guarantee a clean state before retrying"
+steps = ["devenv -c ~/.config/devenv/devenv.toml stop"]
+
+[abort]
+description = "operator may abort mid-step via Ctrl-C; the devenv subprocess is not detached, so it dies with the runbook executor rather than orphaning"
+safe_stop = true

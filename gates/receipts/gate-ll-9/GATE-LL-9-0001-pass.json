@@ -1,0 +1,70 @@
+{
+  "schema": "fable.receipt.v1",
+  "id": "GATE-LL-9-0001",
+  "ts": "2026-07-10T06:34:47Z",
+  "actor": "cortex (Claude, S1009370) minting on the live cross-family SHO's PASS — verdict CONTENT is the judge's (law 14), never this minter's",
+  "action": "GATE-LL-9:security-seal",
+  "permission_class": "read",
+  "verdict": "pass",
+  "gate": "GATE-LL-9",
+  "phase": "P8",
+  "hash_method": "sha256(hex) of json.dumps(this object minus hash_self, indent=2, insertion-order, ensure_ascii=False, no trailing newline); hash_prev = predecessor hash_self (chain lineage genesis->4534022d(G2)->4574ec16(G3)->671d37db(G4)->748d6956(G-OPS)->0866cda9(G-NAV)->7b979aee(G6)->c42a598b(G7)->this). Same documented, mechanically-reproducible method as every prior gate receipt; lineage preserved (Path C, Luke @ 0.A, S1009370).",
+  "evidence": [
+    {
+      "kind": "critical_high_count",
+      "value": "critical=0, high=0"
+    },
+    {
+      "kind": "live_cross_family_sho",
+      "value": "cross-family"
+    },
+    {
+      "kind": "live_cross_family_sho_detail",
+      "value": "headless pi 0.80.3 --provider openai-codex (GPT family), RE-JUDGE#8 single-turn no-tools, natural completion 2026-07-10; trajectory r1 FAIL/41 -> r2 FAIL/46 -> r3 FAIL/32 -> r4 FAIL/68 -> r8 PASS/95/SEAL-OK"
+    },
+    {
+      "kind": "live_cross_family_sho_source",
+      "value": "sho-p8-r8-verdict-gpt.md"
+    },
+    {
+      "kind": "live_cross_family_sho_sha256",
+      "value": "94602c13022cbab000e736abd4ea10846e26614cfb30646820ae2af1b431855d"
+    },
+    {
+      "kind": "verdict_line",
+      "value": "VERDICT: PASS / 95 / SEAL-OK"
+    },
+    {
+      "kind": "judge_findings",
+      "value": "A4 closed (exact-token classifier, unicode/control fail closed) · A2 closed (single fd-pinned read, LOW residual to register) · A3 closed (importer guards) · Lane E sound (fable_chain.py canonical writer, whole-forest verify, G9->G7 lineage pin, trust-model honestly disclosed as tamper-evidence-not-writer-auth) · RISK-004 docs drift only · G6 honest-degraded correctly non-fabricated"
+    },
+    {
+      "kind": "stride_scan",
+      "value": "T8.1 STRIDE 30 checks + secrets scan: zero Critical/High on the real tree (regression-pinned crates/ll-gate/tests/stride.rs); Medium/Low -> docs/risk-register.md"
+    }
+  ],
+  "links": [
+    {
+      "kind": "verdict_artifact",
+      "value": "state/loomlattice/sho-p8-r8-verdict-gpt.md"
+    },
+    {
+      "kind": "brief",
+      "value": "state/loomlattice/sho-p8-rejudge7-brief.md (r8 full, workspace) + sho-p8-r8-compact.md (dispatched)"
+    },
+    {
+      "kind": "risk_register",
+      "value": "docs/risk-register.md"
+    },
+    {
+      "kind": "predecessor",
+      "value": "gates/receipts/gate-ll-7/GATE-LL-7-0001-pass.json"
+    },
+    {
+      "kind": "ledger",
+      "value": "state/loomlattice/campaign-ledger.md"
+    }
+  ],
+  "hash_prev": "c42a598b46ce54cfeb1eec22aa8b18de5a774f7dbc70cd4411b928fc2a6e289c",
+  "hash_self": "7eb0ba28997ab80692f654248831ade4dce8be7545239cc08deb386c8efe4531"
+}

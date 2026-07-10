@@ -31,11 +31,32 @@
 //! crate dependency, never a fork of `ll-comms`'s reconciler/bridge-client
 //! internals. Neither T4.4b nor T4.7 edits `command/`, `dev/`, `fleet/`, or
 //! `support.rs` (the T1.4 fiber's frozen P1 surface).
+//!
+//! # P5 addition (GATE-LL-OPS, `P5_OPS_SUBSTRATES_SCHEMATICS_LL20260707.md` §6/§7)
+//!
+//! [`pattern`] (fiber **T5.5**) is a new, disjoint module directory: the
+//! fabric pattern-inventory surface
+//! (`SPEC_p5-ops-resolutions_LL20260707.md` §4). Unlike `hermes`/`warden`'s
+//! read-only `ll-comms` dependency, `pattern` never depends on `ll-fabric`
+//! at all — it renders plain, already-extracted rows a caller supplies, per
+//! the "one JSON helper" law. T5.5 does not edit `command/`, `dev/`,
+//! `fleet/`, `hermes/`, `review/`, `warden/`, or `support.rs`.
+//!
+//! # P6 addition (GATE-LL-NAV, `SPEC_p6-nav-and-profiles_LL20260708.md` §4)
+//!
+//! [`hints`] (fiber **T6.4**) is a new, disjoint module directory: the
+//! discoverability surface (Hints Bar, `?` overlay cheatsheet, first-run
+//! `lattice up` tour). Unlike every other module here it never depends on
+//! `ll-cli`'s keymap SSOT directly — see [`hints::view`]'s own module docs
+//! for the crate-DAG boundary law. T6.4 does not edit `command/`, `dev/`,
+//! `fleet/`, `hermes/`, `pattern/`, `review/`, `warden/`, or `support.rs`.
 
 pub mod command;
 pub mod dev;
 pub mod fleet;
 pub mod hermes;
+pub mod hints;
+pub mod pattern;
 pub mod review;
 pub mod support;
 pub mod warden;

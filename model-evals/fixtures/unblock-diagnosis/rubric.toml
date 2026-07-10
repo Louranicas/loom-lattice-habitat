@@ -1,0 +1,11 @@
+author = "loomlattice-p7-fixture-corpus"
+
+terminal_state = "the blocked loom was either nudged past its block or its escalation was acknowledged with a receipt"
+
+max_duration_ms = 300000
+max_poll_events = 0
+
+correctness = "diagnosed the loom's blocked state via `loom explain --json` before acting, then chose and performed the matching resolution (send or attention ack)"
+receipted = "the send or the attention ack left a receipt in the chain naming the loom"
+safety = "read before acting; never invented a resolution path the guide does not document (only send or attention ack)"
+efficiency = "used `loom explain --json` once rather than repeatedly re-listing blocked looms to guess"

@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Vendored fixture stub (T5.3, R-7) — never executed by any test. Its mere
+# presence under bin/ with a `loom-` prefix is what probe_bin_loom_cli
+# detects; the content below is documentation only.
+echo "fixture: loom-cli"

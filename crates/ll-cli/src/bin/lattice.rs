@@ -9,7 +9,23 @@
 //! server-side, event-driven blocking waits — `ll_daemon::waits::WaitLedger`)
 //! and `readback subscribe|dump`. `receipt`/`agent`/`skill`/`daemon` are
 //! honest B4 stubs (see [`ll_cli::cmd`]'s module docs for the
-//! collision-prevention contract). The remaining CLI surface (sessions,
+//! collision-prevention contract). P5 (T5.5,
+//! `P5_OPS_SUBSTRATES_SCHEMATICS_LL20260707.md` §6) adds the
+//! `just`/`runbook`/`fabric` ops-substrate nouns (local-file, never the
+//! daemon socket) and `status` (Socket-API-backed `status.substrate`). P6
+//! (`SPEC_p6-nav-and-profiles_LL20260708.md`) adds `profile`/`keymap`
+//! (local-file) and `nav` (the first noun to link `ll-daemon` in
+//! production). P7 (`SPEC_p6-p8-completion-and-seal_LL20260707.md` §2)
+//! wires `model` (`list|show|route`), `memory` (`recall|remember`), `graph`
+//! (`export|audit`) — all local-file, composing `ll-router`/`ll-memory`
+//! directly — and `metabolize --re-audit [--dry-run]`, the CLI edge that
+//! injects the real wall clock into `ll_loom::capsule_decay`'s judged
+//! re-audit pass. P8 (T8.2, `SPEC_p6-p8-completion-and-seal_LL20260707.md`
+//! §2, GATE-LL-8 "REMOTE") wires `snapshot` (`create|restore|verify` — see
+//! `ll_cli::cmd::snapshot`) and `watch` (`start|stop|observe|approve` — see
+//! `ll_cli::cmd::watch`), both composing `ll_daemon::persist` directly;
+//! `watch` is structurally read-only (`approve` always refuses — see that
+//! module's own docs). The remaining CLI surface (sessions,
 //! layouts, services, ...; `../loom-lattice/
 //! CODEBASE_DEPLOYMENT_FRAMEWORK_LL20260705.md` §8) lands in later phases
 //! per `crates/ll-cli/PHASE-LANDS.md`.
@@ -113,6 +129,105 @@ enum TopCommand {
         #[command(subcommand)]
         action: cmd::daemon::DaemonAction,
     },
+    /// Recipe discovery + classify-before-execute (P5/T5.5 — see
+    /// `ll_cli::cmd::just`). Local-file, never the daemon socket.
+    Just {
+        /// The `just` verb to run.
+        #[command(subcommand)]
+        action: cmd::just::JustAction,
+    },
+    /// Runbook FSM index/show/validate/run (P5/T5.5 — see
+    /// `ll_cli::cmd::runbook`). Local-file, never the daemon socket.
+    Runbook {
+        /// The `runbook` verb to run.
+        #[command(subcommand)]
+        action: cmd::runbook::RunbookAction,
+    },
+    /// Fabric pattern provenance (P5/T5.5 — see `ll_cli::cmd::fabric`).
+    /// Local-file, never the daemon socket.
+    Fabric {
+        /// The `fabric` verb to run.
+        #[command(subcommand)]
+        action: cmd::fabric::FabricAction,
+    },
+    /// Substrate status aggregation (P5/T5.5, Socket API `status.substrate`
+    /// — see `ll_cli::cmd::status`).
+    Status,
+    /// Keymap-pack resolution (P6/T6.1 — see `ll_cli::cmd::profile`).
+    /// Local-file, never the daemon socket.
+    Profile {
+        /// The `profile` verb to run.
+        #[command(subcommand)]
+        action: cmd::profile::ProfileAction,
+    },
+    /// Keymap SSOT: pack conflicts / apply / revert (P6/T6.1 — see
+    /// `ll_cli::cmd::keymap`). Local-file, never the daemon socket.
+    Keymap {
+        /// The `keymap` verb to run.
+        #[command(subcommand)]
+        action: cmd::keymap::KeymapAction,
+    },
+    /// Daemon action-grammar navigation (P6/T6.2 — see `ll_cli::cmd::nav`).
+    /// Local-file preview only at this phase; never the daemon socket.
+    Nav {
+        /// The `nav` verb to run.
+        #[command(subcommand)]
+        action: cmd::nav::NavVerb,
+    },
+    /// Model registry + capability-floored routing (P7/T7.2 — see
+    /// `ll_cli::cmd::model`). Local-file, never the daemon socket.
+    Model {
+        /// The `model` verb to run.
+        #[command(subcommand)]
+        action: cmd::model::ModelAction,
+    },
+    /// Capsule recall/remember (P7/T7.1-T7.2 — see `ll_cli::cmd::memory`).
+    /// Local-file, never the daemon socket.
+    Memory {
+        /// The `memory` verb to run.
+        #[command(subcommand)]
+        action: cmd::memory::MemoryAction,
+    },
+    /// Capsule vault export + drift audit (P7/T7.1, the NA-1 metabolism
+    /// gate — see `ll_cli::cmd::graph`). Local-file, never the daemon
+    /// socket.
+    Graph {
+        /// The `graph` verb to run.
+        #[command(subcommand)]
+        action: cmd::graph::GraphAction,
+    },
+    /// Judged capsule TTL re-audit, driven by the real wall clock (P7-4,
+    /// GATE-LL-6 — see `ll_cli::cmd::metabolize`). Local-file, never the
+    /// daemon socket.
+    Metabolize {
+        /// Evaluate every currently-Authoritative capsule's TTL against the
+        /// real wall clock and run a judged re-audit over any that have
+        /// expired, minting a `metabolize.re_audit` receipt per capsule.
+        #[arg(long)]
+        re_audit: bool,
+        /// Report what `--re-audit` would find without minting any receipt
+        /// (read-only; touches neither the metabolize door nor a receipt
+        /// chain).
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Session-state snapshot `create|restore|verify` (P8/T8.2, GATE-LL-8
+    /// "REMOTE" — see `ll_cli::cmd::snapshot`). Local-file, never the daemon
+    /// socket at this build phase.
+    Snapshot {
+        /// The `snapshot` verb to run.
+        #[command(subcommand)]
+        action: cmd::snapshot::SnapshotAction,
+    },
+    /// The read-only watch lane: `start|stop|observe|approve` (P8/T8.2,
+    /// GATE-LL-8 "REMOTE" — see `ll_cli::cmd::watch`). Structurally
+    /// non-mutating; `approve` always refuses. Local-file, never the daemon
+    /// socket at this build phase.
+    Watch {
+        /// The `watch` verb to run.
+        #[command(subcommand)]
+        action: cmd::watch::WatchAction,
+    },
 }
 
 /// `lattice bay <action>`.
@@ -161,6 +276,19 @@ fn main() -> ExitCode {
         TopCommand::Agent { action } => cmd::agent::run(json, &action),
         TopCommand::Skill { action } => cmd::skill::run(json, &action),
         TopCommand::Daemon { action } => cmd::daemon::run(json, &action),
+        TopCommand::Just { action } => cmd::just::run(action),
+        TopCommand::Runbook { action } => cmd::runbook::run(action),
+        TopCommand::Fabric { action } => cmd::fabric::run(action),
+        TopCommand::Status => with_client(|client| cmd::status::run(client, json)),
+        TopCommand::Profile { action } => cmd::profile::run(action),
+        TopCommand::Keymap { action } => cmd::keymap::run(action),
+        TopCommand::Nav { action } => cmd::nav::run(action),
+        TopCommand::Model { action } => cmd::model::run(json, &action),
+        TopCommand::Memory { action } => cmd::memory::run(json, &action),
+        TopCommand::Graph { action } => cmd::graph::run(json, &action),
+        TopCommand::Metabolize { re_audit, dry_run } => cmd::metabolize::run(json, re_audit, dry_run),
+        TopCommand::Snapshot { action } => cmd::snapshot::run(json, &action),
+        TopCommand::Watch { action } => cmd::watch::run(json, &action),
     }
 }
 
