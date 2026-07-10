@@ -66,6 +66,18 @@ pub const MAX_ACTIVE_CLIENTS: usize = 4;
 /// Read/write deadline applied to every accepted stream (`OBS-UDS-006`).
 pub const IO_DEADLINE_SECS: u64 = 2;
 
+/// Hard cap on requests served per connection (Wave-7 review finding 3):
+/// bounds how long a fast pipelining client can hold one of the
+/// [`MAX_ACTIVE_CLIENTS`] slots. A well-behaved client simply reconnects.
+pub const MAX_REQUESTS_PER_CONNECTION: usize = 256;
+
+/// Wall-clock lifetime bound per connection (Wave-7 review finding 3):
+/// the per-read deadline alone lets a byte-DRIPPING client hold a slot for
+/// hours (one byte per just-under-2s read); this absolute deadline is
+/// checked between reads (each blocking ≤ [`IO_DEADLINE_SECS`]), so a
+/// connection lives at most this long plus one read timeout.
+pub const CONNECTION_DEADLINE_SECS: u64 = 30;
+
 /// The closed read-only method allowlist (`OBS-UDS-008`, `SPEC §12.2`).
 pub const OBSERVE_METHODS: [&str; 4] =
     ["observe.schema", "observe.health", "observe.metrics", "observe.components"];
@@ -144,27 +156,38 @@ impl ObserveServer {
         stream.set_write_timeout(deadline).map_err(|err| SocketError::Io(err.to_string()))?;
 
         let previously_active = self.active_clients.fetch_add(1, Ordering::SeqCst);
+        // Structural decrement (Wave-7 review finding 4): the guard's Drop
+        // releases the slot on EVERY exit path — refusal, completion, or a
+        // future panic — so a slot can never leak.
+        let _slot = ActiveClientGuard(&self.active_clients);
         if previously_active >= MAX_ACTIVE_CLIENTS {
             self.refused_over_capacity.fetch_add(1, Ordering::Relaxed);
-            self.active_clients.fetch_sub(1, Ordering::SeqCst);
             let mut stream = stream;
             let refusal = error_envelope("over_capacity", "active client limit reached");
             let _write = stream.write_all(refusal.as_bytes());
             return Ok(());
         }
-        let outcome = self.serve_stream(stream, cell);
-        self.active_clients.fetch_sub(1, Ordering::SeqCst);
-        outcome
+        self.serve_stream(stream, cell)
     }
 
-    /// The per-connection request/response loop (bounded both ways).
+    /// The per-connection request/response loop — bounded in frame size,
+    /// request count, AND wall-clock lifetime.
     fn serve_stream(&self, stream: UnixStream, cell: &SnapshotCell) -> Result<(), SocketError> {
         let read_half = stream.try_clone().map_err(|err| SocketError::Io(err.to_string()))?;
         let mut reader = BufReader::new(read_half);
         let mut writer = stream;
+        let connection_deadline =
+            std::time::Instant::now() + Duration::from_secs(CONNECTION_DEADLINE_SECS);
+        let mut served = 0_usize;
         loop {
-            match read_bounded_line(&mut reader, MAX_REQUEST_BYTES) {
+            match read_bounded_line(&mut reader, MAX_REQUEST_BYTES, connection_deadline) {
                 LineRead::Eof | LineRead::IoClosed => return Ok(()),
+                LineRead::TooSlow => {
+                    let refusal =
+                        error_envelope("connection_deadline", "connection exceeded its lifetime bound");
+                    let _write = writer.write_all(refusal.as_bytes());
+                    return Ok(());
+                }
                 LineRead::TooLarge => {
                     let refusal = error_envelope("frame_too_large", "request exceeds MAX_REQUEST_BYTES");
                     let _write = writer.write_all(refusal.as_bytes());
@@ -177,6 +200,15 @@ impl ObserveServer {
                     }
                     let response = self.dispatch(trimmed, cell);
                     if writer.write_all(response.as_bytes()).is_err() {
+                        return Ok(());
+                    }
+                    served += 1;
+                    if served >= MAX_REQUESTS_PER_CONNECTION {
+                        let refusal = error_envelope(
+                            "connection_request_cap",
+                            "per-connection request cap reached; reconnect",
+                        );
+                        let _write = writer.write_all(refusal.as_bytes());
                         return Ok(());
                     }
                 }
@@ -222,8 +254,17 @@ impl ObserveServer {
             "observe.metrics" => {
                 // The full immutable snapshot: carries generation, dropped
                 // and rejected totals — loss state travels WITH the data
-                // (OBS-UDS-009).
-                serde_json::to_value(cell.read().as_ref()).unwrap_or(Value::Null)
+                // (OBS-UDS-009). A serialization failure (unreachable for
+                // this closed type) is an honest ERROR, never ok:null.
+                match serde_json::to_value(cell.read().as_ref()) {
+                    Ok(snapshot) => snapshot,
+                    Err(_) => {
+                        return error_envelope(
+                            "internal_serialization",
+                            "snapshot failed to serialize",
+                        );
+                    }
+                }
             }
             "observe.components" => {
                 let snapshot = cell.read();
@@ -303,6 +344,16 @@ impl Drop for ObserveServer {
     }
 }
 
+/// RAII slot release for [`ObserveServer::serve_once`]: decrements the
+/// active-client counter on every exit path, panic included.
+struct ActiveClientGuard<'a>(&'a AtomicUsize);
+
+impl Drop for ActiveClientGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// One bounded-line read outcome.
 enum LineRead {
     /// The peer closed cleanly (or mid-line — either way there is no
@@ -313,6 +364,10 @@ enum LineRead {
     /// The accumulated frame hit `max` bytes with no newline: the frame
     /// bound refused it BEFORE the buffer could grow past the bound.
     TooLarge,
+    /// The connection's wall-clock deadline passed mid-read: a
+    /// byte-dripping peer cannot hold a client slot past
+    /// [`CONNECTION_DEADLINE_SECS`] (+ one read timeout).
+    TooSlow,
     /// One complete line (newline stripped), length `< max`.
     Line(String),
 }
@@ -321,11 +376,17 @@ enum LineRead {
 /// bytes (`OBS-UDS-004`: the bound is enforced while reading, not after) —
 /// unlike `BufRead::read_line`, which would happily buffer an unbounded
 /// frame first. Buffered bytes beyond the current line stay in `reader`
-/// for the next call, so pipelined requests are preserved.
-fn read_bounded_line(reader: &mut impl BufRead, max: u64) -> LineRead {
+/// for the next call, so pipelined requests are preserved. The `deadline`
+/// is re-checked after every blocking read (each bounded by the stream's
+/// [`IO_DEADLINE_SECS`] timeout), so slow-drip liveness is wall-clock
+/// bounded.
+fn read_bounded_line(reader: &mut impl BufRead, max: u64, deadline: std::time::Instant) -> LineRead {
     let max = usize::try_from(max).unwrap_or(usize::MAX);
     let mut line: Vec<u8> = Vec::new();
     loop {
+        if std::time::Instant::now() >= deadline {
+            return LineRead::TooSlow;
+        }
         let buf = match reader.fill_buf() {
             Ok([]) => return LineRead::Eof,
             Ok(buf) => buf,

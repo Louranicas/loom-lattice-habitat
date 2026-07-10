@@ -37,6 +37,7 @@ use ll_daemon::readback::ReadbackLedger;
 use ll_daemon::topics::{active_topics, FrameState};
 use ll_agent::authority::precedence::HookEvent;
 use ll_agent::manifests::snapshot::AgentState;
+use ll_core::ReceiptChain;
 use ll_observe::{Aggregator, ObservationBus, ObservationHub, P1Taps, P2Taps, P3Taps};
 use ll_protocol::Envelope;
 use serde_json::json;
@@ -391,9 +392,23 @@ fn bench_readback_ring(config: &Config) -> Result<Vec<BenchRow>, String> {
             let _ = rx.drain(64);
         }),
     );
-    let oracle = true; // ring-cap exactness is pinned by the unit suite
+    // Runtime oracle (Wave-7 review finding 2): both rings retained the
+    // SAME bounded frame count, strictly fewer than the appends they saw —
+    // capacity held identically off/on, and eviction genuinely ran.
+    let chain = std::sync::Mutex::new(
+        ReceiptChain::new(1_000).map_err(|err| format!("receipt chain: {err}"))?,
+    );
+    let plain_dump = plain
+        .dump("bench-off", &chain, "bench", "2026-07-10T00:00:00Z")
+        .map_err(|err| format!("dump off: {err}"))?;
+    let observed_dump = observed
+        .dump("bench-on", &chain, "bench", "2026-07-10T00:00:00Z")
+        .map_err(|err| format!("dump on: {err}"))?;
+    let total_appends = (config.warmup + config.reps) * config.batch;
+    let expected = total_appends.min(ll_daemon::readback::MAX_CAPTURED_FRAMES);
+    let oracle = plain_dump.frames.len() == expected && observed_dump.frames.len() == expected;
     Ok(vec![
-        BenchRow { scenario: "P3-READBACK-RING-004", mode: "observer-off", reps: config.reps, batch: config.batch, oracle, digest: digest(&mut off), note: "ring cap pinned in tests" },
+        BenchRow { scenario: "P3-READBACK-RING-004", mode: "observer-off", reps: config.reps, batch: config.batch, oracle, digest: digest(&mut off), note: "ring cap equal off/on" },
         BenchRow { scenario: "P3-READBACK-RING-004", mode: "observer-on", reps: config.reps, batch: config.batch, oracle, digest: digest(&mut on), note: "bus drained inline" },
     ])
 }

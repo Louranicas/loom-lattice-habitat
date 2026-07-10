@@ -43,7 +43,7 @@ use std::path::{Path, PathBuf};
 
 use ll_observe::aggregate::SinkHealth;
 use ll_observe::ObservationRecord;
-use rustix::fs::{fchmod, openat, renameat, statat, unlinkat, AtFlags, Mode, OFlags};
+use rustix::fs::{fchmod, fstat, openat, renameat, unlinkat, AtFlags, Mode, OFlags};
 use rustix::io::Errno;
 
 use crate::persist::fdio::{pin_directory, FdIoError};
@@ -57,6 +57,12 @@ pub const DEFAULT_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// Default retention bound: how many ROTATED files are kept alongside the
 /// active file (`OBS-LOG-007` — retention bounded by count).
 pub const DEFAULT_MAX_ROTATED_FILES: usize = 4;
+
+/// Hard ceiling on the retention bound. Rotation shifts the whole window
+/// with one `renameat` per slot, so an unclamped configured value would
+/// turn one rotation into an unbounded syscall storm (Wave-7 review
+/// finding: every sibling bound is clamped — this one must be too).
+pub const MAX_ROTATED_FILES_CEILING: usize = 1024;
 
 /// The sink refused to come up (construction-time only; a constructed sink
 /// never returns an error from [`JsonlSink::append`] — it degrades).
@@ -140,7 +146,7 @@ impl JsonlSink {
             active: None,
             active_bytes: 0,
             max_file_bytes: max_file_bytes.max(1),
-            max_rotated_files,
+            max_rotated_files: max_rotated_files.min(MAX_ROTATED_FILES_CEILING),
             written_total: 0,
             write_failures: 0,
             rotations: 0,
@@ -258,8 +264,9 @@ impl JsonlSink {
         let fd = openat(&self.dir_fd, ACTIVE_FILE_NAME, flags, Mode::from(0o600)).map_err(|errno| {
             format!("{}/{ACTIVE_FILE_NAME}: {errno}", self.dir_display.display())
         })?;
-        let size = statat(&self.dir_fd, ACTIVE_FILE_NAME, AtFlags::SYMLINK_NOFOLLOW)
-            .map_or(0, |st| st.st_size.unsigned_abs());
+        // fstat the JUST-OPENED fd (never a second name lookup): the size
+        // seed and the write target are provably the same inode.
+        let size = fstat(&fd).map_or(0, |st| st.st_size.unsigned_abs());
         self.active = Some(File::from(fd));
         self.active_bytes = size;
         Ok(())

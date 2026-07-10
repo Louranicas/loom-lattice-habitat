@@ -26,7 +26,7 @@ const READBACK_SEAL_ACTION: &str = "readback.seal";
 /// capture has accumulated this many frames, the oldest is dropped on the
 /// next [`ReadbackLedger::on_publish`] (ring-buffer discipline) — a
 /// long-lived subscription cannot grow without bound.
-const MAX_CAPTURED_FRAMES: usize = 200;
+pub const MAX_CAPTURED_FRAMES: usize = 200;
 
 /// A readback-ledger operation was rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
