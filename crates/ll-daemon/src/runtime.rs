@@ -126,6 +126,10 @@ pub enum RuntimeError {
     Log(String),
     /// Installing a `SIGTERM`/`SIGINT` handler failed.
     Signal(String),
+    /// The explicitly-requested observability plane refused to come up
+    /// (OBS Wave 7 enablement is fail-closed: the daemon never silently
+    /// runs without observation the operator asked for).
+    Observe(String),
 }
 
 impl core::fmt::Display for RuntimeError {
@@ -134,6 +138,7 @@ impl core::fmt::Display for RuntimeError {
             RuntimeError::Socket(err) => write!(f, "runtime socket setup failed: {err}"),
             RuntimeError::Log(reason) => write!(f, "runtime log setup failed: {reason}"),
             RuntimeError::Signal(reason) => write!(f, "runtime signal setup failed: {reason}"),
+            RuntimeError::Observe(reason) => write!(f, "runtime observe-plane setup failed: {reason}"),
         }
     }
 }
@@ -167,6 +172,12 @@ pub struct DaemonConfig {
     /// is instead proven separately, against an in-memory fake transport
     /// (see this module's test docs).
     pub probe_interval: Option<Duration>,
+    /// OBS Wave 7 staged enablement: `Some` starts the full observability
+    /// plane ([`crate::observe::plane`]) and wires taps into the hub, the
+    /// API dispatch path, and the wait/readback ledgers. **`None` (the
+    /// default everywhere) is the byte-identical no-op posture** — the
+    /// rollback state of `SPEC §18` row 7 is the default, not a fallback.
+    pub observe: Option<crate::observe::ObserveConfig>,
     /// The authoritative `bay_id -> LoomEnvelope` registry the served
     /// [`ApiState`] resolves every `loom.seat` call's bay-envelope ceiling
     /// from (HIGH-1 fix: never a caller-supplied wire claim). Defaults to
@@ -190,6 +201,7 @@ impl DaemonConfig {
             log_path,
             accept_poll_interval: DEFAULT_ACCEPT_POLL_INTERVAL,
             probe_interval: Some(DEFAULT_PROBE_INTERVAL),
+            observe: None,
             bay_authority: api::BayAuthority::new(),
         }
     }
@@ -208,6 +220,14 @@ impl DaemonConfig {
     #[must_use]
     pub fn socket_path(&self) -> PathBuf {
         socket::socket_path(&self.socket_dir)
+    }
+
+    /// OBS Wave 7: opts this daemon into the observability plane. Absent
+    /// this call the plane never exists (default-off law).
+    #[must_use]
+    pub fn with_observe(mut self, observe: crate::observe::ObserveConfig) -> Self {
+        self.observe = Some(observe);
+        self
     }
 
     /// Attaches `bay_authority` as the authoritative bay-envelope registry
@@ -283,6 +303,7 @@ pub struct DaemonHandle {
     sigint_id: Option<SigId>,
     accept_thread: Option<JoinHandle<()>>,
     probe_thread: Option<JoinHandle<()>>,
+    observe_plane: Option<crate::observe::ObservePlaneHandle>,
     hub: TopicHub,
     state: Arc<ApiState>,
     connections_served: Arc<AtomicU64>,
@@ -360,6 +381,12 @@ impl DaemonHandle {
         if let Some(handle) = self.probe_thread.take() {
             let _ = handle.join();
         }
+        // OBS-LIFE-003: the plane stops LAST among the workers so emits
+        // from draining connection workers are still captured; its stop()
+        // performs the final bounded flush + snapshot + socket unlink.
+        if let Some(plane) = self.observe_plane.take() {
+            plane.stop();
+        }
         if let Some(id) = self.sigterm_id.take() {
             let _ = signal_hook::low_level::unregister(id);
         }
@@ -406,8 +433,28 @@ pub fn bind_and_serve(cfg: &DaemonConfig) -> Result<DaemonHandle, RuntimeError> 
         Err(err) => logger.log(&format!("failed to write pidfile: {err}")),
     }
 
-    let hub = TopicHub::new();
-    let state = Arc::new(ApiState::with_bay_authority(cfg.bay_authority.clone()));
+    // OBS Wave 7 staged enablement: fail-closed — if the operator asked
+    // for observation and the plane cannot come up, startup FAILS rather
+    // than silently running without it.
+    let observe_plane = match &cfg.observe {
+        None => None,
+        Some(observe_cfg) => {
+            let plane = crate::observe::ObservePlaneHandle::start(observe_cfg)
+                .map_err(|err| RuntimeError::Observe(err.to_string()))?;
+            logger.log(&format!("observe plane up at {}", plane.socket_path().display()));
+            Some(plane)
+        }
+    };
+    let hub = match &observe_plane {
+        Some(plane) => TopicHub::new().with_observation(plane.p1_taps()),
+        None => TopicHub::new(),
+    };
+    let mut state = ApiState::with_bay_authority(cfg.bay_authority.clone());
+    if let Some(plane) = &observe_plane {
+        state = state.with_observation(&plane.p3_taps());
+    }
+    let state = Arc::new(state);
+    let dispatch_taps = observe_plane.as_ref().map(crate::observe::ObservePlaneHandle::p2_taps);
     let shutdown = Arc::new(AtomicBool::new(false));
 
     let sigterm_id = signal_flag::register(SIGTERM, Arc::clone(&shutdown))
@@ -425,6 +472,7 @@ pub fn bind_and_serve(cfg: &DaemonConfig) -> Result<DaemonHandle, RuntimeError> 
         Arc::clone(&logger),
         Arc::clone(&connections_served),
         cfg.accept_poll_interval,
+        dispatch_taps,
     );
 
     let probe_thread = cfg.probe_interval.map(|interval| {
@@ -442,6 +490,7 @@ pub fn bind_and_serve(cfg: &DaemonConfig) -> Result<DaemonHandle, RuntimeError> 
         sigint_id: Some(sigint_id),
         accept_thread: Some(accept_thread),
         probe_thread,
+        observe_plane,
         hub,
         state,
         connections_served,
@@ -452,6 +501,7 @@ pub fn bind_and_serve(cfg: &DaemonConfig) -> Result<DaemonHandle, RuntimeError> 
 /// non-blocking by the caller) until `shutdown` is observed, dispatching
 /// each accepted connection to its own short-lived worker thread via
 /// [`crate::socket::serve_connection`]/[`crate::api::dispatch`].
+#[allow(clippy::too_many_arguments)]
 fn spawn_accept_loop(
     listener: UnixListener,
     shutdown: Arc<AtomicBool>,
@@ -460,6 +510,7 @@ fn spawn_accept_loop(
     logger: Arc<FileLogger>,
     connections_served: Arc<AtomicU64>,
     poll_interval: Duration,
+    dispatch_taps: Option<ll_observe::P2Taps>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         loop {
@@ -472,9 +523,15 @@ fn spawn_accept_loop(
                     let connection_hub = hub.clone();
                     let connection_state = Arc::clone(&state);
                     let connection_logger = Arc::clone(&logger);
+                    let connection_taps = dispatch_taps.clone();
                     thread::spawn(move || {
                         let outcome = socket::serve_connection(stream, |envelope| {
-                            api::dispatch(&connection_hub, &connection_state, envelope)
+                            api::dispatch_observed(
+                                &connection_hub,
+                                &connection_state,
+                                envelope,
+                                connection_taps.as_ref(),
+                            )
                         });
                         if let Err(err) = outcome {
                             connection_logger.log(&format!("connection error: {err}"));
@@ -1525,5 +1582,105 @@ mod tests {
         wait_until(Duration::from_secs(1), || handle.is_shutdown_requested());
         assert!(handle.is_shutdown_requested());
         handle.shutdown();
+    }
+
+    // ── OBS Wave 7: staged enablement (default-off law + full plane) ──────
+
+    #[test]
+    fn observe_default_off_binds_no_observer_socket() {
+        let (dir, cfg) = test_config();
+        assert!(cfg.observe.is_none(), "default config carries NO observe plane");
+        let handle = bind_and_serve(&cfg).expect("binds and serves");
+        let observer_path = crate::observe::observe_socket_path(&dir);
+        assert!(!observer_path.exists(), "default-off: the observer socket must not exist");
+        handle.shutdown();
+    }
+
+    #[test]
+    fn observe_enabled_full_plane_end_to_end() {
+        let (dir, mut cfg) = test_config();
+        let log_dir = dir.join("observe-logs");
+        let mut observe_cfg = crate::observe::ObserveConfig::new(log_dir.clone(), dir.clone());
+        observe_cfg.aggregate_interval = Duration::from_millis(20);
+        cfg.observe = Some(observe_cfg);
+        let handle = bind_and_serve(&cfg).expect("binds and serves with the plane");
+
+        // The observer socket exists at 0600 alongside the control socket.
+        let observer_path = crate::observe::observe_socket_path(&dir);
+        assert!(observer_path.exists());
+        let mode = std::fs::metadata(&observer_path).expect("stat").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        // The control plane serves normally through dispatch_observed.
+        let mut stream = UnixStream::connect(handle.socket_path()).expect("control connects");
+        let envelope = Envelope::new(MessageId::Number(1), ll_protocol::METHOD_LOOM_LIST, json!(null))
+            .expect("valid envelope");
+        let mut line = serde_json::to_string(&envelope).expect("serializes");
+        line.push('\n');
+        stream.write_all(line.as_bytes()).expect("write request");
+        stream.shutdown(std::net::Shutdown::Write).expect("half-close");
+        let mut response_line = String::new();
+        BufReader::new(stream).read_line(&mut response_line).expect("read response");
+        let response: ll_protocol::Response =
+            serde_json::from_str(response_line.trim()).expect("valid response");
+        assert!(response.is_success(), "observation never changes control behavior");
+
+        // Domain activity flows through the plane: publish → sink + metrics.
+        for _ in 0..5 {
+            let _ = handle.hub().publish(
+                crate::topics::TOPIC_REGISTRY[0].name,
+                crate::topics::FrameState::Live,
+                json!(1),
+            );
+        }
+        let sink_file = log_dir.join(crate::observe::ACTIVE_FILE_NAME);
+        wait_until(Duration::from_secs(3), || {
+            std::fs::metadata(&sink_file).is_ok_and(|meta| meta.len() > 0)
+        });
+        let sink_len = std::fs::metadata(&sink_file).map_or(0, |meta| meta.len());
+        assert!(sink_len > 0, "domain publishes must reach the JSONL sink");
+
+        // The observer socket answers observe.metrics with a live snapshot.
+        let mut observer = UnixStream::connect(&observer_path).expect("observer connects");
+        observer
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("client deadline");
+        observer.write_all(b"{\"method\":\"observe.metrics\"}\n").expect("ask metrics");
+        let mut metrics_line = String::new();
+        BufReader::new(&mut observer).read_line(&mut metrics_line).expect("read metrics");
+        let metrics: serde_json::Value = serde_json::from_str(metrics_line.trim()).expect("parses");
+        assert_eq!(metrics["schema"], "lattice.observe.v1");
+        assert_eq!(metrics["ok"], true);
+        assert!(metrics["result"]["generation"].as_u64().unwrap_or(0) >= 1);
+        assert!(
+            metrics["result"]["records_total"].as_object().is_some_and(|map| !map.is_empty()),
+            "published frames must be folded into the snapshot"
+        );
+        drop(observer);
+
+        // Clean shutdown: observer socket unlinked, sink file retained.
+        handle.shutdown();
+        assert!(!observer_path.exists(), "OBS-UDS-012: shutdown removes the observer socket");
+        assert!(sink_file.exists(), "the structured log survives shutdown");
+    }
+
+    #[test]
+    fn observe_enabled_fails_closed_when_the_log_dir_is_hostile() {
+        let (dir, mut cfg) = test_config();
+        // A symlink squatting where the log dir should be: the sink's
+        // fd-relative pin refuses it, and enablement must FAIL the whole
+        // startup rather than run without the requested observation.
+        let decoy = dir.join("decoy");
+        std::fs::create_dir_all(&decoy).expect("decoy");
+        let log_dir = dir.join("observe-logs");
+        std::os::unix::fs::symlink(&decoy, &log_dir).expect("squat");
+        cfg.observe = Some(crate::observe::ObserveConfig::new(log_dir, dir));
+        match bind_and_serve(&cfg) {
+            Ok(handle) => {
+                handle.shutdown();
+                panic!("enablement must be fail-closed on a hostile log dir");
+            }
+            Err(err) => assert!(matches!(err, RuntimeError::Observe(_))),
+        }
     }
 }

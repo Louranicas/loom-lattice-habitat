@@ -50,6 +50,43 @@ const DEFAULT_LOG_FILE_NAME: &str = "lattice-daemon.log";
 /// while every other Socket API v1 method stays fully usable.
 const BAYS_DIR_ENV: &str = "LATTICE_BAYS_DIR";
 
+/// OBS Wave 7 staged-enablement knob. The observability plane starts if
+/// and only if this variable is EXACTLY `"1"` — any other value (unset,
+/// blank, `"true"`, `"on"`) leaves the daemon in the byte-identical
+/// default-off posture. Explicit opt-in, no fuzzy parsing: an operator who
+/// wants observation says so unambiguously.
+const OBSERVE_ENV: &str = "LATTICE_OBSERVE";
+
+/// Optional override for the JSONL sink directory. When unset, the sink
+/// lives at `${XDG_STATE_HOME:-$HOME/.local/state}/loom-lattice/logs`
+/// (`SPEC §8.2` — permitted now that retention, permissions, and failure
+/// isolation passed the Wave-7 review).
+const OBSERVE_LOG_DIR_ENV: &str = "LATTICE_OBSERVE_LOG_DIR";
+
+/// Resolves the sink directory for an enabled observe plane, or an error
+/// message when no honest resolution exists (fail-closed: enablement was
+/// explicitly requested, so a guessed path is worse than a refusal).
+fn resolve_observe_log_dir() -> Result<PathBuf, String> {
+    if let Ok(value) = std::env::var(OBSERVE_LOG_DIR_ENV) {
+        if !value.trim().is_empty() {
+            return Ok(PathBuf::from(value));
+        }
+    }
+    if let Ok(value) = std::env::var("XDG_STATE_HOME") {
+        if !value.trim().is_empty() {
+            return Ok(PathBuf::from(value).join("loom-lattice").join("logs"));
+        }
+    }
+    match std::env::var("HOME") {
+        Ok(home) if !home.trim().is_empty() => {
+            Ok(PathBuf::from(home).join(".local/state/loom-lattice/logs"))
+        }
+        _ => Err(format!(
+            "{OBSERVE_ENV}=1 but {OBSERVE_LOG_DIR_ENV}, XDG_STATE_HOME and HOME are all              unset/blank; refusing to guess a log directory"
+        )),
+    }
+}
+
 /// Resolves the log path this process logs to: `LATTICE_DAEMON_LOG` if set
 /// and non-blank, else `<runtime_dir>/lattice-daemon.log`.
 fn resolve_log_path(runtime_dir: &std::path::Path) -> PathBuf {
@@ -112,7 +149,22 @@ fn main() -> ExitCode {
         // yet here).
         eprintln!("lattice-daemon: {warning}");
     }
-    let config = DaemonConfig::new(runtime_dir, log_path).with_bay_authority(bay_authority);
+    let mut config = DaemonConfig::new(runtime_dir.clone(), log_path).with_bay_authority(bay_authority);
+    // OBS Wave 7 staged enablement: explicit opt-in only; a refused
+    // resolution aborts startup (fail-closed) rather than silently
+    // running without the observation the operator asked for.
+    if std::env::var(OBSERVE_ENV).as_deref() == Ok("1") {
+        match resolve_observe_log_dir() {
+            Ok(log_dir) => {
+                config = config
+                    .with_observe(ll_daemon::observe::ObserveConfig::new(log_dir, runtime_dir));
+            }
+            Err(message) => {
+                eprintln!("lattice-daemon: {message}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
 
     match bind_and_serve(&config) {
         Ok(handle) => {

@@ -109,17 +109,25 @@ that before reading any timing number (`OBS-BENCH-005`).
 
 Current default: **no-op**. Production behavior is byte-identical with the
 plane compiled in but unconstructed — the Waves 2–4 equivalence suites pin
-this.
+this, and `observe_default_off_binds_no_observer_socket` pins that no
+observer socket appears without opt-in.
 
-- **Enable** (post-review only): wire the daemon runtime to construct the
-  taps/sink/observer socket. This is a deliberate, reviewed change — not a
-  config flag that already exists. Until then there is nothing to
-  accidentally turn on.
-- **Rollback** (`SPEC §18`): disable producers/sinks, remove the observer
-  socket after clean shutdown (`OBS-UDS-012`: stop accepting, drain within
-  deadline, record loss, unlink). Rollback must NEVER delete or rewrite
-  receipt evidence — receipts are not on this plane (`OBS-ARCH-004`) so no
-  observability rollback can touch them.
+- **Enable** (post-review; the Wave-7 review PASSED): start the daemon
+  with `LATTICE_OBSERVE=1` — exactly `"1"`, no fuzzy parsing. That single
+  knob brings up the whole plane: taps into the hub/API/ledgers, the
+  single-owner aggregator thread, the JSONL sink at
+  `${LATTICE_OBSERVE_LOG_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/loom-lattice/logs}`,
+  and `lattice-observe.sock`. Enablement is **fail-closed**: if the sink
+  directory or observer socket refuses, the daemon does NOT start — it
+  never silently runs without the observation you asked for.
+- **Rollback** (`SPEC §18`): restart without `LATTICE_OBSERVE=1` — the
+  default IS the rollback posture. Shutdown honors `OBS-LIFE-003`: stop
+  accepting, unlink the observer socket, one final bounded drain +
+  snapshot (loss beyond the bound stays visible in the counters); sink
+  lines were already flushed per-append and the log files are retained.
+  Rollback must NEVER delete or rewrite receipt evidence — receipts are
+  not on this plane (`OBS-ARCH-004`) so no observability rollback can
+  touch them.
 
 ## 8. Escalation
 

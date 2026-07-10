@@ -199,6 +199,18 @@ impl ApiState {
         self
     }
 
+    /// OBS Wave 7 staged enablement: attaches the P3 observation facade to
+    /// this state's wait and readback ledgers. MUST be called at
+    /// construction time, before the state serves anything — it replaces
+    /// both (still-empty) ledgers with observed ones. Absent this call the
+    /// ledgers stay unobserved (the production default-off path).
+    #[must_use]
+    pub fn with_observation(mut self, taps: &ll_observe::P3Taps) -> Self {
+        self.waits = Arc::new(WaitLedger::new().with_observation(taps.clone()));
+        self.readback = Arc::new(ReadbackLedger::new().with_observation(taps.clone()));
+        self
+    }
+
     /// Returns the number of looms this instance has created (drafted or
     /// seated). Exposed for tests and diagnostics; not part of the wire
     /// protocol.

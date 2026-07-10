@@ -151,6 +151,47 @@ impl ObserveServer {
     /// walked away; the observer must not amplify it).
     pub fn serve_once(&self, cell: &SnapshotCell) -> Result<(), SocketError> {
         let (stream, _addr) = self.listener.accept().map_err(|err| SocketError::Accept(err.to_string()))?;
+        self.serve_accepted(stream, cell)
+    }
+
+    /// Switches the listener's blocking mode — the plane's poll-based
+    /// accept loop (`observe::plane`) runs it non-blocking so a pending
+    /// shutdown is observed within one poll interval.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SocketError::Io`] if the mode change fails.
+    pub fn set_nonblocking(&self, nonblocking: bool) -> Result<(), SocketError> {
+        self.listener.set_nonblocking(nonblocking).map_err(|err| SocketError::Io(err.to_string()))
+    }
+
+    /// Non-blocking accept: `Ok(None)` when no connection is pending.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SocketError::Accept`] for any accept failure other than
+    /// `WouldBlock`.
+    pub fn accept_pending(&self) -> Result<Option<UnixStream>, SocketError> {
+        match self.listener.accept() {
+            Ok((stream, _addr)) => Ok(Some(stream)),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(err) => Err(SocketError::Accept(err.to_string())),
+        }
+    }
+
+    /// Serves one ALREADY-ACCEPTED connection to completion (deadlines,
+    /// slot budget, bounded request loop) — the shared tail of
+    /// [`Self::serve_once`] and the plane's accept loop.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SocketError::Io`] if setting stream deadlines fails.
+    /// Per-request I/O errors after that terminate the connection quietly.
+    pub fn serve_accepted(&self, stream: UnixStream, cell: &SnapshotCell) -> Result<(), SocketError> {
+        // A stream accepted from a non-blocking listener must be forced
+        // back to blocking — read/write TIMEOUTS (below) are the bounded
+        // discipline here, and they only apply to blocking sockets.
+        stream.set_nonblocking(false).map_err(|err| SocketError::Io(err.to_string()))?;
         let deadline = Some(Duration::from_secs(IO_DEADLINE_SECS));
         stream.set_read_timeout(deadline).map_err(|err| SocketError::Io(err.to_string()))?;
         stream.set_write_timeout(deadline).map_err(|err| SocketError::Io(err.to_string()))?;
