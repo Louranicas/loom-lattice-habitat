@@ -13,6 +13,7 @@ ll-just
 ll-loom
 ll-memory
 ll-navigator
+ll-observe
 ll-protocol
 ll-router
 ll-runbook

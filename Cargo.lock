@@ -1685,6 +1685,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ll-observe"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "ll-protocol"
 version = "0.1.0"
 dependencies = [

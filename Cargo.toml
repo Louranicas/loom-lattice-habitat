@@ -22,6 +22,7 @@ members = [
     "crates/ll-daemon",
     "crates/ll-glass",
     "crates/ll-navigator",
+    "crates/ll-observe",
     "crates/ll-cli",
     "crates/ll-gate",
     "crates/ll-memory",
