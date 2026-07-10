@@ -41,9 +41,13 @@ spec-mediated construction discipline the campaign enforced.
 
 ## Cross-family ruling
 
-**PENDING (honest, disclosed):** two headless GPT-family dispatch attempts on 2026-07-10
-timed out with 0 bytes (the intermittent `pi -p` print-mode cliff; the same seat rendered
-the P8 seal verdict the same day, so this is provider-side intermittency, not refusal).
-A third attempt is in flight; the ruling will be appended verbatim here when it renders.
-The mechanical layer above stands on its own and is fully reproducible from the workspace's
-`state/loomlattice/g6/` artifacts — per law 14 no ruling is fabricated in its absence.
+**OPEN (final honest state for this session, 2026-07-10):** four headless dispatch attempts
+— three GPT-family (openai-codex) and one Gemini-family (google-antigravity), each with a
+25–30-minute guard, both providers answering trivial liveness probes instantly — produced
+0 bytes (the intermittent `pi -p` print-mode generation cliff; the SAME GPT seat rendered
+the P8 seal verdict `PASS / 95 / SEAL-OK` earlier the same day, so this is provider-window
+intermittency, not refusal). Per law 14 no ruling is fabricated in its absence. The
+mechanical layer above stands on its own, is fully reproducible (workspace
+`state/loomlattice/g6/` artifacts + the commands in §Method), and is the audit of record
+until a cross-family seat renders — re-dispatch at will; append the ruling verbatim below
+when it lands.
