@@ -38,12 +38,16 @@
 #![forbid(unsafe_code)]
 
 pub mod aggregate;
+pub mod bands;
 pub mod bus;
 pub mod privacy;
 pub mod schema;
 pub mod taps;
 
-pub use aggregate::{Aggregator, ComponentFreshness, MetricsSnapshot, SinkHealth, SnapshotCell};
+pub use aggregate::{
+    Aggregator, ComponentFreshness, CoverageState, MetricsSnapshot, SinkHealth, SnapshotCell,
+};
+pub use bands::{declare_band_families, P1Taps, P2Taps, P3Taps, BAND_FAMILIES};
 pub use bus::{BusReceiver, BusSender, EmitOutcome, ObservationBus};
 pub use privacy::{classify_path, field_text_ok, LabelRegistry, LabelValue, PathClass};
 pub use schema::{

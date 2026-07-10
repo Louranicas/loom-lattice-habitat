@@ -61,6 +61,18 @@ pub enum ComponentFreshness {
     Unknown,
 }
 
+/// Coverage state of one declared signal family (`SPEC §9.2`: a missing
+/// required family must be DECLARED disabled/unavailable, never silently
+/// omitted; the P8 MOC's `coverage_state` doctrine).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoverageState {
+    /// A producer tap is wired at the owning domain seam.
+    Wired,
+    /// The family is specified but its seam is not yet instrumented.
+    DeclaredUnwired,
+}
+
 /// One immutable published snapshot generation (`OBS-MET-006`/`007`).
 #[derive(Debug, Clone, Serialize)]
 pub struct MetricsSnapshot {
@@ -87,6 +99,9 @@ pub struct MetricsSnapshot {
     pub sink_health: SinkHealth,
     /// Freshness of the aggregate signal itself.
     pub freshness: ComponentFreshness,
+    /// Declared signal families and their wiring state — honest coverage,
+    /// never silent omission (`SPEC §9.2`).
+    pub coverage: BTreeMap<String, CoverageState>,
 }
 
 fn record_key(phase: Phase, level: Level, outcome: Outcome) -> String {
@@ -115,6 +130,7 @@ pub struct Aggregator {
     dropped_counter: Arc<AtomicU64>,
     generation: u64,
     folded_any: bool,
+    coverage: BTreeMap<String, CoverageState>,
 }
 
 impl Aggregator {
@@ -134,7 +150,14 @@ impl Aggregator {
             dropped_counter,
             generation: 0,
             folded_any: false,
+            coverage: BTreeMap::new(),
         }
+    }
+
+    /// Declares one signal family's coverage state; later declarations for
+    /// the same family overwrite (a seam wiring up flips it to `Wired`).
+    pub fn declare_coverage(&mut self, family: &str, state: CoverageState) {
+        self.coverage.insert(family.to_string(), state);
     }
 
     /// Folds one record into the closed-key counters (`OBS-MET-001`) and, for
@@ -188,6 +211,7 @@ impl Aggregator {
             } else {
                 ComponentFreshness::Unknown
             },
+            coverage: self.coverage.clone(),
         })
     }
 }
@@ -459,6 +483,42 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(cell.read().generation, 51);
+    }
+    #[test]
+    fn coverage_is_empty_until_declared() {
+        let mut a = agg();
+        assert!(a.snapshot(0).coverage.is_empty());
+    }
+    #[test]
+    fn declared_unwired_family_appears_in_snapshot() {
+        let mut a = agg();
+        a.declare_coverage("p3.waits", CoverageState::DeclaredUnwired);
+        let s = a.snapshot(0);
+        assert_eq!(s.coverage["p3.waits"], CoverageState::DeclaredUnwired);
+    }
+    #[test]
+    fn coverage_flips_to_wired_on_redeclaration() {
+        let mut a = agg();
+        a.declare_coverage("p1.hub", CoverageState::DeclaredUnwired);
+        a.declare_coverage("p1.hub", CoverageState::Wired);
+        assert_eq!(a.snapshot(0).coverage["p1.hub"], CoverageState::Wired);
+    }
+    #[test]
+    fn coverage_serializes_snake_case() {
+        let mut a = agg();
+        a.declare_coverage("p2.api", CoverageState::DeclaredUnwired);
+        let json = serde_json::to_string(&*a.snapshot(0)).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["coverage"]["p2.api"], "declared_unwired");
+    }
+    #[test]
+    fn coverage_export_order_is_deterministic() {
+        let mut a = agg();
+        a.declare_coverage("p3.readback", CoverageState::DeclaredUnwired);
+        a.declare_coverage("p1.hub", CoverageState::Wired);
+        let s = a.snapshot(0);
+        let keys: Vec<&String> = s.coverage.keys().collect();
+        assert_eq!(keys, vec!["p1.hub", "p3.readback"]);
     }
     #[test]
     fn boot_identity_distinguishes_processes() {

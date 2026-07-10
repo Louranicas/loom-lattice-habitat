@@ -60,6 +60,10 @@ struct TopicSlot {
 #[derive(Debug, Clone)]
 pub struct TopicHub {
     slots: std::sync::Arc<Mutex<HashMap<&'static str, TopicSlot>>>,
+    /// OBS Wave 2 (`OBS-P1-001`): optional publish-seam observation. `None`
+    /// (the default) is the production no-op — behavior is byte-identical to
+    /// the pre-observation hub, proven by the off/on equivalence tests below.
+    observation: Option<ll_observe::P1Taps>,
 }
 
 impl Default for TopicHub {
@@ -74,7 +78,18 @@ impl TopicHub {
     pub fn new() -> Self {
         Self {
             slots: std::sync::Arc::new(Mutex::new(HashMap::new())),
+            observation: None,
         }
+    }
+
+    /// OBS Wave 2: attaches the P1 observation facade to this hub handle
+    /// (and, via clone, every handle cloned from it afterwards). Observation
+    /// failure can never affect a publish: every emit is non-blocking and
+    /// its outcome is discarded here by design (`OBS-ARCH-001`/`002`).
+    #[must_use]
+    pub fn with_observation(mut self, taps: ll_observe::P1Taps) -> Self {
+        self.observation = Some(taps);
+        self
     }
 
     /// Publishes a fresh value for `topic`, reported by its producer as
@@ -91,28 +106,48 @@ impl TopicHub {
     /// `topic` fails registry validation.
     pub fn publish(&self, topic: &str, state: FrameState, payload: Value) -> Result<u64, HubError> {
         let spec = match find_topic(topic) {
-            None => return Err(HubError::UnknownTopic(topic.to_owned())),
+            None => {
+                if let Some(obs) = &self.observation {
+                    let _ = obs.hub_publish_rejected(ll_observe::bands::p1_reason::UNKNOWN_TOPIC);
+                }
+                return Err(HubError::UnknownTopic(topic.to_owned()));
+            }
             Some(spec) if spec.reserved => {
-                return Err(HubError::ReservedTopic(topic.to_owned()))
+                if let Some(obs) = &self.observation {
+                    let _ = obs.hub_publish_rejected(ll_observe::bands::p1_reason::RESERVED_TOPIC);
+                }
+                return Err(HubError::ReservedTopic(topic.to_owned()));
             }
             Some(spec) => spec,
         };
-        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-        let sequence = slots.get(spec.name).map_or(1, |slot| slot.sequence + 1);
-        let dropped_frames = slots.get(spec.name).map_or(0, |slot| {
-            slot.dropped_frames + u64::from(slot.pending)
-        });
-        slots.insert(
-            spec.name,
-            TopicSlot {
-                payload,
-                reported_state: state,
-                sequence,
-                published_at: Instant::now(),
-                pending: true,
-                dropped_frames,
-            },
-        );
+        let coalesced;
+        let sequence;
+        {
+            let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            coalesced = slots.get(spec.name).is_some_and(|slot| slot.pending);
+            sequence = slots.get(spec.name).map_or(1, |slot| slot.sequence + 1);
+            let dropped_frames = slots.get(spec.name).map_or(0, |slot| {
+                slot.dropped_frames + u64::from(slot.pending)
+            });
+            slots.insert(
+                spec.name,
+                TopicSlot {
+                    payload,
+                    reported_state: state,
+                    sequence,
+                    published_at: Instant::now(),
+                    pending: true,
+                    dropped_frames,
+                },
+            );
+        }
+        // Observation runs strictly AFTER the lock is released: the control
+        // path's critical section never grows by an emit (OBS-ARCH-002),
+        // and the emit outcome is discarded — telemetry can drop, the
+        // publish cannot (OBS-ARCH-001).
+        if let Some(obs) = &self.observation {
+            let _ = obs.hub_publish_accepted(coalesced);
+        }
         Ok(sequence)
     }
 
@@ -445,5 +480,67 @@ mod tests {
             HubError::ReservedTopic("lattice://reception".to_owned()).to_string(),
             "topic 'lattice://reception' is reserved"
         );
+    }
+
+    // ── OBS Wave 2: observer-off/on equivalence (SPEC §17.3) ──────────────
+    fn observed_hub() -> (TopicHub, ll_observe::BusReceiver) {
+        let (tx, rx) = ll_observe::ObservationBus::bounded(64);
+        let obs_hub = ll_observe::ObservationHub::enabled(tx);
+        let taps = ll_observe::P1Taps::new(&obs_hub).expect("static component name");
+        (TopicHub::new().with_observation(taps), rx)
+    }
+
+    #[test]
+    fn observed_publish_returns_identical_sequences_to_unobserved() {
+        let plain = TopicHub::new();
+        let (observed, _rx) = observed_hub();
+        for hub in [&plain, &observed] {
+            assert_eq!(hub.publish("lattice://spine", FrameState::Live, serde_json::json!(1)), Ok(1));
+            assert_eq!(hub.publish("lattice://spine", FrameState::Live, serde_json::json!(2)), Ok(2));
+        }
+        assert_eq!(plain.dropped_frames("lattice://spine"), observed.dropped_frames("lattice://spine"));
+        assert_eq!(
+            plain.latest("lattice://spine").map(|f| f.sequence),
+            observed.latest("lattice://spine").map(|f| f.sequence)
+        );
+    }
+
+    #[test]
+    fn observed_rejections_match_unobserved_rejections() {
+        let plain = TopicHub::new();
+        let (observed, rx) = observed_hub();
+        let e1 = plain.publish("lattice://nope", FrameState::Live, serde_json::json!(1));
+        let e2 = observed.publish("lattice://nope", FrameState::Live, serde_json::json!(1));
+        assert_eq!(e1, e2, "domain outcome identical observer off/on");
+        let records = rx.drain(10);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].outcome, ll_observe::Outcome::Refused);
+    }
+
+    #[test]
+    fn observed_coalesce_is_visible_without_changing_coalesce_behavior() {
+        let (observed, rx) = observed_hub();
+        let _ = observed.publish("lattice://spine", FrameState::Live, serde_json::json!(1));
+        let _ = observed.publish("lattice://spine", FrameState::Live, serde_json::json!(2));
+        assert_eq!(observed.dropped_frames("lattice://spine"), 1, "coalesce law unchanged");
+        let ops: Vec<String> =
+            rx.drain(10).iter().map(|r| r.operation.as_str().to_string()).collect();
+        assert_eq!(ops, vec!["hub.publish", "hub.publish.coalesced"]);
+    }
+
+    #[test]
+    fn dead_observation_plane_cannot_affect_a_publish() {
+        let (tx, rx) = ll_observe::ObservationBus::bounded(1);
+        let obs_hub = ll_observe::ObservationHub::enabled(tx);
+        let taps = ll_observe::P1Taps::new(&obs_hub).expect("static component name");
+        drop(rx); // the observation consumer is gone
+        let hub = TopicHub::new().with_observation(taps);
+        for n in 0..10 {
+            assert_eq!(
+                hub.publish("lattice://spine", FrameState::Live, serde_json::json!(n)),
+                Ok(n + 1),
+                "publishes succeed while telemetry drops (OBS-ARCH-001)"
+            );
+        }
     }
 }

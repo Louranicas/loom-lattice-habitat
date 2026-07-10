@@ -18,6 +18,10 @@ ll-protocol = { path = "../ll-protocol" }
 # concurrent, not-yet-sealed ll-loom module (t2.4's ll-loom/ll-memory work is
 # a disjoint file lease from this task).
 ll-core = { path = "../ll-core" }
+# OBS Wave 2 (SPEC_p1-p3-logging-metrics-benchmarking §13, OBS-P1-001): the
+# TopicHub publish seam carries an OPTIONAL observation facade. Default is
+# None (production byte-identical); ll-observe has zero ll-* deps, no cycle.
+ll-observe = { path = "../ll-observe" }
 ll-loom = { path = "../ll-loom" }
 serde = { version = "1.0.228", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "1.0.150", default-features = false, features = ["std"] }

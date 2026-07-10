@@ -1585,6 +1585,7 @@ dependencies = [
  "ll-loom",
  "ll-memory",
  "ll-navigator",
+ "ll-observe",
  "ll-protocol",
  "proptest",
  "rustix 0.38.44",
