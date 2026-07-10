@@ -88,6 +88,7 @@ pub mod hub;
 pub mod mirror;
 pub mod mvp;
 pub mod nav;
+pub mod observe;
 pub mod persist;
 pub mod probes;
 pub mod publisher;

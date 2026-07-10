@@ -33,6 +33,6 @@
 //!   [`watch::FixtureObserveFeed`]); [`watch::WatchHandle::try_approve`] is
 //!   type-level incapable of ever succeeding (see that method's own doc).
 
-mod fdio;
+pub(crate) mod fdio;
 pub mod snapshot;
 pub mod watch;
