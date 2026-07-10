@@ -54,6 +54,11 @@ Executed against the final hardened working tree unless noted:
 | `cargo clippy --workspace --all-targets -- -D warnings` | PASS |
 | `cargo test --workspace` | PASS, including unit, integration, property, compile-fail, and doc tests |
 | `cargo deny check` | PASS: advisories, bans, licenses, and sources; configured duplicate-version warnings remain non-blocking |
+| Release library and integration stages | PASS |
+| Release `ll-gate` anti-pattern scanner | PASS |
+| GATE-LL-0 census and mirror read-only gate | PASS |
+| Hermetic cargo-deny Goodhart guard | PASS: 14/14 |
+| Aggregate `gate-stack` | DEGRADED: every executable check passed; only the pre-existing `schemas/*autolock*` P0 artifact is pending |
 | `python3 scripts/security_tree_digest_test.py -v` | PASS: 9/9 adversarial tests |
 | `python3 scripts/security_tree_digest.py .` | PASS on the real tree |
 | `scripts/security-gate-selftest.sh` in an isolated pre-GATE-LL-9 chain copy | PASS: 26/26, zero failed or blocked |
@@ -97,4 +102,3 @@ finding is open. The material remaining items are:
 - frozen Zellij dependencies retain documented unmaintained transitive crates and duplicate versions;
 - one memory-store parent-open path still conflates missing and unreadable for diagnostics, while
   the subsequent write fails closed.
-
