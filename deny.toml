@@ -21,6 +21,10 @@
 # instead of silently passing).
 
 [graph]
+# This habitat ships on Linux, plus its two Zellij plugins compile to
+# wasm32-wasip1. Constraining the graph prevents target-specific code for
+# unsupported platforms from being treated as a shipped runtime surface.
+targets = ["x86_64-unknown-linux-gnu", "wasm32-wasip1"]
 all-features = false
 no-default-features = false
 

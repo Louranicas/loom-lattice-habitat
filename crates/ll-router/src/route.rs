@@ -120,11 +120,12 @@ pub struct RouteRefusal {
 /// ([`crate::registry::rank_cmp`]: score descending, then benchmark
 /// timestamp descending, then model id ascending). Under
 /// [`RouterProfile::Habitat`], if `counsel` is supplied and it recommends a
-/// model that IS a member of the qualifying set, that model is chosen
-/// instead of the default top pick and `counsel_applied` is `true`; any
-/// other case (non-habitat profile, no counsel, counsel declines, or
-/// counsel recommends a non-qualifying model) leaves the default pick in
-/// place.
+/// model that IS a member of the qualifying set, that model is chosen, and
+/// `counsel_applied` is `true` exactly when that CHANGED the pick — advice
+/// that merely concurs with the default top pick applies nothing and
+/// reports `false`; any other case (non-habitat profile, no counsel,
+/// counsel declines, or counsel recommends a non-qualifying model) leaves
+/// the default pick in place.
 ///
 /// # Errors
 ///
@@ -173,8 +174,13 @@ pub fn route(
                 .collect();
             if let Some(advice) = counsel_source.advise(task_family, &candidates) {
                 if let Some(found) = qualifying.iter().find(|entry| entry.model_id() == advice.preferred_model_id) {
+                    // `counsel_applied`'s contract is "the advice CHANGED
+                    // which qualifying model was chosen": advice that merely
+                    // concurs with the default pick applied nothing, and
+                    // reporting `true` for it would overstate the counsel
+                    // path's influence in every downstream audit receipt.
+                    counsel_applied = found.model_id() != chosen.model_id();
                     chosen = found;
-                    counsel_applied = true;
                 }
                 // An advice naming a model outside `qualifying` is silently
                 // ignored -- never trusted, never a refusal either (a
@@ -443,6 +449,21 @@ mod tests {
         let decision = route(TaskFamily::RustEdit, &registry, RouterProfile::Habitat, Some(&counsel)).expect("routes");
         assert_eq!(decision.model_id, "gpt-fixture-flagship");
         assert!(decision.counsel_applied);
+    }
+
+    #[test]
+    fn counsel_concurring_with_the_default_pick_reports_counsel_applied_false() {
+        let registry = ModelRegistry::default_fixture();
+        let default_decision = route(TaskFamily::RustEdit, &registry, RouterProfile::Standalone, None).expect("routes");
+        // Advise exactly the model the ranking already picked: the advice
+        // changed nothing, so the audit receipt must not claim it did.
+        let counsel = FixedCounsel(Box::leak(default_decision.model_id.clone().into_boxed_str()));
+        let decision = route(TaskFamily::RustEdit, &registry, RouterProfile::Habitat, Some(&counsel)).expect("routes");
+        assert_eq!(decision.model_id, default_decision.model_id);
+        assert!(
+            !decision.counsel_applied,
+            "concurring advice applied nothing and must report counsel_applied=false"
+        );
     }
 
     #[test]

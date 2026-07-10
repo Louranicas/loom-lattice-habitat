@@ -62,6 +62,7 @@
 
 pub mod context;
 pub mod error;
+mod fsio;
 pub mod hashutil;
 pub mod inventory;
 pub mod model;

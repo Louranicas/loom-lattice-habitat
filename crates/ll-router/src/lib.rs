@@ -33,6 +33,7 @@ pub mod adapter;
 pub mod advisory;
 pub mod eval_spec;
 pub mod evals;
+mod fsio;
 pub mod operability_cadence;
 pub mod receipt;
 pub mod registry;

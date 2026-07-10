@@ -1609,6 +1609,7 @@ version = "0.1.0"
 dependencies = [
  "hex",
  "ll-core",
+ "rustix 0.38.44",
  "serde",
  "sha2",
  "thiserror 2.0.18",
@@ -1708,6 +1709,7 @@ name = "ll-router"
 version = "0.1.0"
 dependencies = [
  "ll-core",
+ "rustix 0.38.44",
  "serde",
  "thiserror 2.0.18",
  "toml",
@@ -1718,6 +1720,7 @@ name = "ll-runbook"
 version = "0.1.0"
 dependencies = [
  "ll-core",
+ "rustix 0.38.44",
  "serde",
  "serde_json",
  "toml",

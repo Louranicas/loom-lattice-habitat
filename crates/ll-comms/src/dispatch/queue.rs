@@ -594,7 +594,7 @@ impl DispatchQueue {
 
 #[cfg(test)]
 mod tests {
-    use ll_agent::authority::precedence::{is_send_permitted, resolve, AuthoritySource, Decision, HookEvent};
+    use ll_agent::authority::precedence::{resolve, AuthoritySource, Decision, HookEvent};
     use ll_agent::manifests::snapshot::AgentState;
 
     use super::{DispatchOutcome, DispatchQueue, EnqueueOutcome, PACING_MS};
@@ -630,10 +630,12 @@ mod tests {
 
     /// Builds a real `Decision` the same way `resolve` itself would.
     fn decision(state: AgentState, source: AuthoritySource) -> Decision {
-        Decision {
-            state,
-            source,
-            send_permitted: is_send_permitted(state, source),
+        match source {
+            AuthoritySource::Hook => {
+                let hook = HookEvent::new(state, 10, "test-hook");
+                resolve(Some(&hook), Some(10), 0, AgentState::Unknown)
+            }
+            AuthoritySource::Manifest => resolve(None, Some(10), 0, state),
         }
     }
 

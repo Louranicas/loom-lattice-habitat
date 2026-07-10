@@ -30,6 +30,9 @@ ll-core = { path = "../ll-core" }
 # only TOML in/parses.
 serde = { version = "1.0.228", default-features = false, features = ["derive", "std"] }
 toml = "0.8.23"
+# P7 security hardening: descriptor-relative, no-follow bounded reads for
+# eval specs/fixtures, the agent guide, and model override documents.
+rustix = { version = "0.38", features = ["fs"] }
 
 [lints]
 workspace = true

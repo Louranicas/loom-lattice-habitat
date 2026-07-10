@@ -19,11 +19,14 @@
 //!    from this daemon (LL-GENESIS BUILD LAW: "never write atuin kv").
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
 use crate::topics::{FrameState, TopicFrame};
+
+const MAX_DEGRADE_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
 
 /// A snapshot/cache read-write failure.
 #[derive(Debug)]
@@ -105,7 +108,15 @@ pub fn resolve_frame(hub_frame: Option<TopicFrame>, snapshot: Option<&TopicFrame
 /// normally occur — [`TopicFrame`]'s payload is always valid JSON).
 pub fn write_snapshot(path: &Path, frames: &BTreeMap<String, TopicFrame>) -> Result<(), DegradeError> {
     let text = serde_json::to_string_pretty(frames).map_err(|err| DegradeError::Decode(err.to_string()))?;
-    std::fs::write(path, text).map_err(|err| DegradeError::Io(err.to_string()))
+    let parent = path.parent().filter(|value| !value.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let filename = path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or_else(|| DegradeError::Io(format!("snapshot path '{}' has no UTF-8 filename", path.display())))?;
+    let dir_fd = crate::persist::fdio::pin_directory(parent, true)
+        .map_err(|err| DegradeError::Io(format!("{err:?}")))?;
+    crate::persist::fdio::write_exclusive(&dir_fd, filename, path, text.as_bytes())
+        .map_err(|err| DegradeError::Io(format!("{err:?}")))
 }
 
 /// Reads back a snapshot written by [`write_snapshot`].
@@ -116,7 +127,21 @@ pub fn write_snapshot(path: &Path, frames: &BTreeMap<String, TopicFrame>) -> Res
 /// [`DegradeError::Decode`] if its contents do not parse as the expected
 /// `BTreeMap<String, TopicFrame>` shape.
 pub fn read_snapshot(path: &Path) -> Result<BTreeMap<String, TopicFrame>, DegradeError> {
-    let text = std::fs::read_to_string(path).map_err(|err| DegradeError::Io(err.to_string()))?;
+    let parent = path.parent().filter(|value| !value.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let filename = path
+        .file_name()
+        .ok_or_else(|| DegradeError::Io(format!("snapshot path '{}' has no filename", path.display())))?;
+    let dir_fd = crate::persist::fdio::pin_directory(parent, false)
+        .map_err(|err| DegradeError::Io(format!("{err:?}")))?;
+    let bytes = crate::persist::fdio::read_bounded_no_follow(
+        &dir_fd,
+        filename,
+        path,
+        MAX_DEGRADE_SNAPSHOT_BYTES,
+    )
+    .map_err(|err| DegradeError::Io(format!("{err:?}")))?
+    .ok_or_else(|| DegradeError::Io(format!("snapshot '{}' does not exist", path.display())))?;
+    let text = String::from_utf8(bytes).map_err(|err| DegradeError::Decode(err.to_string()))?;
     serde_json::from_str(&text).map_err(|err| DegradeError::Decode(err.to_string()))
 }
 

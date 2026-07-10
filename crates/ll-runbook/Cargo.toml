@@ -8,6 +8,7 @@ description = "LoomLattice Habitat: ll-runbook (build phase P5) — TOML runbook
 publish = false
 
 [dependencies]
+rustix = { version = "0.38", features = ["fs"] }
 # ll-runbook boundary (P5 T5.2 build contract): std + serde/serde_json/toml
 # + intra-workspace crates ONLY — no new external dependency. ll-core
 # supplies the composed lattice.receipt.v1 ReceiptChain/LatticeReceipt (P5

@@ -20,8 +20,10 @@
 //! file persistence — unlike `ll-core` (no IO at all), this crate is exactly
 //! where the lattice's durable memory-capsule storage belongs.
 
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
+use rustix::fs::{flock, openat, FlockOperation, Mode, OFlags};
 use thiserror::Error;
 
 use crate::capsule::{Capsule, CapsuleError};
@@ -110,6 +112,26 @@ pub enum StoreError {
         /// empty).
         expected: String,
         /// The `prev_hash` actually found on the offered capsule.
+        found: String,
+    },
+    /// The on-disk store advanced (or was replaced) after this handle
+    /// loaded it: another writer admitted a capsule concurrently, or the
+    /// file was swapped out-of-band. Surfaced as an honest error instead of
+    /// blind-replacing the file with this handle's stale snapshot (which
+    /// would silently drop the other writer's capsule while both callers
+    /// report success). Re-open the store and re-chain the new capsule onto
+    /// the fresh tip.
+    #[error(
+        "capsule store '{path}' was modified concurrently: on-disk tip '{found}' no longer matches this handle's tip '{expected}'"
+    )]
+    ConcurrentModification {
+        /// The store file path.
+        path: String,
+        /// The tip `content_hash` this handle loaded (or
+        /// [`ll_core::genesis_hash`] for an empty handle).
+        expected: String,
+        /// The tip `content_hash` actually on disk now (or
+        /// [`ll_core::genesis_hash`] if the file is now empty/missing).
         found: String,
     },
     /// The store file (or one of its ancestor directories) exists as a
@@ -322,16 +344,42 @@ impl CapsuleStore {
     }
 
     /// Admits `capsule` into this store: checks it structurally validates
-    /// and chains onto the current tip, appends it, persists the store to
-    /// disk, and re-verifies the full chain.
+    /// and chains onto the current tip, takes the store's exclusive
+    /// advisory write lock, re-checks the tip against what is actually on
+    /// disk, appends it, persists the store to disk, and re-verifies the
+    /// full chain.
+    ///
+    /// # Concurrency (the lost-update guard)
+    ///
+    /// Two handles opened on the same path each hold their own in-memory
+    /// snapshot; without a guard, both could admit "successfully" and the
+    /// second persist would silently replace the first's capsule while both
+    /// callers report success. Admission therefore (a) serializes writers
+    /// on an exclusive advisory `flock` over a sibling `<store>.lock` file
+    /// (released automatically when this call returns — the kernel drops it
+    /// with the descriptor even on panic or process death), and (b) under
+    /// that lock re-reads the on-disk tip and refuses with an honest
+    /// [`StoreError::ConcurrentModification`] if it no longer matches this
+    /// handle's tip. The lock file itself carries no data and is left in
+    /// place between calls.
+    ///
+    /// # Failure atomicity
+    ///
+    /// A failed persist must not leave this handle dirty: without rollback,
+    /// a capsule whose `admit` returned `Err` would silently become the
+    /// in-memory tip and turn durable on the NEXT successful admit. Every
+    /// error path below therefore restores `self.capsules` to its
+    /// pre-admission state before returning.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::InvalidCapsule`] if `capsule` fails
     /// [`Capsule::validate`], [`StoreError::ChainMismatch`] if `capsule`'s
-    /// `prev_hash` does not equal [`Self::expected_next_prev_hash`], or
-    /// [`StoreError::Write`]/[`StoreError::Tamper`] if persisting or
-    /// re-verifying afterwards fails.
+    /// `prev_hash` does not equal [`Self::expected_next_prev_hash`],
+    /// [`StoreError::ConcurrentModification`] if the on-disk store no
+    /// longer matches this handle's loaded tip, or
+    /// [`StoreError::Write`]/[`StoreError::Tamper`] if locking, persisting,
+    /// or re-verifying afterwards fails.
     pub fn admit(&mut self, capsule: Capsule) -> Result<(), StoreError> {
         let index = self.capsules.len();
         capsule
@@ -344,10 +392,69 @@ impl CapsuleStore {
                 found: capsule.prev_hash.clone(),
             });
         }
+        // Held (RAII) until this function returns: closing the descriptor
+        // releases the flock, so every return path below unlocks.
+        let _write_lock = self.acquire_write_lock()?;
+        let disk_tip = Self::read_existing(&self.path)?
+            .and_then(|on_disk| on_disk.last().map(|tip| tip.content_hash.clone()))
+            .unwrap_or_else(ll_core::genesis_hash);
+        if disk_tip != expected {
+            return Err(StoreError::ConcurrentModification {
+                path: self.path.display().to_string(),
+                expected,
+                found: disk_tip,
+            });
+        }
         self.capsules.push(capsule);
-        self.persist()?;
-        self.verify_chain()?;
+        if let Err(err) = self.persist() {
+            self.capsules.truncate(index);
+            return Err(err);
+        }
+        if let Err(tamper) = self.verify_chain() {
+            // Unreachable in practice (validate + the tip checks above
+            // guarantee the appended chain re-verifies), but if it ever
+            // fires: roll back memory AND restore the prior durable state,
+            // so the rejected capsule can never be laundered by a later
+            // successful admit.
+            self.capsules.truncate(index);
+            self.persist()?;
+            return Err(tamper.into());
+        }
         Ok(())
+    }
+
+    /// Opens (creating if missing) the sibling `<store-file>.lock` file in
+    /// the store's parent directory and takes a blocking exclusive advisory
+    /// `flock` on it, returning the locked descriptor. Dropping the
+    /// returned [`OwnedFd`] releases the lock. The lock file is opened
+    /// fd-relative to the pinned parent directory with `O_NOFOLLOW`
+    /// (a symlink squatting on the lock name is refused, matching
+    /// `crate::fdio`'s posture), and is never deleted — a stale empty
+    /// `.lock` file is harmless, while unlink-on-release would race fresh
+    /// lockers onto a dead inode.
+    fn acquire_write_lock(&self) -> Result<OwnedFd, StoreError> {
+        let parent = fdio::parent_dir_or_cwd(&self.path);
+        let Some(filename) = self.path.file_name().and_then(|name| name.to_str()) else {
+            return Err(StoreError::Write {
+                path: self.path.display().to_string(),
+                reason: "store path has no valid UTF-8 file name".to_string(),
+            });
+        };
+        let dir_fd = fdio::open_dir_chain(&parent, false).map_err(store_write_error)?;
+        let lock_name = format!("{filename}.lock");
+        let lock_display = || parent.join(&lock_name).display().to_string();
+        let oflags = OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let lock_fd = openat(&dir_fd, lock_name.as_str(), oflags, Mode::from(0o600)).map_err(|errno| {
+            StoreError::Write {
+                path: lock_display(),
+                reason: format!("failed to open store lock file: {errno}"),
+            }
+        })?;
+        flock(&lock_fd, FlockOperation::LockExclusive).map_err(|errno| StoreError::Write {
+            path: lock_display(),
+            reason: format!("failed to lock store lock file: {errno}"),
+        })?;
+        Ok(lock_fd)
     }
 
     /// Verifies this store's in-memory chain from genesis: every capsule's
@@ -1423,5 +1530,125 @@ mod tests {
         let _ = std::fs::remove_file(&parent);
         let _ = std::fs::remove_dir_all(&moved_original);
         cleanup(&outside);
+    }
+
+    // ---- admit(): failed persist must not leave the handle dirty ---------
+
+    #[test]
+    fn admit_rolls_back_the_in_memory_tip_when_persist_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = unique_test_path("admit-persist-fail-rollback");
+        let parent = path.parent().expect("has parent").to_path_buf();
+        let mut store = CapsuleStore::open(&path).expect("opens");
+        let first = Capsule::genesis(json!({"seq": 1})).expect("valid");
+        let first_hash = first.content_hash.clone();
+        store.admit(first).expect("admits while the directory is writable");
+
+        // Make the parent directory non-writable: the advisory lock file
+        // already exists (created by the successful admit above) and the
+        // store file stays readable, so admission proceeds all the way to
+        // `persist`, whose O_EXCL temp-file creation then fails EACCES.
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o500)).expect("chmods parent read-only");
+        let second = Capsule::chained(json!({"seq": 2}), first_hash.clone()).expect("valid");
+        let outcome = store.admit(second);
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).expect("restores parent perms");
+        assert!(matches!(outcome, Err(StoreError::Write { .. })), "persist failure must surface: {outcome:?}");
+
+        // The rejected capsule must NOT have become the in-memory tip: a
+        // dirty handle would durably launder it on the next success.
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.expected_next_prev_hash(), first_hash);
+
+        // With the filesystem healthy again, the same logical capsule
+        // chains cleanly onto the REAL tip and round-trips to disk.
+        let retried = Capsule::chained(json!({"seq": 2}), first_hash).expect("valid");
+        store.admit(retried).expect("admits after the transient failure clears");
+        let reopened = CapsuleStore::open(&path).expect("re-opens");
+        assert_eq!(reopened.len(), 2);
+        cleanup(&path);
+    }
+
+    // ---- admit(): concurrent-writer lost-update guard ---------------------
+
+    #[test]
+    fn admit_refuses_when_another_handle_advanced_the_store_on_disk() {
+        let path = unique_test_path("admit-concurrent-tip");
+        let mut writer_a = CapsuleStore::open(&path).expect("opens A");
+        let mut writer_b = CapsuleStore::open(&path).expect("opens B");
+
+        let from_a = Capsule::genesis(json!({"writer": "a"})).expect("valid");
+        let a_hash = from_a.content_hash.clone();
+        writer_a.admit(from_a).expect("A admits first");
+
+        // B still believes the tip is genesis; its capsule chains onto B's
+        // own in-memory view, so every pre-lock check passes -- only the
+        // on-disk tip re-read under the lock can catch the conflict.
+        let from_b = Capsule::genesis(json!({"writer": "b"})).expect("valid");
+        let outcome = writer_b.admit(from_b);
+        assert!(
+            matches!(outcome, Err(StoreError::ConcurrentModification { .. })),
+            "the stale handle's admit must refuse honestly, not silently drop A's capsule: {outcome:?}"
+        );
+
+        // A's capsule survived on disk, and B was left clean (no dirty tip).
+        assert_eq!(writer_b.len(), 0);
+        let reopened = CapsuleStore::open(&path).expect("re-opens");
+        assert_eq!(reopened.len(), 1);
+        assert_eq!(reopened.expected_next_prev_hash(), a_hash);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_reopened_handle_recovers_after_a_concurrent_modification_refusal() {
+        let path = unique_test_path("admit-concurrent-recover");
+        let mut writer_a = CapsuleStore::open(&path).expect("opens A");
+        let mut writer_b = CapsuleStore::open(&path).expect("opens B");
+        writer_a
+            .admit(Capsule::genesis(json!({"writer": "a"})).expect("valid"))
+            .expect("A admits");
+        let stale = writer_b.admit(Capsule::genesis(json!({"writer": "b"})).expect("valid"));
+        assert!(stale.is_err());
+
+        // The documented recovery path: re-open, re-chain onto the fresh tip.
+        let mut writer_b = CapsuleStore::open(&path).expect("re-opens B");
+        let tip = writer_b.expected_next_prev_hash();
+        writer_b
+            .admit(Capsule::chained(json!({"writer": "b"}), tip).expect("valid"))
+            .expect("B admits after re-opening");
+        assert_eq!(CapsuleStore::open(&path).expect("re-opens").len(), 2);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn admit_leaves_the_sibling_lock_file_in_place() {
+        let path = unique_test_path("admit-lock-file");
+        let mut store = CapsuleStore::open(&path).expect("opens");
+        store.admit(Capsule::genesis(json!(1)).expect("valid")).expect("admits");
+        let lock_path = path.parent().expect("has parent").join("capsules.json.lock");
+        assert!(lock_path.exists(), "the advisory lock file persists between admits");
+        assert_eq!(
+            std::fs::metadata(&lock_path).expect("stats lock file").len(),
+            0,
+            "the lock file carries no data"
+        );
+        cleanup(&path);
+    }
+
+    #[test]
+    fn admit_refuses_a_symlink_squatting_on_the_lock_name() {
+        let path = unique_test_path("admit-lock-symlink");
+        let mut store = CapsuleStore::open(&path).expect("opens");
+        let parent = path.parent().expect("has parent");
+        let victim = parent.join("victim");
+        std::fs::write(&victim, b"").expect("creates victim file");
+        std::os::unix::fs::symlink(&victim, parent.join("capsules.json.lock")).expect("plants symlink at the lock name");
+        let outcome = store.admit(Capsule::genesis(json!(1)).expect("valid"));
+        assert!(
+            matches!(outcome, Err(StoreError::Write { .. })),
+            "O_NOFOLLOW must refuse the symlinked lock file: {outcome:?}"
+        );
+        assert_eq!(store.len(), 0, "the refused admit must leave the handle clean");
+        cleanup(&path);
     }
 }

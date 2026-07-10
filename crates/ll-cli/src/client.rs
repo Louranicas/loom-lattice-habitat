@@ -16,6 +16,7 @@ use core::fmt;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use ll_protocol::{Envelope, MessageId, Response};
 use serde_json::Value;
@@ -25,11 +26,18 @@ use serde_json::Value;
 /// crate does not import that constant instead of restating it).
 pub const SOCKET_FILE_NAME: &str = "lattice.sock";
 
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const IO_DEADLINE_SECS: u64 = 65;
+
 /// A client-side connection, request, or framing failure.
 #[derive(Debug)]
 pub enum ClientError {
     /// `XDG_RUNTIME_DIR` was unset/empty; refusing to guess a socket path.
     NoRuntimeDir,
+    /// `XDG_RUNTIME_DIR` was present but was not an absolute,
+    /// traversal-free path.
+    UnsafeRuntimeDir(PathBuf),
     /// `UnixStream::connect` failed.
     Connect(String),
     /// Cloning the stream (to hold independent read/write halves) failed.
@@ -44,6 +52,27 @@ pub enum ClientError {
     UnexpectedEof,
     /// The response line was not well-formed `ll-protocol` JSON.
     Deserialize(String),
+    /// A request or response exceeded the control protocol's frame bound.
+    FrameTooLarge {
+        /// Whether the rejected frame was a request or response.
+        direction: &'static str,
+        /// The applicable byte limit.
+        max: usize,
+    },
+    /// The response did not correlate to the request just sent.
+    ResponseIdMismatch {
+        /// The request id assigned by this client.
+        expected: MessageId,
+        /// The id returned by the peer.
+        actual: MessageId,
+    },
+    /// The connected server is not owned by this process's uid.
+    PeerUidMismatch {
+        /// This client's process uid.
+        expected: u32,
+        /// The server uid reported by `SO_PEERCRED`.
+        actual: u32,
+    },
 }
 
 impl fmt::Display for ClientError {
@@ -52,6 +81,11 @@ impl fmt::Display for ClientError {
             ClientError::NoRuntimeDir => write!(
                 f,
                 "XDG_RUNTIME_DIR is unset/empty; refusing to guess a socket path"
+            ),
+            ClientError::UnsafeRuntimeDir(path) => write!(
+                f,
+                "XDG_RUNTIME_DIR '{}' is not an absolute, traversal-free path",
+                path.display()
             ),
             ClientError::Connect(reason) => write!(f, "failed to connect to lattice.sock: {reason}"),
             ClientError::Clone(reason) => write!(f, "failed to clone the socket stream: {reason}"),
@@ -62,6 +96,15 @@ impl fmt::Display for ClientError {
                 write!(f, "the daemon closed the connection before sending a response")
             }
             ClientError::Deserialize(reason) => write!(f, "malformed response from daemon: {reason}"),
+            ClientError::FrameTooLarge { direction, max } => {
+                write!(f, "{direction} frame exceeds the {max}-byte limit")
+            }
+            ClientError::ResponseIdMismatch { expected, actual } => {
+                write!(f, "response id {actual} does not match request id {expected}")
+            }
+            ClientError::PeerUidMismatch { expected, actual } => {
+                write!(f, "socket server uid {actual} does not match client uid {expected}")
+            }
         }
     }
 }
@@ -79,9 +122,24 @@ impl std::error::Error for ClientError {}
 /// empty, or whitespace-only.
 pub fn default_socket_path() -> Result<PathBuf, ClientError> {
     match std::env::var("XDG_RUNTIME_DIR") {
-        Ok(dir) if !dir.trim().is_empty() => Ok(Path::new(&dir).join(SOCKET_FILE_NAME)),
+        Ok(dir) => socket_path_from_runtime_dir(&dir),
         _ => Err(ClientError::NoRuntimeDir),
     }
+}
+
+fn socket_path_from_runtime_dir(dir: &str) -> Result<PathBuf, ClientError> {
+    if dir.trim().is_empty() {
+        return Err(ClientError::NoRuntimeDir);
+    }
+    let path = PathBuf::from(dir);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(ClientError::UnsafeRuntimeDir(path));
+    }
+    Ok(path.join(SOCKET_FILE_NAME))
 }
 
 /// A connected client speaking `ll-protocol` v1 over a `lattice.sock` UDS
@@ -103,6 +161,10 @@ impl LatticeClient {
     /// independent read/write halves.
     pub fn connect(path: &Path) -> Result<Self, ClientError> {
         let writer = UnixStream::connect(path).map_err(|err| ClientError::Connect(err.to_string()))?;
+        verify_peer_uid(&writer)?;
+        let deadline = Some(Duration::from_secs(IO_DEADLINE_SECS));
+        writer.set_read_timeout(deadline).map_err(|err| ClientError::Connect(err.to_string()))?;
+        writer.set_write_timeout(deadline).map_err(|err| ClientError::Connect(err.to_string()))?;
         let read_half = writer.try_clone().map_err(|err| ClientError::Clone(err.to_string()))?;
         Ok(Self {
             writer,
@@ -133,19 +195,27 @@ impl LatticeClient {
             Envelope::new(MessageId::Number(id), method, params).map_err(|err| ClientError::InvalidMethod(err.to_string()))?;
         let mut line = serde_json::to_string(&envelope).map_err(|err| ClientError::Write(err.to_string()))?;
         line.push('\n');
+        if line.len() >= MAX_REQUEST_BYTES {
+            return Err(ClientError::FrameTooLarge {
+                direction: "request",
+                max: MAX_REQUEST_BYTES,
+            });
+        }
         self.writer
             .write_all(line.as_bytes())
             .map_err(|err| ClientError::Write(err.to_string()))?;
 
-        let mut response_line = String::new();
-        let bytes_read = self
-            .reader
-            .read_line(&mut response_line)
-            .map_err(|err| ClientError::Read(err.to_string()))?;
-        if bytes_read == 0 {
-            return Err(ClientError::UnexpectedEof);
+        let response_line = read_bounded_line(&mut self.reader, MAX_RESPONSE_BYTES)?;
+        let response: Response = serde_json::from_str(response_line.trim())
+            .map_err(|err| ClientError::Deserialize(err.to_string()))?;
+        let expected = MessageId::Number(id);
+        if response.id != expected {
+            return Err(ClientError::ResponseIdMismatch {
+                expected,
+                actual: response.id,
+            });
         }
-        serde_json::from_str(response_line.trim()).map_err(|err| ClientError::Deserialize(err.to_string()))
+        Ok(response)
     }
 
     /// Returns the `id` the next [`LatticeClient::call`] will assign.
@@ -158,6 +228,57 @@ impl LatticeClient {
     }
 }
 
+fn read_bounded_line(reader: &mut impl BufRead, max: usize) -> Result<String, ClientError> {
+    let mut line = Vec::new();
+    loop {
+        let buf = reader.fill_buf().map_err(|err| ClientError::Read(err.to_string()))?;
+        if buf.is_empty() {
+            return Err(ClientError::UnexpectedEof);
+        }
+        if let Some(newline_at) = buf.iter().position(|byte| *byte == b'\n') {
+            if line.len().saturating_add(newline_at) >= max {
+                return Err(ClientError::FrameTooLarge {
+                    direction: "response",
+                    max,
+                });
+            }
+            line.extend_from_slice(&buf[..newline_at]);
+            reader.consume(newline_at + 1);
+            return String::from_utf8(line).map_err(|err| ClientError::Deserialize(err.to_string()));
+        }
+        if line.len().saturating_add(buf.len()) >= max {
+            return Err(ClientError::FrameTooLarge {
+                direction: "response",
+                max,
+            });
+        }
+        line.extend_from_slice(buf);
+        let consumed = buf.len();
+        reader.consume(consumed);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn verify_peer_uid(stream: &UnixStream) -> Result<(), ClientError> {
+    let expected = rustix::process::getuid();
+    let actual = rustix::net::sockopt::get_socket_peercred(stream)
+        .map_err(|err| ClientError::Connect(format!("failed to read socket peer credentials: {err}")))?
+        .uid;
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(ClientError::PeerUidMismatch {
+            expected: expected.as_raw(),
+            actual: actual.as_raw(),
+        })
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn verify_peer_uid(_stream: &UnixStream) -> Result<(), ClientError> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::net::UnixListener;
@@ -168,7 +289,7 @@ mod tests {
     use ll_protocol::{ProtocolError, Response};
     use serde_json::json;
 
-    use super::{default_socket_path, ClientError, LatticeClient, SOCKET_FILE_NAME};
+    use super::{default_socket_path, socket_path_from_runtime_dir, ClientError, LatticeClient, SOCKET_FILE_NAME};
 
     static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -224,6 +345,16 @@ mod tests {
         match previous {
             Some(value) => std::env::set_var("XDG_RUNTIME_DIR", value),
             None => std::env::remove_var("XDG_RUNTIME_DIR"),
+        }
+    }
+
+    #[test]
+    fn runtime_socket_path_refuses_relative_and_parent_traversal_values() {
+        for raw in ["relative/runtime", "/run/user/1000/../1000"] {
+            assert!(matches!(
+                socket_path_from_runtime_dir(raw),
+                Err(ClientError::UnsafeRuntimeDir(_))
+            ));
         }
     }
 
@@ -372,6 +503,73 @@ mod tests {
     }
 
     #[test]
+    fn call_rejects_a_response_with_the_wrong_correlation_id() {
+        let dir = unique_test_dir();
+        let path = dir.join(SOCKET_FILE_NAME);
+        let listener = UnixListener::bind(&path).expect("binds");
+        thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            let (mut stream, _addr) = listener.accept().expect("accept");
+            let mut request = String::new();
+            BufReader::new(stream.try_clone().expect("clone"))
+                .read_line(&mut request)
+                .expect("read request");
+            let response = Response::success(ll_protocol::MessageId::Number(99), json!(null));
+            let mut line = serde_json::to_vec(&response).expect("serialize response");
+            line.push(b'\n');
+            stream.write_all(&line).expect("write response");
+        });
+        let mut client = LatticeClient::connect(&path).expect("connects");
+        let error = client.call("ping", json!(null)).expect_err("mismatched id must fail");
+        assert!(matches!(error, ClientError::ResponseIdMismatch { .. }));
+    }
+
+    #[test]
+    fn call_rejects_an_oversized_response_frame() {
+        let dir = unique_test_dir();
+        let path = dir.join(SOCKET_FILE_NAME);
+        let listener = UnixListener::bind(&path).expect("binds");
+        thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            let (mut stream, _addr) = listener.accept().expect("accept");
+            let mut request = String::new();
+            BufReader::new(stream.try_clone().expect("clone"))
+                .read_line(&mut request)
+                .expect("read request");
+            let mut response = vec![b'x'; super::MAX_RESPONSE_BYTES];
+            response.push(b'\n');
+            stream.write_all(&response).expect("write oversized response");
+        });
+        let mut client = LatticeClient::connect(&path).expect("connects");
+        let error = client.call("ping", json!(null)).expect_err("oversized response must fail");
+        assert!(matches!(
+            error,
+            ClientError::FrameTooLarge {
+                direction: "response",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn call_rejects_an_oversized_request_before_writing_it() {
+        let dir = unique_test_dir();
+        let path = dir.join(SOCKET_FILE_NAME);
+        let _listener = UnixListener::bind(&path).expect("binds");
+        let mut client = LatticeClient::connect(&path).expect("connects");
+        let error = client
+            .call("ping", json!("x".repeat(super::MAX_REQUEST_BYTES)))
+            .expect_err("oversized request must fail");
+        assert!(matches!(
+            error,
+            ClientError::FrameTooLarge {
+                direction: "request",
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn multiple_sequential_calls_on_one_connection_each_get_their_own_response() {
         let dir = unique_test_dir();
         let path = dir.join(SOCKET_FILE_NAME);
@@ -395,6 +593,7 @@ mod tests {
     fn client_error_display_messages_are_stable_and_non_empty() {
         let variants: Vec<ClientError> = vec![
             ClientError::NoRuntimeDir,
+            ClientError::UnsafeRuntimeDir(PathBuf::from("relative")),
             ClientError::Connect("x".to_string()),
             ClientError::Clone("x".to_string()),
             ClientError::InvalidMethod("x".to_string()),

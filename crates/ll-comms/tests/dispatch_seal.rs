@@ -10,7 +10,7 @@ use std::thread;
 
 use ll_agent::adversarial::corpus::corpus;
 use ll_agent::authority::actuation::actuation_send_permitted;
-use ll_agent::authority::precedence::{is_send_permitted, resolve, AuthoritySource, Decision};
+use ll_agent::authority::precedence::{resolve, AuthoritySource, Decision, HookEvent};
 use ll_agent::manifests::engine::evaluate;
 use ll_agent::manifests::rules::DetectionManifest;
 use ll_agent::manifests::snapshot::AgentState;
@@ -36,10 +36,12 @@ impl ReadbackSink for AlwaysSeals {
 /// resolve` itself would: `send_permitted` always derived from
 /// `is_send_permitted`, never hand-picked.
 fn decision(state: AgentState, source: AuthoritySource) -> Decision {
-    Decision {
-        state,
-        source,
-        send_permitted: is_send_permitted(state, source),
+    match source {
+        AuthoritySource::Hook => {
+            let hook = HookEvent::new(state, 10, "test-hook");
+            resolve(Some(&hook), Some(10), 0, AgentState::Unknown)
+        }
+        AuthoritySource::Manifest => resolve(None, Some(10), 0, state),
     }
 }
 

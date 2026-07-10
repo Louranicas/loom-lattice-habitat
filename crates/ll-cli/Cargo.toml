@@ -18,7 +18,7 @@ thiserror = "2.0.18"
 # safe rustix syscall wrappers (openat/mkdirat/renameat/unlinkat/statat),
 # never a re-resolved path string -- see that module's `open_keymap_dir`
 # doc. Version pinned to match the already-locked transitive 0.38.44.
-rustix = { version = "0.38", features = ["fs"] }
+rustix = { version = "0.38", features = ["fs", "net", "process"] }
 # T2.3 Socket API v1 client (client.rs/output.rs/cmd/*): ll-cli speaks the
 # ll-protocol v1 wire shapes directly over its own UDS framing rather than
 # depending on ll-daemon's dispatch table (keeps that surface out of this

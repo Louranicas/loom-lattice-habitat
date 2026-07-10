@@ -220,6 +220,7 @@ json_reasons=()
 # classified `live_cross_family_sho_detail` value, if the receipt carries
 # one — empty string when absent.
 json_provenance_detail=""
+json_tree_digest_status="unchecked"
 degraded=0
 degraded_reason=""
 
@@ -319,7 +320,7 @@ else
       # decide this), so it cannot itself become a new way for detail
       # CONTENT to influence the verdict.
       multiplicity_refused=0
-      for sho_kind in live_cross_family_sho live_cross_family_sho_source live_cross_family_sho_sha256 live_cross_family_sho_detail; do
+      for sho_kind in live_cross_family_sho live_cross_family_sho_source live_cross_family_sho_sha256 live_cross_family_sho_detail reviewed_tree_sha256; do
         sho_kind_count="$(ll_json_evidence_count "$receipt_file" "$sho_kind")"
         if [ "$sho_kind_count" -gt 1 ]; then
           ll_log "security-gate" "SealRefused (b.3) GATE-LL-9 receipt — evidence kind '$sho_kind' has $sho_kind_count entries, expected exactly 1 (multiplicity bypass refused, Finding 1)"
@@ -328,6 +329,35 @@ else
           multiplicity_refused=1
         fi
       done
+
+      reviewed_tree_sha256="$(ll_json_evidence_single_value "$receipt_file" "reviewed_tree_sha256")"
+      if [ -z "$reviewed_tree_sha256" ]; then
+        ll_log "security-gate" "SealRefused (b.2.tree) GATE-LL-9 receipt — no reviewed_tree_sha256 evidence binds this verdict to the reviewed source tree"
+        json_reasons+=("no reviewed_tree_sha256 evidence entry")
+        json_tree_digest_status="missing"
+        refuse=1
+      elif ! printf '%s' "$reviewed_tree_sha256" | grep -qE '^[0-9a-f]{64}$'; then
+        ll_log "security-gate" "SealRefused (b.2.tree) GATE-LL-9 receipt — reviewed_tree_sha256 is not 64 lowercase hex characters"
+        json_reasons+=("reviewed_tree_sha256 is malformed")
+        json_tree_digest_status="malformed"
+        refuse=1
+      elif ! ll_have_cmd python3 || [ ! -f "$ROOT_DIR/scripts/security_tree_digest.py" ]; then
+        ll_log "security-gate" "SealRefused (b.2.tree) — security tree digest helper is unavailable"
+        json_reasons+=("security tree digest helper unavailable")
+        json_tree_digest_status="unavailable"
+        refuse=1
+      else
+        current_tree_sha256="$(python3 "$ROOT_DIR/scripts/security_tree_digest.py" "$ROOT_DIR" 2>/dev/null)"
+        if [ -n "$current_tree_sha256" ] && [ "$current_tree_sha256" = "$reviewed_tree_sha256" ]; then
+          ll_log "security-gate" "PASS (b.2.tree) receipt is bound to the current security-relevant source tree ($current_tree_sha256)"
+          json_tree_digest_status="match"
+        else
+          ll_log "security-gate" "SealRefused (b.2.tree) — reviewed tree digest does not match the current source tree"
+          json_reasons+=("reviewed_tree_sha256 does not match current security tree")
+          json_tree_digest_status="mismatch"
+          refuse=1
+        fi
+      fi
 
       # STRUCTURAL provenance — classification happens FIRST and EXACTLY
       # ONCE (`classify_sho_provenance`, `scripts/gate-common.sh`), before
@@ -629,8 +659,9 @@ if [ "$json" -eq 1 ]; then
   if [ -z "$provenance_detail_json" ]; then
     provenance_detail_json='""'
   fi
-  printf '{"seat_status":"%s","seat_path":"%s","receipt_status":"%s","receipt_path":"%s","refused":%s,"degraded":%s,"degraded_reason":%s,"reasons":%s,"provenance_detail":%s}\n' \
+  printf '{"seat_status":"%s","seat_path":"%s","receipt_status":"%s","receipt_path":"%s","tree_digest_status":"%s","refused":%s,"degraded":%s,"degraded_reason":%s,"reasons":%s,"provenance_detail":%s}\n' \
     "$json_seat_status" "$json_seat_path" "$json_receipt_status" "$json_receipt_path" \
+    "$json_tree_digest_status" \
     "$([ "$refuse" -eq 1 ] && echo true || echo false)" \
     "$([ "$degraded" -eq 1 ] && echo true || echo false)" \
     "$degraded_reason_json" "$reasons_json" "$provenance_detail_json"

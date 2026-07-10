@@ -91,7 +91,7 @@ use ll_core::ReceiptChain;
 use ll_loom::capsule_decay::{evaluate_ttl, re_audit, ReAuditOutcome};
 use ll_loom::metabolize::MetabolizeDoor;
 use ll_memory::capsule::CapsuleAuthority;
-use ll_memory::store::CapsuleStore;
+use ll_memory::store::{ensure_dir_no_symlink, CapsuleStore};
 use ll_memory::Capsule;
 use serde_json::{json, Value};
 
@@ -193,10 +193,22 @@ fn run_with(store_path: &Path, json: bool, re_audit_flag: bool, dry_run: bool) -
 /// file) if this is the first use — the identical helper
 /// `cmd::memory`/`cmd::graph` each independently establish for this same
 /// store.
+///
+/// # Security (LLBUG-003: fd-relative parent-dir creation)
+///
+/// The parent directory is created via
+/// [`ll_memory::store::ensure_dir_no_symlink`] — the fd-relative,
+/// symlink-refusing counterpart of a bare `fs::create_dir_all`. This closes
+/// the P7 SHO MED residual its two CLI-wired siblings (`cmd::memory`,
+/// `cmd::graph`) already hardened but which this door re-instantiated: a
+/// plain `create_dir_all` on this caller-influenceable store path would
+/// `mkdir` *through* a hostile symlinked ancestor rather than refusing it,
+/// redirecting the side-effect-only mkdir onto an attacker-chosen location
+/// before [`CapsuleStore::open`]'s own hardened read/write ever runs.
 fn open_store(store_path: &Path) -> Result<CapsuleStore, ExitCode> {
     if let Some(parent) = store_path.parent() {
         if !parent.as_os_str().is_empty() {
-            if let Err(err) = std::fs::create_dir_all(parent) {
+            if let Err(err) = ensure_dir_no_symlink(parent) {
                 eprintln!(
                     "{}",
                     error_with_hint(
@@ -701,6 +713,38 @@ mod tests {
         assert!(open_store(&path).is_ok());
         assert!(open_store(&path).is_ok());
         cleanup(&path);
+    }
+
+    // ---- open_store: LLBUG-003 (symlinked-ancestor FS-TOCTOU, P7 scar re-instance)
+    // (`open_store` previously called plain `std::fs::create_dir_all(parent)`
+    // on this caller-influenceable path BEFORE reaching `CapsuleStore::open`
+    // -- a hostile symlinked ancestor could redirect that mkdir itself onto
+    // an attacker-chosen location, the exact residual its `cmd::memory`/
+    // `cmd::graph` siblings had already hardened. Now it routes through
+    // `ll_memory::store::ensure_dir_no_symlink`, which refuses rather than
+    // creates through a symlinked component.)
+
+    #[test]
+    fn open_store_refuses_a_symlinked_ancestor_directory_and_never_mkdirs_through_it() {
+        let root = std::env::temp_dir().join(format!("ll-cli-cmd-metabolize-test-symlink-ancestor-{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("ll-cli-cmd-metabolize-test-symlink-ancestor-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&root).expect("create root");
+        std::fs::create_dir_all(&outside).expect("create outside");
+        let linked = root.join("linked");
+        std::os::unix::fs::symlink(&outside, &linked).expect("seed attacker ancestor symlink");
+        let store_path = linked.join("nested").join("capsules.json");
+
+        let result = open_store(&store_path);
+        assert!(result.is_err(), "must refuse rather than mkdir through the symlinked ancestor");
+        assert!(
+            !outside.join("nested").exists(),
+            "must never create a directory through the symlinked ancestor"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[test]

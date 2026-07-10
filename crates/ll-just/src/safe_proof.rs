@@ -64,6 +64,21 @@ use crate::dump::RecipeDump;
 /// `classify::all_informational_signal`'s own non-vacuous-on-empty-body law
 /// — an empty body carries no evidence of anything, safe or otherwise.
 pub(crate) fn body_is_structurally_safe(recipe: &RecipeDump) -> Result<(), String> {
+    // Fail-closed on any unresolvable interpolation (LLBUG-001): a body line
+    // carrying a `{{variable}}`/`just`-expression segment expands to a
+    // command this static proof cannot see, so it can never be *proven*
+    // safe. `literal_lines()` renders such a line as its literal fragments
+    // only (dropping the interpolation), which would otherwise let e.g.
+    // `RUN := "rm -rf ~/x"` / `warm: {{RUN}}` present an EMPTY line and slip
+    // through to `Class::Observe` auto-run with no admission gate. Treat a
+    // parameterized body as opaque -> Unknown, never auto-runnable.
+    if recipe.is_parameterized_body() {
+        return Err(
+            "body contains an unresolvable interpolation ({{...}}); the command it expands to \
+             cannot be statically proven safe (fail-closed)"
+                .to_string(),
+        );
+    }
     let lines = recipe.literal_lines();
     if lines.is_empty() {
         return Err("body is empty: no structural evidence of safety".to_string());
@@ -300,6 +315,19 @@ fn clause_is_read_only_grep_or_echo(clause: &str) -> bool {
     if clause.is_empty() || clause.starts_with('#') || BARE_CONTROL_CLAUSES.contains(&clause) {
         return true;
     }
+    // LLBUG-017 (dual-path bypass): a clause carrying a real filesystem
+    // write-redirection is NEVER informational, no matter how benign its head
+    // looks. The `exit`/`for`/`case` early-returns below (and the `echo`/`grep`
+    // clause at the tail) each waved `exit 0 > realfile` / `for x in y > realfile`
+    // through as pure display -- so `is_informational_line` returned true and
+    // `body_is_structurally_safe` SKIPPED the line entirely, never reaching the
+    // general-path redirect guard in `clause_is_safe`. Hoisting the check above
+    // every shape closes the second, weaker path this module explicitly forbids.
+    // Placed AFTER the comment early-return so a `>` inside a `# ... > file`
+    // comment is never mistaken for a redirection operator.
+    if has_unsafe_write_redirect(clause) {
+        return false;
+    }
     if clause.starts_with("exit") && (clause == "exit" || clause.as_bytes()[4] == b' ') {
         return true;
     }
@@ -480,6 +508,15 @@ fn clause_is_safe(clause: &str) -> Result<(), String> {
     let clause = clause.trim();
     if clause.is_empty() || BARE_CONTROL_CLAUSES.contains(&clause) {
         return Ok(());
+    }
+    // Scan for a real filesystem write-redirection BEFORE any scaffolding
+    // early-return (LLBUG-017): the `cd`/`set`/`exit`/`return`/`for`/`case`/
+    // `if`/`command -v` shapes below all returned Ok without ever consulting
+    // this, so `cd /var/tmp > ~/.bashrc` (a bash truncate riding a benign
+    // head) classified Observe and auto-ran. A `>`/`>>` to any target that
+    // is not an fd-dup or `/dev/null` fails the proof for EVERY clause shape.
+    if has_unsafe_write_redirect(clause) {
+        return Err("clause carries a write-redirection to a non-safe-sink target".to_string());
     }
     if clause.starts_with("exit") && (clause == "exit" || clause.as_bytes()[4] == b' ') {
         return Ok(());
@@ -1125,6 +1162,12 @@ fn is_curl_always_unsafe_output_flag(arg: &str) -> bool {
         "--trace-config",
         "--cookie-jar",
         "--etag-save",
+        // LLBUG-019: both write a local file (curl's diagnostics / a
+        // generated libcurl C source), truncating/creating an arbitrary
+        // target — neither is a method/body/config/`-o`/`-D` flag, so
+        // without this they slipped through `is_curl_safe` as GET/HEAD-safe.
+        "--stderr",
+        "--libcurl",
     ] {
         if lower == *prefix || lower.starts_with(&format!("{prefix}=")) {
             return true;
@@ -2204,5 +2247,82 @@ mod tests {
     #[test]
     fn json_tool_with_sort_keys_flag_and_single_positional_is_still_safe() {
         assert!(safe(&["python3 -m json.tool --sort-keys x.json"]));
+    }
+
+    // ---- LLBUG-001: unresolvable interpolation fails closed ----------------
+
+    /// Builds a recipe whose single body line is one interpolation segment
+    /// (`{{RUN}}`) — the exact `[[["variable","RUN"]]]` dump shape a
+    /// `RUN := "..."` / `recipe: {{RUN}}` justfile produces.
+    fn recipe_interpolation_only() -> RecipeDump {
+        let json = r#"{"recipes": {"x": {"name": "x", "body": [
+            [["variable", "RUN"]]
+        ]}}}"#;
+        JustDump::parse(json).expect("parses").recipe("x").expect("present").clone()
+    }
+
+    #[test]
+    fn interpolation_only_body_is_not_structurally_safe() {
+        // literal_lines() renders this line as an EMPTY string; without the
+        // parameterized-body guard the empty line was skipped and the recipe
+        // proved "safe" -> Class::Observe auto-run of whatever {{RUN}} held.
+        let recipe = recipe_interpolation_only();
+        assert!(recipe.is_parameterized_body());
+        assert!(body_is_structurally_safe(&recipe).is_err());
+    }
+
+    #[test]
+    fn interpolation_mixed_with_literal_still_fails_closed() {
+        // `echo {{RUN}}` — a safe-looking head with an unresolvable tail.
+        let json = r#"{"recipes": {"x": {"name": "x", "body": [
+            [["literal", "echo "], ["variable", "RUN"]]
+        ]}}}"#;
+        let recipe = JustDump::parse(json).expect("parses").recipe("x").expect("present").clone();
+        assert!(body_is_structurally_safe(&recipe).is_err());
+    }
+
+    // ---- LLBUG-017: scaffolding-clause write redirection ------------------
+
+    #[test]
+    fn cd_with_write_redirect_is_not_safe() {
+        assert!(!safe(&["cd /var/tmp > /home/user/.bashrc"]));
+    }
+
+    #[test]
+    fn set_flag_with_write_redirect_is_not_safe() {
+        assert!(!safe(&["set -x > /home/user/.bashrc"]));
+    }
+
+    #[test]
+    fn exit_with_write_redirect_is_not_safe() {
+        assert!(!safe(&["exit 0 > /home/user/target"]));
+    }
+
+    #[test]
+    fn cd_without_redirect_stays_safe() {
+        // The fix must not over-reject a bare scaffolding clause.
+        assert!(safe(&["cd /var/tmp", "@echo done"]));
+    }
+
+    #[test]
+    fn cd_redirect_to_dev_null_stays_safe() {
+        assert!(safe(&["cd /var/tmp > /dev/null", "@echo ok"]));
+    }
+
+    // ---- LLBUG-019: curl local-write diagnostic flags ----------------------
+
+    #[test]
+    fn curl_stderr_file_flag_is_not_safe() {
+        assert!(!safe(&["curl --stderr /home/user/.bashrc https://example.com"]));
+    }
+
+    #[test]
+    fn curl_libcurl_file_flag_is_not_safe() {
+        assert!(!safe(&["curl --libcurl /home/user/out.c https://example.com"]));
+    }
+
+    #[test]
+    fn plain_curl_get_stays_safe() {
+        assert!(safe(&["curl -s https://example.com"]));
     }
 }

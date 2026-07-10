@@ -30,6 +30,16 @@ pub enum BridgeUrlError {
     /// (e.g. `"http://"`, `"http://:8133"`).
     #[error("bridge url '{0}' has an empty host")]
     EmptyHost(String),
+    /// The URL contains whitespace, controls, credentials, query, fragment,
+    /// or an otherwise ambiguous authority.
+    #[error("bridge url '{0}' contains unsupported or ambiguous components")]
+    UnsupportedComponents(String),
+    /// Habitat bridges are local sidecars and may not target external hosts.
+    #[error("bridge url '{0}' is not loopback-only")]
+    NonLoopback(String),
+    /// An explicit port was zero or not a valid `u16`.
+    #[error("bridge url '{0}' has an invalid port")]
+    InvalidPort(String),
 }
 
 impl BridgeUrl {
@@ -46,14 +56,51 @@ impl BridgeUrl {
         if raw.trim().is_empty() {
             return Err(BridgeUrlError::Empty);
         }
+        if raw != raw.trim() || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+            return Err(BridgeUrlError::UnsupportedComponents(raw.to_string()));
+        }
         let after_scheme = raw
             .strip_prefix("https://")
             .or_else(|| raw.strip_prefix("http://"))
             .ok_or_else(|| BridgeUrlError::MissingScheme(raw.to_string()))?;
+        if after_scheme.contains(['?', '#', '@']) {
+            return Err(BridgeUrlError::UnsupportedComponents(raw.to_string()));
+        }
         let host_and_port = after_scheme.split('/').next().unwrap_or_default();
-        let hostname = host_and_port.split(':').next().unwrap_or_default();
+        let (hostname, port) = if let Some(bracketed) = host_and_port.strip_prefix('[') {
+            let Some(close) = bracketed.find(']') else {
+                return Err(BridgeUrlError::UnsupportedComponents(raw.to_string()));
+            };
+            let hostname = &bracketed[..close];
+            let suffix = &bracketed[close + 1..];
+            let port = if suffix.is_empty() {
+                None
+            } else {
+                Some(
+                    suffix
+                        .strip_prefix(':')
+                        .ok_or_else(|| BridgeUrlError::UnsupportedComponents(raw.to_string()))?,
+                )
+            };
+            (hostname, port)
+        } else {
+            if host_and_port.matches(':').count() > 1 {
+                return Err(BridgeUrlError::UnsupportedComponents(raw.to_string()));
+            }
+            host_and_port
+                .split_once(':')
+                .map_or((host_and_port, None), |(host, port)| (host, Some(port)))
+        };
         if hostname.is_empty() {
             return Err(BridgeUrlError::EmptyHost(raw.to_string()));
+        }
+        if !matches!(hostname, "localhost" | "127.0.0.1" | "::1") {
+            return Err(BridgeUrlError::NonLoopback(raw.to_string()));
+        }
+        if let Some(port) = port {
+            if port.parse::<u16>().ok().as_ref().is_none_or(|port| *port == 0) {
+                return Err(BridgeUrlError::InvalidPort(raw.to_string()));
+            }
         }
         Ok(Self(raw.to_string()))
     }
@@ -83,8 +130,8 @@ mod tests {
 
     #[test]
     fn parses_an_https_url() {
-        let url = BridgeUrl::parse("https://example.com").expect("valid");
-        assert_eq!(url.as_str(), "https://example.com");
+        let url = BridgeUrl::parse("https://localhost").expect("valid");
+        assert_eq!(url.as_str(), "https://localhost");
     }
 
     #[test]
@@ -143,6 +190,37 @@ mod tests {
     }
 
     #[test]
+    fn accepts_ipv4_and_ipv6_loopback_urls() {
+        assert!(BridgeUrl::parse("http://127.0.0.1:8133/health").is_ok());
+        assert!(BridgeUrl::parse("http://[::1]:8133/health").is_ok());
+    }
+
+    #[test]
+    fn rejects_external_hosts_credentials_queries_fragments_and_zero_ports() {
+        let cases = [
+            "http://example.com:8133",
+            "http://user@localhost:8133",
+            "http://localhost:8133?target=other",
+            "http://localhost:8133/#fragment",
+            "http://localhost:0",
+        ];
+        for raw in cases {
+            assert!(BridgeUrl::parse(raw).is_err(), "{raw} must be refused");
+        }
+    }
+
+    #[test]
+    fn rejects_whitespace_and_control_character_injection() {
+        for raw in [
+            " http://localhost:8133",
+            "http://localhost:8133 ",
+            "http://localhost:8133/health\r\nHost: example.com",
+        ] {
+            assert!(BridgeUrl::parse(raw).is_err(), "{raw:?} must be refused");
+        }
+    }
+
+    #[test]
     fn display_matches_as_str() {
         let url = BridgeUrl::parse("http://localhost:8092").expect("valid");
         assert_eq!(url.to_string(), "http://localhost:8092");
@@ -154,6 +232,9 @@ mod tests {
             BridgeUrlError::Empty,
             BridgeUrlError::MissingScheme("x".to_string()),
             BridgeUrlError::EmptyHost("http://".to_string()),
+            BridgeUrlError::UnsupportedComponents("http://localhost?q=x".to_string()),
+            BridgeUrlError::NonLoopback("http://example.com".to_string()),
+            BridgeUrlError::InvalidPort("http://localhost:0".to_string()),
         ];
         for variant in variants {
             assert!(!variant.to_string().is_empty());

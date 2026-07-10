@@ -88,6 +88,16 @@ const SECRET_PREFIXES: [&str; 5] = [
 const SENSITIVE_KEY_PARTS: [&str; 6] =
     ["key", "token", "secret", "password", "credential", "passwd"];
 
+/// Markers whose presence ANYWHERE in free text mean an absolute (or
+/// home-relative) filesystem path is embedded in it: every standard FHS
+/// root, plus `~/`. Deliberately exhaustive rather than a favorites list —
+/// a privacy filter that enumerates only the roots its author remembered
+/// waves the rest through (`OBS-DATA-004`; LLBUG-037).
+const EMBEDDED_PATH_MARKERS: [&str; 17] = [
+    "/home/", "/run/", "/etc/", "/mnt/", "/var/", "/usr/", "/opt/", "/tmp/", "/srv/", "/root/",
+    "/dev/", "/proc/", "/sys/", "/boot/", "/media/", "/nix/", "~/",
+];
+
 fn longest_hex_run(text: &str) -> usize {
     let mut best = 0usize;
     let mut run = 0usize;
@@ -118,8 +128,11 @@ pub fn field_text_ok(text: &str) -> Result<(), PrivacyViolation> {
     if text.starts_with('/') || text.starts_with("~/") {
         return Err(PrivacyViolation::LooksLikePath);
     }
-    // A path embedded later in the text (e.g. "failed at /home/x") leaks too.
-    if text.contains("/home/") || text.contains("/run/") || text.contains("/etc/") {
+    // A path embedded later in the text (e.g. "failed at /var/log/x") leaks
+    // too. The full FHS root set, not a favorites list — the S1009371 hunt
+    // found the previous three-entry list (/home,/run,/etc) waving through
+    // real paths under /mnt, /var, /usr, /opt and /tmp.
+    if EMBEDDED_PATH_MARKERS.iter().any(|marker| text.contains(marker)) {
         return Err(PrivacyViolation::LooksLikePath);
     }
     if SECRET_PREFIXES.iter().any(|p| text.contains(p)) {
@@ -307,6 +320,36 @@ mod tests {
     #[test]
     fn embedded_etc_path_refused() {
         assert_eq!(field_text_ok("read /etc/shadow denied"), Err(PrivacyViolation::LooksLikePath));
+    }
+    #[test]
+    fn embedded_paths_under_every_fhs_root_are_refused() {
+        // LLBUG-037: the previous three-entry list (/home,/run,/etc) waved
+        // real paths under the remaining roots straight into the sink.
+        for text in [
+            "mount lost at /mnt/storage-10tb/repos",
+            "wrote /var/log/lattice.log",
+            "loaded /usr/lib/libssl.so",
+            "installed under /opt/tool/bin",
+            "staged in /tmp/build-9f/x",
+            "served from /srv/www",
+            "found /root/.ssh present",
+            "device /dev/nvme0n1 busy",
+            "read /proc/self/environ",
+            "wrote /sys/class/net/eth0",
+            "grub at /boot/grub/grub.cfg",
+            "usb at /media/usb0/dump",
+            "store path /nix/store/abc",
+        ] {
+            assert_eq!(field_text_ok(text), Err(PrivacyViolation::LooksLikePath), "must refuse: {text}");
+        }
+    }
+    #[test]
+    fn embedded_tilde_path_is_refused_mid_text() {
+        assert_eq!(field_text_ok("backed up to ~/dump/x"), Err(PrivacyViolation::LooksLikePath));
+    }
+    #[test]
+    fn plain_prose_with_slashes_but_no_path_root_still_passes() {
+        assert_eq!(field_text_ok("ratio 3/4 and either/or stay fine"), Ok(()));
     }
     #[test]
     fn openai_style_key_refused() {

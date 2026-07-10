@@ -15,6 +15,7 @@ ll-core = { path = "../ll-core" }
 serde = { version = "1.0.228", default-features = false, features = ["derive", "std"] }
 toml = "0.8.23"
 thiserror = { version = "2.0.18", default-features = false }
+rustix = { version = "0.38", features = ["fs"] }
 # Content-hash: `ll_core::hashutil::sha256_hex` is crate-private (only
 # `ll_core::genesis_hash` is publicly re-exported from `ll-core`), so —
 # following the exact precedent `ll_memory::capsule` and

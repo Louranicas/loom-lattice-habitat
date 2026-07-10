@@ -23,8 +23,9 @@
 //! - [`indexer`] — [`indexer::index_dir`]: walks a directory of `*.toml`
 //!   runbooks and aggregates every file's parse outcome.
 //! - [`fsm`] — the `steps -> armed_pause -> steps` walk
-//!   ([`fsm::walk_default`]/[`fsm::walk_with_arming`]) and
-//!   [`fsm::ArmEvidence`], the typed, only-way-past-a-pause seam.
+//!   ([`fsm::walk_default`] plus an internal armed-evidence walk). Crossing
+//!   an armed pause is not part of this crate's public API until a verified
+//!   consent authority is wired to it.
 //! - [`gate_rb`] — the five ratified `GATE-RB-01..05` sub-gate checks
 //!   ([`gate_rb::evaluate_all`]/[`gate_rb::evaluate_static`]) and their
 //!   [`gate_rb::GateReport`] result type.
@@ -48,7 +49,8 @@
 /// The single error type for every fallible operation in this crate.
 pub mod error;
 /// The runbook FSM's `steps -> armed_pause -> steps` walk and
-/// [`fsm::ArmEvidence`].
+/// Public callers can only use [`fsm::walk_default`], which always halts at
+/// an armed step. The evidence-bearing continuation remains crate-private.
 pub mod fsm;
 /// One missing/blank required field found while parsing a runbook.
 pub mod findings;
@@ -66,7 +68,7 @@ pub mod schema;
 
 pub use error::RunbookError;
 pub use findings::MissingFieldFinding;
-pub use fsm::{walk_default, walk_with_arming, ArmEvidence, ArmedHalt, FsmRun};
+pub use fsm::{walk_default, ArmedHalt, FsmRun};
 pub use gate_rb::{evaluate_all, evaluate_static, GateId, GateOutcome, GateReport, GateVerdict};
 pub use indexer::{index_dir, IndexEntry, IndexReport};
 pub use parse::{parse_runbook_toml, ParseOutcome};

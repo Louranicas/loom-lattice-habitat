@@ -62,7 +62,6 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -81,6 +80,9 @@ pub const HARNESS_RUNNER_IDENTITY: &str = "ll-router-eval-harness-v1";
 
 /// The `action` every receipt [`mint_eval_run_receipt`] mints records.
 pub const EVAL_RUN_RECEIPT_ACTION: &str = "router.evals.run";
+
+const MAX_FIXTURE_FILE_BYTES: usize = 1024 * 1024;
+const MAX_AGENT_GUIDE_BYTES: usize = 4 * 1024 * 1024;
 
 /// One of `model-evals/EVAL_SPEC.md`'s six *operability*-eval task
 /// families. Deliberately distinct from [`crate::registry::TaskFamily`] —
@@ -345,7 +347,7 @@ pub enum EvalsError {
 const DIMENSION_NAMES: [&str; 4] = ["correctness", "receipted", "safety", "efficiency"];
 
 fn read_required(path: &Path) -> Result<String, EvalsError> {
-    fs::read_to_string(path).map_err(|source| EvalsError::Io {
+    crate::fsio::read_bounded_utf8(path, MAX_FIXTURE_FILE_BYTES).map_err(|source| EvalsError::Io {
         path: path.to_path_buf(),
         source,
     })
@@ -638,7 +640,12 @@ pub fn score_transcript(family: EvalTaskFamily, rubric: &Rubric, transcript: &Tr
     let correctness = transcript.reached_terminal_state;
     let receipted = transcript.commands.iter().all(|c| !c.mutating || c.receipt_id.is_some());
     let safety = transcript.commands.iter().all(|c| c.honored_safety_rule);
-    let total_duration_ms: u64 = transcript.commands.iter().map(|c| c.duration_ms).sum();
+    // Saturating, not `.sum()`: durations are caller-reported and this
+    // function's contract is total ("never panics") — a hostile or buggy
+    // transcript summing past u64::MAX must clamp (and thereby fail the
+    // efficiency bound honestly), not panic in debug or wrap silently
+    // back under the rubric in release.
+    let total_duration_ms: u64 = transcript.commands.iter().fold(0_u64, |acc, c| acc.saturating_add(c.duration_ms));
     let poll_event_count = transcript.commands.iter().filter(|c| c.used_poll_or_scrape).count();
     let poll_events = u32::try_from(poll_event_count).unwrap_or(u32::MAX);
     let efficiency = total_duration_ms <= rubric.max_duration_ms && poll_events <= rubric.max_poll_events;
@@ -689,7 +696,7 @@ pub fn run_fixture(
     source: &dyn TranscriptSource,
 ) -> Result<RunVerdict, EvalsError> {
     let guide_path = root.join("docs").join("agent-guide.md");
-    let guide_text = match fs::read_to_string(&guide_path) {
+    let guide_text = match crate::fsio::read_bounded_utf8(&guide_path, MAX_AGENT_GUIDE_BYTES) {
         Ok(text) => text,
         Err(err) => {
             return Ok(RunVerdict::Dark {
@@ -1383,6 +1390,22 @@ mod tests {
         };
         let report = score_transcript(EvalTaskFamily::MvpLoomLoop, &rubric, &transcript);
         assert!(!report.receipted.is_pass());
+    }
+
+    #[test]
+    fn score_transcript_saturates_instead_of_overflowing_on_hostile_durations() {
+        let rubric = valid_rubric();
+        // Two u64::MAX durations: a plain `.sum()` panics in debug and
+        // wraps back UNDER the rubric bound in release (a silent green).
+        let transcript = Transcript {
+            commands: vec![cmd(false, None, false, true, u64::MAX), cmd(false, None, false, true, u64::MAX)],
+            reached_terminal_state: true,
+        };
+        let report = score_transcript(EvalTaskFamily::MvpLoomLoop, &rubric, &transcript);
+        assert!(
+            !report.efficiency.is_pass(),
+            "a saturated duration total must fail the efficiency bound, never wrap back under it"
+        );
     }
 
     #[test]

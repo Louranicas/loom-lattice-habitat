@@ -128,12 +128,17 @@ mint_receipt() {
   local out_file="$1" verdict="$2"
   shift 2
   local -a evidence_args=("$@")
-  local gate7_receipt receipt_id
+  local gate7_receipt receipt_id reviewed_tree_sha256
   gate7_receipt="$(find "$ROOT_DIR/gates/receipts/gate-ll-7" -maxdepth 1 -name '*-pass.json' 2>/dev/null | sort | tail -1)"
   if [ -z "$gate7_receipt" ]; then
     return 1
   fi
   receipt_id="$(basename "$out_file" .json)"
+  reviewed_tree_sha256="$(python3 "$ROOT_DIR/scripts/security_tree_digest.py" "$ROOT_DIR" 2>/dev/null)"
+  if [ -z "$reviewed_tree_sha256" ]; then
+    return 1
+  fi
+  evidence_args+=(--evidence "reviewed_tree_sha256=$reviewed_tree_sha256")
   # fable_chain.py refuses to overwrite (a production law); fixtures are
   # this script's own throwaway files, so clear the exact path first.
   rm -f "$out_file"

@@ -65,16 +65,10 @@ ll-comms = { path = "../ll-comms" }
 # mkdirat/renameat/unlinkat/statat) -- never imported across crates, per
 # that module's own doc law. Version pinned to match the already-locked
 # transitive 0.38.44.
-rustix = { version = "0.38", features = ["fs"] }
-# P6 HIGH residual paved-road fix (`nav::acquire_send_permit_from_authority`):
-# promoted from `[dev-dependencies]` to a real dependency. Production code in
-# this crate still never HAND-BUILDS a `Decision` -- `drill_and_record`
-# continues to take an already-acquired `SendPermit` as a parameter, and the
-# one exception (`nav::acquire_send_permit_from_authority`) exists precisely
-# so a FUTURE live-emit caller resolves that `Decision` from a real
-# hook/manifest snapshot via `ll_agent::authority::precedence::resolve`
-# rather than hand-building one -- see that function's own `# Security` doc
-# section for the honest paved-road-not-guardrail scope of this fix.
+rustix = { version = "0.38", features = ["fs", "net", "process"] }
+# `nav::acquire_send_permit_from_authority` resolves the now type-sealed
+# `Decision` and acquires the dispatch token in one operation. Production
+# code cannot hand-build a Decision because ll-agent keeps its seal private.
 ll-agent = { path = "../ll-agent" }
 
 [dev-dependencies]

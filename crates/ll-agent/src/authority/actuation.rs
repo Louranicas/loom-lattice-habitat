@@ -57,10 +57,10 @@ use crate::manifests::snapshot::AgentState;
 /// `decision.send_permitted`.
 #[must_use]
 pub fn actuation_send_permitted(decision: &Decision) -> bool {
-    match decision.state {
+    match decision.state() {
         AgentState::Blocked | AgentState::Unknown => false,
         AgentState::Working | AgentState::Idle | AgentState::Done | AgentState::AwaitingInput => {
-            matches!(decision.source, AuthoritySource::Hook) && decision.send_permitted
+            matches!(decision.source(), AuthoritySource::Hook) && decision.send_permitted()
         }
     }
 }
@@ -82,11 +82,7 @@ mod tests {
     /// [`super::super::precedence::resolve`] itself would: `send_permitted`
     /// always derived from [`is_send_permitted`], never hand-picked.
     fn decision(state: AgentState, source: AuthoritySource) -> Decision {
-        Decision {
-            state,
-            source,
-            send_permitted: is_send_permitted(state, source),
-        }
+        Decision::test_only_from_parts(state, source, is_send_permitted(state, source))
     }
 
     fn any_state() -> impl Strategy<Value = AgentState> {
@@ -373,11 +369,11 @@ mod tests {
     }
 
     #[test]
-    fn resolve_hook_observed_in_the_future_is_still_fresh_and_actuation_permits() {
+    fn resolve_hook_observed_in_the_future_is_refused_for_actuation() {
         let hook = HookEvent::new(AgentState::Working, 500, "Stop");
         let d = resolve(Some(&hook), Some(100), 10, AgentState::Idle);
-        assert_eq!(d.source, AuthoritySource::Hook);
-        assert!(actuation_send_permitted(&d));
+        assert_eq!(d.source, AuthoritySource::Manifest);
+        assert!(!actuation_send_permitted(&d));
     }
 
     #[test]
@@ -410,41 +406,25 @@ mod tests {
 
     #[test]
     fn hand_crafted_inconsistent_blocked_decision_with_send_permitted_true_is_still_refused() {
-        let d = Decision {
-            state: AgentState::Blocked,
-            source: AuthoritySource::Hook,
-            send_permitted: true,
-        };
+        let d = Decision::test_only_from_parts(AgentState::Blocked, AuthoritySource::Hook, true);
         assert!(!actuation_send_permitted(&d));
     }
 
     #[test]
     fn hand_crafted_inconsistent_unknown_decision_with_send_permitted_true_is_still_refused() {
-        let d = Decision {
-            state: AgentState::Unknown,
-            source: AuthoritySource::Hook,
-            send_permitted: true,
-        };
+        let d = Decision::test_only_from_parts(AgentState::Unknown, AuthoritySource::Hook, true);
         assert!(!actuation_send_permitted(&d));
     }
 
     #[test]
     fn hand_crafted_working_decision_with_hook_source_but_send_permitted_false_is_refused() {
-        let d = Decision {
-            state: AgentState::Working,
-            source: AuthoritySource::Hook,
-            send_permitted: false,
-        };
+        let d = Decision::test_only_from_parts(AgentState::Working, AuthoritySource::Hook, false);
         assert!(!actuation_send_permitted(&d));
     }
 
     #[test]
     fn hand_crafted_idle_decision_with_manifest_source_and_send_permitted_true_is_refused() {
-        let d = Decision {
-            state: AgentState::Idle,
-            source: AuthoritySource::Manifest,
-            send_permitted: true,
-        };
+        let d = Decision::test_only_from_parts(AgentState::Idle, AuthoritySource::Manifest, true);
         assert!(!actuation_send_permitted(&d));
     }
 

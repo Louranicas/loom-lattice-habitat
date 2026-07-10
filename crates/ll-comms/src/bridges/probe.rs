@@ -37,7 +37,7 @@
 //! ([`parse_host_port`]/[`parse_status_line`]) are unit-tested directly).
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
@@ -421,11 +421,34 @@ fn split_scheme(raw: &str) -> Option<(&'static str, &str)> {
 /// without opening a socket.
 fn parse_host_port(raw: &str) -> Result<(String, u16), String> {
     let (scheme, rest) = split_scheme(raw).ok_or_else(|| format!("bridge url '{raw}' is missing an http/https scheme"))?;
+    if scheme == "https" {
+        return Err("https bridge probing is unavailable without a TLS transport; refusing plaintext downgrade".to_string());
+    }
     let authority = rest.split('/').next().unwrap_or_default();
     if authority.is_empty() {
         return Err(format!("bridge url '{raw}' has an empty authority"));
     }
     let default_port: u16 = if scheme == "https" { 443 } else { 80 };
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let close = bracketed
+            .find(']')
+            .ok_or_else(|| format!("bridge url '{raw}' has an unterminated IPv6 host"))?;
+        let host = &bracketed[..close];
+        let suffix = &bracketed[close + 1..];
+        let port = if suffix.is_empty() {
+            default_port
+        } else {
+            suffix
+                .strip_prefix(':')
+                .ok_or_else(|| format!("bridge url '{raw}' has an invalid authority"))?
+                .parse::<u16>()
+                .map_err(|_| format!("bridge url '{raw}' has an invalid port"))?
+        };
+        if host.is_empty() || port == 0 {
+            return Err(format!("bridge url '{raw}' has an empty host or zero port"));
+        }
+        return Ok((host.to_string(), port));
+    }
     match authority.split_once(':') {
         Some((host, port_str)) => {
             if host.is_empty() {
@@ -434,6 +457,9 @@ fn parse_host_port(raw: &str) -> Result<(String, u16), String> {
             let port = port_str
                 .parse::<u16>()
                 .map_err(|_| format!("bridge url '{raw}' has an invalid port '{port_str}'"))?;
+            if port == 0 {
+                return Err(format!("bridge url '{raw}' has a zero port"));
+            }
             Ok((host.to_string(), port))
         }
         None => Ok((authority.to_string(), default_port)),
@@ -446,12 +472,17 @@ fn parse_status_line(line: &str) -> Result<u16, String> {
     let trimmed = line.trim();
     let mut parts = trimmed.split_whitespace();
     let http_version = parts.next().ok_or_else(|| "empty HTTP status line".to_string())?;
-    if !http_version.starts_with("HTTP/") {
+    if !matches!(http_version, "HTTP/1.0" | "HTTP/1.1") {
         return Err(format!("status line '{trimmed}' is missing an HTTP version"));
     }
     let code = parts.next().ok_or_else(|| format!("status line '{trimmed}' is missing a status code"))?;
-    code.parse::<u16>()
-        .map_err(|_| format!("status line '{trimmed}' has a non-numeric status code '{code}'"))
+    let status = code
+        .parse::<u16>()
+        .map_err(|_| format!("status line '{trimmed}' has a non-numeric status code '{code}'"))?;
+    if !(100..=599).contains(&status) {
+        return Err(format!("status line '{trimmed}' has an out-of-range status code '{status}'"));
+    }
+    Ok(status)
 }
 
 /// Performs the actual dependency-free HTTP/1.1 GET over `std::net`. Every
@@ -478,9 +509,14 @@ fn probe_over_tcp(host: &str, port: u16, path: &str, connect_timeout: Duration, 
         .map_err(|err| format!("writing probe request failed: {err}"))?;
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
-    reader
+    let bytes_read = reader
+        .by_ref()
+        .take(1025)
         .read_line(&mut status_line)
         .map_err(|err| format!("reading probe response failed: {err}"))?;
+    if bytes_read > 1024 || !status_line.ends_with('\n') {
+        return Err("bridge HTTP status line exceeded 1024 bytes or was unterminated".to_string());
+    }
     parse_status_line(&status_line)
 }
 
@@ -825,12 +861,12 @@ mod tests {
 
     #[test]
     fn parse_host_port_defaults_to_eighty_for_http_without_a_port() {
-        assert_eq!(parse_host_port("http://example.com").expect("ok"), ("example.com".to_string(), 80));
+        assert_eq!(parse_host_port("http://localhost").expect("ok"), ("localhost".to_string(), 80));
     }
 
     #[test]
-    fn parse_host_port_defaults_to_443_for_https_without_a_port() {
-        assert_eq!(parse_host_port("https://example.com").expect("ok"), ("example.com".to_string(), 443));
+    fn parse_host_port_refuses_https_without_a_tls_transport() {
+        assert!(parse_host_port("https://localhost").is_err());
     }
 
     #[test]
@@ -854,6 +890,16 @@ mod tests {
     #[test]
     fn parse_host_port_rejects_a_non_numeric_port() {
         assert!(parse_host_port("http://localhost:notaport").is_err());
+    }
+
+    #[test]
+    fn parse_host_port_accepts_bracketed_ipv6_loopback_and_rejects_zero_port() {
+        assert_eq!(
+            parse_host_port("http://[::1]:8133/health").expect("valid"),
+            ("::1".to_string(), 8133)
+        );
+        assert!(parse_host_port("http://localhost:0").is_err());
+        assert!(parse_host_port("http://[::1]:0").is_err());
     }
 
     #[test]
@@ -893,6 +939,13 @@ mod tests {
     #[test]
     fn parse_status_line_rejects_a_non_numeric_status_code() {
         assert!(parse_status_line("HTTP/1.1 OK OK\r\n").is_err());
+    }
+
+    #[test]
+    fn parse_status_line_rejects_wrong_versions_and_out_of_range_codes() {
+        for line in ["HTTP/2 200 OK", "HTTP/1.1 99 Nope", "HTTP/1.1 600 Nope"] {
+            assert!(parse_status_line(line).is_err(), "{line:?} must be refused");
+        }
     }
 
     #[test]

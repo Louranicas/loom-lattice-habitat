@@ -219,6 +219,31 @@ fn check_guard(runbook: &Runbook, step: &crate::schema::Step, step_index: usize,
 #[must_use]
 pub fn evaluate_rb03(runbook: &Runbook) -> GateOutcome {
     let mut reasons = Vec::new();
+    // Step-id uniqueness (LLBUG-018): this gate pairs each step to its
+    // verification by `step_id`, GATE-RB-02's guard resolution matches
+    // `checked_by_step`/`requires` by first `find`/`position`, and the FSM's
+    // arm-gating authorizes crossing an armed step by its id. Two steps
+    // sharing an id silently collapse every one of those id-keyed pairings —
+    // one verification "covers" both duplicated steps, and arm evidence for
+    // one id would authorize crossing the other — so a duplicate id is a real
+    // weakening of the verification/arming coupling, not a cosmetic clash.
+    // Reds the gate deterministically (sorted) so the runbook cannot seal
+    // until the collision is resolved. Blank ids are excluded here: an empty
+    // step id is already a structural `MissingFieldFinding` at parse time, so
+    // a semantically-validated `Runbook` never reaches this gate with one.
+    let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    let mut duplicated: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for step in &runbook.steps {
+        let id = step.id.trim();
+        if !id.is_empty() && !seen.insert(id) {
+            duplicated.insert(id);
+        }
+    }
+    for id in duplicated {
+        reasons.push(format!(
+            "step id '{id}' is declared by more than one step: every id-keyed pairing (verification, guard, arm evidence) resolves ambiguously"
+        ));
+    }
     for step in &runbook.steps {
         if !runbook.verification.iter().any(|v| v.step_id == step.id) {
             reasons.push(format!("step '{}' has no paired verification", step.id));
@@ -528,6 +553,56 @@ mod tests {
         runbook.verification[0].evidence = Some("   ".to_string());
         let out = evaluate_rb03(&runbook);
         assert_eq!(out.verdict, GateVerdict::Red);
+    }
+
+    #[test]
+    fn rb03_reds_on_duplicate_step_id() {
+        // LLBUG-018: two steps sharing an id must red the gate — the shared id
+        // collapses verification pairing (and would collapse guard/arm-evidence
+        // resolution) to a first-match that silently "covers" both steps.
+        let mut runbook = green_runbook();
+        runbook.steps[1].id = "step-1".to_string();
+        let out = evaluate_rb03(&runbook);
+        assert_eq!(out.verdict, GateVerdict::Red);
+        assert!(
+            out.reasons.iter().any(|r| r.contains("declared by more than one step")),
+            "duplicate-id reason must be present: {:?}",
+            out.reasons
+        );
+    }
+
+    #[test]
+    fn rb03_duplicate_step_id_reason_is_emitted_once_per_id_not_per_occurrence() {
+        // Three steps, all id "dup": exactly ONE duplicate reason (the id is
+        // reported once, deterministically, not once per extra occurrence).
+        let mut runbook = green_runbook();
+        for step in &mut runbook.steps {
+            step.id = "dup".to_string();
+        }
+        runbook.steps.push(Step {
+            id: "dup".to_string(),
+            description: "d".to_string(),
+            armed: false,
+            idempotent: true,
+            marker: None,
+            requires: Vec::new(),
+        });
+        for verification in &mut runbook.verification {
+            verification.step_id = "dup".to_string();
+        }
+        let out = evaluate_rb03(&runbook);
+        assert_eq!(out.verdict, GateVerdict::Red);
+        let dup_reasons = out.reasons.iter().filter(|r| r.contains("declared by more than one step")).count();
+        assert_eq!(dup_reasons, 1, "one reason per duplicated id, not per occurrence: {:?}", out.reasons);
+    }
+
+    #[test]
+    fn rb03_green_runbook_has_no_duplicate_id_reason() {
+        // The all-unique green fixture must never emit the uniqueness reason.
+        let runbook = green_runbook();
+        let out = evaluate_rb03(&runbook);
+        assert_eq!(out.verdict, GateVerdict::Green);
+        assert!(!out.reasons.iter().any(|r| r.contains("declared by more than one step")));
     }
 
     #[test]

@@ -48,6 +48,24 @@ use std::path::{Path, PathBuf};
 
 use ll_loom::{ContractError, LoomEnvelope};
 
+/// Maximum number of authoritative manifests accepted in one bays dir.
+const MAX_BAY_MANIFESTS: usize = 1024;
+
+/// Maximum encoded size of one authoritative bay manifest.
+const MAX_BAY_MANIFEST_BYTES: usize = 64 * 1024;
+
+fn fdio_error(error: crate::persist::fdio::FdIoError) -> std::io::Error {
+    match error {
+        crate::persist::fdio::FdIoError::UnsafeTarget { path } => std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unsafe symlink or non-regular target refused: {path}"),
+        ),
+        crate::persist::fdio::FdIoError::Io { reason, kind, .. } => {
+            std::io::Error::new(kind, reason)
+        }
+    }
+}
+
 /// The parsed subset of a `bays/<id>.toml` manifest this daemon actually
 /// needs: the bay's own `id` (must equal the file's stem) and its fixed
 /// `permission_envelope` ceiling. Every other field `ll_cli::bay::
@@ -151,7 +169,15 @@ impl std::error::Error for BayAuthorityError {}
 /// parse, invalid-envelope, or id/filename-mismatch failure encountered.
 /// Fail-closed: a partially-loaded registry is never returned on error.
 pub fn load_bay_authority_dir(dir: &Path) -> Result<BTreeMap<String, LoomEnvelope>, BayAuthorityError> {
-    let entries = std::fs::read_dir(dir).map_err(|source| BayAuthorityError::ReadDir {
+    let dir_fd = crate::persist::fdio::pin_directory(dir, false)
+        .map_err(fdio_error)
+        .map_err(|source| BayAuthorityError::ReadDir {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+    let entries = crate::persist::fdio::read_dir_names(&dir_fd, dir)
+        .map_err(fdio_error)
+        .map_err(|source| BayAuthorityError::ReadDir {
         path: dir.to_path_buf(),
         source,
     })?;
@@ -160,32 +186,51 @@ pub fn load_bay_authority_dir(dir: &Path) -> Result<BTreeMap<String, LoomEnvelop
     // own fail-closed "first read failure aborts the load" contract — a
     // security-authority primitive must never build a partial registry
     // from a directory it could not fully enumerate).
-    let mut paths: Vec<PathBuf> = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|source| BayAuthorityError::ReadDir {
-            path: dir.to_path_buf(),
-            source,
-        })?;
-        let path = entry.path();
-        if path
+    let mut names = Vec::new();
+    for name in entries {
+        if Path::new(&name)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
         {
-            paths.push(path);
+            names.push(name);
         }
     }
-    paths.sort();
+    names.sort();
+    if names.len() > MAX_BAY_MANIFESTS {
+        return Err(BayAuthorityError::ReadDir {
+            path: dir.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("bays directory exceeds the {MAX_BAY_MANIFESTS}-manifest limit"),
+            ),
+        });
+    }
 
     let mut authority = BTreeMap::new();
-    for path in paths {
+    for name in names {
+        let path = dir.join(&name);
         let stem = path
             .file_stem()
             .and_then(|name| name.to_str())
             .unwrap_or_default()
             .to_string();
-        let text = std::fs::read_to_string(&path).map_err(|source| BayAuthorityError::ReadFile {
+        let bytes = crate::persist::fdio::read_bounded_no_follow(
+            &dir_fd,
+            &name,
+            &path,
+            MAX_BAY_MANIFEST_BYTES,
+        )
+        .map_err(fdio_error)
+        .and_then(|value| {
+            value.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "manifest disappeared"))
+        })
+        .map_err(|source| BayAuthorityError::ReadFile {
             path: path.clone(),
             source,
+        })?;
+        let text = String::from_utf8(bytes).map_err(|source| BayAuthorityError::ReadFile {
+            path: path.clone(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, source),
         })?;
         let manifest: RawBayManifest = toml::from_str(&text).map_err(|err| BayAuthorityError::Parse {
             path: path.clone(),
@@ -212,9 +257,10 @@ pub fn load_bay_authority_dir(dir: &Path) -> Result<BTreeMap<String, LoomEnvelop
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::symlink;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{load_bay_authority_dir, BayAuthorityError};
+    use super::{load_bay_authority_dir, BayAuthorityError, MAX_BAY_MANIFEST_BYTES};
     use ll_loom::LoomEnvelope;
 
     static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -338,6 +384,46 @@ mod tests {
             }
             other => panic!("expected IdFilenameMismatch, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn rejects_a_symlinked_bays_directory() {
+        let base = unique_test_dir();
+        let real = base.join("real");
+        std::fs::create_dir(&real).expect("create real bays dir");
+        write_manifest(&real, "zen", "zen", "read");
+        let alias = base.join("alias");
+        symlink(&real, &alias).expect("create directory symlink");
+        let err = load_bay_authority_dir(&alias).expect_err("symlinked authority root must fail");
+        assert!(matches!(err, BayAuthorityError::ReadDir { .. }));
+    }
+
+    #[test]
+    fn rejects_a_symlinked_manifest_leaf() {
+        let dir = unique_test_dir();
+        let decoy = dir.join("decoy.txt");
+        std::fs::write(&decoy, "id = \"zen\"\npermission_envelope = \"read\"\n")
+            .expect("write decoy");
+        symlink(&decoy, dir.join("zen.toml")).expect("create manifest symlink");
+        let err = load_bay_authority_dir(&dir).expect_err("symlinked manifest must fail");
+        assert!(matches!(err, BayAuthorityError::ReadFile { .. }));
+    }
+
+    #[test]
+    fn rejects_a_non_regular_manifest_leaf() {
+        let dir = unique_test_dir();
+        std::fs::create_dir(dir.join("zen.toml")).expect("create directory with manifest suffix");
+        let err = load_bay_authority_dir(&dir).expect_err("non-regular manifest must fail");
+        assert!(matches!(err, BayAuthorityError::ReadFile { .. }));
+    }
+
+    #[test]
+    fn rejects_an_oversized_manifest_before_parsing() {
+        let dir = unique_test_dir();
+        std::fs::write(dir.join("zen.toml"), vec![b'x'; MAX_BAY_MANIFEST_BYTES + 1])
+            .expect("write oversized fixture");
+        let err = load_bay_authority_dir(&dir).expect_err("oversized manifest must fail");
+        assert!(matches!(err, BayAuthorityError::ReadFile { .. }));
     }
 
     // ---- BayAuthorityError Display -----------------------------------------

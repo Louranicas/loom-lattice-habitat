@@ -13,11 +13,13 @@
 //! call baked in here).
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::Path;
 
 use thiserror::Error;
 
+use crate::fsio::{
+    pin_existing_directory, read_bounded_at, read_dir_names, ExistingDirectory, ReadError,
+};
 use crate::pattern::{Pattern, PatternError};
 
 /// The file-extension convention `.lattice/fabric/patterns` pattern files
@@ -30,7 +32,7 @@ pub const PATTERN_EXTENSION: &str = "pattern.md";
 pub const PINS_FILENAME: &str = "pins.toml";
 
 /// The largest single pattern file [`PatternInventory::scan_dir`] will even
-/// attempt to read, in bytes, checked via [`fs::metadata`] BEFORE the file
+/// attempt to read, in bytes, checked on the opened descriptor BEFORE the file
 /// is ever read to a string (P3-ratified "cap sizes" law: an oversized
 /// pattern file must never force an unbounded per-file read while scanning
 /// a directory). The two real vendored patterns
@@ -39,6 +41,8 @@ pub const PINS_FILENAME: &str = "pins.toml";
 /// generous headroom for legitimate growth while keeping the worst-case
 /// per-file read attacker-bounded, not attacker-sized.
 const MAX_PATTERN_FILE_BYTES: u64 = 262_144;
+const MAX_PATTERN_DIR_ENTRIES: usize = 8192;
+const MAX_PATTERN_FILES: usize = 4096;
 
 /// A pattern-inventory filesystem or parse failure.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -112,44 +116,84 @@ impl PatternInventory {
     ///
     /// Returns [`InventoryError::ReadDir`] if `dir` exists but cannot be
     /// listed, [`InventoryError::FileTooLarge`] if a matching pattern file
-    /// exceeds [`MAX_PATTERN_FILE_BYTES`] (checked via [`fs::metadata`]
+    /// exceeds [`MAX_PATTERN_FILE_BYTES`] (checked on the opened descriptor
     /// BEFORE any read is attempted), [`InventoryError::ReadFile`] if a
     /// matching pattern file cannot be read, or [`InventoryError::Pattern`]
     /// if a pattern file's derived name or body fails [`Pattern::new`]'s
     /// validation.
     pub fn scan_dir(dir: &Path) -> Result<Self, InventoryError> {
-        if !dir.exists() {
-            return Ok(Self::default());
-        }
-        let entries = fs::read_dir(dir).map_err(|e| InventoryError::ReadDir {
+        let dir_fd = match pin_existing_directory(dir).map_err(|reason| InventoryError::ReadDir {
             path: dir.display().to_string(),
-            reason: e.to_string(),
+            reason,
+        })? {
+            ExistingDirectory::Missing => return Ok(Self::default()),
+            ExistingDirectory::Open(fd) => fd,
+        };
+        let entries = read_dir_names(&dir_fd, dir, MAX_PATTERN_DIR_ENTRIES).map_err(|reason| {
+            InventoryError::ReadDir {
+                path: dir.display().to_string(),
+                reason,
+            }
         })?;
         let mut patterns = BTreeMap::new();
-        for entry in entries {
-            let entry = entry.map_err(|e| InventoryError::ReadDir {
-                path: dir.display().to_string(),
-                reason: e.to_string(),
+        for entry_name in entries {
+            let path = dir.join(&entry_name);
+            let stat = rustix::fs::statat(
+                &dir_fd,
+                &entry_name,
+                rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+            )
+            .map_err(|error| InventoryError::ReadFile {
+                path: path.display().to_string(),
+                reason: error.to_string(),
             })?;
-            let path = entry.path();
-            if !path.is_file() {
+            let file_type = rustix::fs::FileType::from_raw_mode(stat.st_mode);
+            if file_type == rustix::fs::FileType::Symlink {
+                return Err(InventoryError::ReadFile {
+                    path: path.display().to_string(),
+                    reason: "symlinked inventory entries are refused".to_string(),
+                });
+            }
+            if file_type != rustix::fs::FileType::RegularFile {
                 continue;
             }
             let Some(name) = pattern_name_from_path(&path) else {
                 continue;
             };
-            let metadata = fs::metadata(&path).map_err(|e| InventoryError::ReadFile {
-                path: path.display().to_string(),
-                reason: e.to_string(),
-            })?;
-            if metadata.len() > MAX_PATTERN_FILE_BYTES {
-                return Err(InventoryError::FileTooLarge {
-                    path: path.display().to_string(),
-                    bytes: metadata.len(),
-                    max: MAX_PATTERN_FILE_BYTES,
+            if patterns.len() >= MAX_PATTERN_FILES {
+                return Err(InventoryError::ReadDir {
+                    path: dir.display().to_string(),
+                    reason: format!("pattern count exceeds {MAX_PATTERN_FILES}"),
                 });
             }
-            let body = fs::read_to_string(&path).map_err(|e| InventoryError::ReadFile {
+            let bytes = match read_bounded_at(
+                &dir_fd,
+                &entry_name,
+                &path,
+                usize::try_from(MAX_PATTERN_FILE_BYTES).unwrap_or(usize::MAX),
+            ) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    return Err(InventoryError::ReadFile {
+                        path: path.display().to_string(),
+                        reason: "pattern disappeared while being opened".to_string(),
+                    });
+                }
+                Err(ReadError::TooLarge { bytes, .. }) => {
+                    return Err(InventoryError::FileTooLarge {
+                        path: path.display().to_string(),
+                        bytes,
+                        max: MAX_PATTERN_FILE_BYTES,
+                    });
+                }
+                Err(ReadError::Other(reason)) => {
+                    return Err(InventoryError::ReadFile {
+                        path: path.display().to_string(),
+                        reason,
+                    });
+                }
+            };
+            let body = String::from_utf8(bytes).map_err(|e| InventoryError::ReadFile {
                 path: path.display().to_string(),
                 reason: e.to_string(),
             })?;
@@ -199,6 +243,7 @@ fn pattern_name_from_path(path: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::symlink;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -342,6 +387,36 @@ mod tests {
     }
 
     #[test]
+    fn scan_dir_refuses_a_symlinked_root() {
+        let base = unique_dir("symlink-root");
+        let real = base.join("real");
+        std::fs::create_dir(&real).expect("create real root");
+        std::fs::write(real.join(format!("alpha.{PATTERN_EXTENSION}")), "body")
+            .expect("write fixture");
+        let alias = base.join("alias");
+        symlink(&real, &alias).expect("create root symlink");
+        assert!(matches!(
+            PatternInventory::scan_dir(&alias),
+            Err(InventoryError::ReadDir { .. })
+        ));
+        cleanup(&base);
+    }
+
+    #[test]
+    fn scan_dir_refuses_a_symlinked_entry() {
+        let dir = unique_dir("symlink-entry");
+        let decoy = dir.join("decoy");
+        std::fs::write(&decoy, "body").expect("write decoy");
+        symlink(&decoy, dir.join(format!("alpha.{PATTERN_EXTENSION}")))
+            .expect("create entry symlink");
+        assert!(matches!(
+            PatternInventory::scan_dir(&dir),
+            Err(InventoryError::ReadFile { .. })
+        ));
+        cleanup(&dir);
+    }
+
+    #[test]
     fn scan_dir_propagates_pattern_validation_failures() {
         let dir = unique_dir("bad-body");
         // A pattern file whose body is empty/whitespace-only fails
@@ -367,7 +442,8 @@ mod tests {
     #[test]
     fn scan_dir_rejects_a_pattern_file_exceeding_the_byte_cap_before_ever_reading_it() {
         // P3-ratified "cap sizes" law: an oversized pattern file is refused
-        // via `fs::metadata` alone, before any read-to-string is attempted.
+        // via the already-open descriptor, before any bounded read is
+        // attempted.
         let dir = unique_dir("oversize");
         let oversized = "x".repeat(usize::try_from(super::MAX_PATTERN_FILE_BYTES).expect("fits usize") + 1);
         std::fs::write(dir.join(format!("huge.{PATTERN_EXTENSION}")), &oversized).expect("writes oversized fixture");

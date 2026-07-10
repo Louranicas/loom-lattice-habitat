@@ -14,13 +14,22 @@
 use ll_navigator::chips::{chip_row_text, filter_looms, FilterChip};
 use ll_navigator::drill::{clamp_cursor, total_row_count};
 use ll_navigator::sections::{BaysSection, LoomsSection};
+use ll_navigator::topic::WireTopicState;
 
 /// Renders the full Sidebar rail as display-ready lines: the BAYS section
 /// header + rows, a blank separator, the LOOMS section header + `chip`-
-/// filtered rows, and — when `stale_seconds` is `Some` — a trailing
-/// staleness banner (`TAB_TOPOLOGY_AND_GLASS.md` §7: `"Daemon down | All
-/// values grey + ⟨stale Ns⟩"`; the honest textual equivalent, since this
-/// crate has no color grammar to paint grey with).
+/// filtered rows, and a trailing degradation banner when one applies
+/// (`TAB_TOPOLOGY_AND_GLASS.md` §7: `"Daemon down | All values grey +
+/// ⟨stale Ns⟩"`; the honest textual equivalent, since this crate has no
+/// color grammar to paint grey with).
+///
+/// Banner precedence: a `Some` `stale_seconds` (locally-derived staleness —
+/// the *absence* of frames, the stronger signal) always wins; otherwise a
+/// non-[`WireTopicState::Live`] `reported_state` from the last accepted
+/// frame renders its own banner. A fresh frame can itself *report*
+/// degradation — the producer saying "I am delivering, but my subject is
+/// degraded/unreachable" — and dropping that report on the floor would
+/// leave the rail looking healthy against the daemon's own word.
 ///
 /// `cursor` is clamped internally via [`ll_navigator::drill::clamp_cursor`]
 /// against the combined BAYS-then-filtered-LOOMS row count, then used to
@@ -33,6 +42,7 @@ pub fn render_navigator_lines(
     chip: FilterChip,
     cursor: usize,
     stale_seconds: Option<u64>,
+    reported_state: Option<WireTopicState>,
 ) -> Vec<String> {
     let clamped_cursor = clamp_cursor(cursor, total_row_count(bays, looms, chip));
     let mut lines = Vec::new();
@@ -61,6 +71,13 @@ pub fn render_navigator_lines(
 
     if let Some(seconds) = stale_seconds {
         lines.push(format!("⟨stale {seconds}s⟩"));
+    } else {
+        match reported_state {
+            None | Some(WireTopicState::Live) => {}
+            Some(WireTopicState::Degraded) => lines.push("⟨topic degraded⟩".to_owned()),
+            Some(WireTopicState::Down) => lines.push("⟨topic down⟩".to_owned()),
+            Some(WireTopicState::Stale) => lines.push("⟨topic stale⟩".to_owned()),
+        }
     }
 
     lines
@@ -113,7 +130,7 @@ mod sidebar_tests {
 
     #[test]
     fn empty_sections_render_just_the_two_headers_and_a_blank_line() {
-        let lines = render_navigator_lines(&BaysSection::default(), &LoomsSection::default(), FilterChip::All, 0, None);
+        let lines = render_navigator_lines(&BaysSection::default(), &LoomsSection::default(), FilterChip::All, 0, None, None);
         assert_eq!(lines[0], "▾ BAYS 0");
         assert_eq!(lines[1], "");
         assert_eq!(lines[2], "▾ LOOMS 0  [all]|⛔|✋|◐|▶");
@@ -123,7 +140,7 @@ mod sidebar_tests {
     #[test]
     fn bay_row_without_context_line_renders_a_single_line() {
         let bays = BaysSection::new(vec![bay_row("orchestrator", 1, AttentionClass::Idle, AttentionCounts::default(), false, "")]);
-        let lines = render_navigator_lines(&bays, &LoomsSection::default(), FilterChip::All, 0, None);
+        let lines = render_navigator_lines(&bays, &LoomsSection::default(), FilterChip::All, 0, None, None);
         assert!(lines.iter().any(|l| l.contains("✓ orchestrator")));
         assert!(!lines.iter().any(|l| l.starts_with("     ")));
     }
@@ -131,7 +148,7 @@ mod sidebar_tests {
     #[test]
     fn bay_row_with_context_line_renders_an_indented_second_line() {
         let bays = BaysSection::new(vec![bay_row("workspace-1", 3, AttentionClass::Idle, AttentionCounts::default(), false, "main ·2±")]);
-        let lines = render_navigator_lines(&bays, &LoomsSection::default(), FilterChip::All, 0, None);
+        let lines = render_navigator_lines(&bays, &LoomsSection::default(), FilterChip::All, 0, None, None);
         assert!(lines.iter().any(|l| l == "     main ·2±"));
     }
 
@@ -139,28 +156,28 @@ mod sidebar_tests {
     fn bay_row_attention_badge_appears_in_its_line() {
         let counts = AttentionCounts { blocked: 1, ..AttentionCounts::default() };
         let bays = BaysSection::new(vec![bay_row("fleet-alpha", 5, AttentionClass::Blocked, counts, false, "")]);
-        let lines = render_navigator_lines(&bays, &LoomsSection::default(), FilterChip::All, 0, None);
+        let lines = render_navigator_lines(&bays, &LoomsSection::default(), FilterChip::All, 0, None, None);
         assert!(lines.iter().any(|l| l.contains("⛔ fleet-alpha ⛔1")));
     }
 
     #[test]
     fn current_bay_row_carries_the_asterisk_flag() {
         let bays = BaysSection::new(vec![bay_row("orchestrator", 1, AttentionClass::Idle, AttentionCounts::default(), true, "")]);
-        let lines = render_navigator_lines(&bays, &LoomsSection::default(), FilterChip::All, 0, None);
+        let lines = render_navigator_lines(&bays, &LoomsSection::default(), FilterChip::All, 0, None, None);
         assert!(lines.iter().any(|l| l.ends_with(" *")));
     }
 
     #[test]
     fn non_current_bay_row_has_no_asterisk_flag() {
         let bays = BaysSection::new(vec![bay_row("orchestrator", 1, AttentionClass::Idle, AttentionCounts::default(), false, "")]);
-        let lines = render_navigator_lines(&bays, &LoomsSection::default(), FilterChip::All, 0, None);
+        let lines = render_navigator_lines(&bays, &LoomsSection::default(), FilterChip::All, 0, None, None);
         assert!(!lines.iter().any(|l| l.ends_with(" *")));
     }
 
     #[test]
     fn loom_rows_render_their_display_line() {
         let looms = LoomsSection::new(vec![loom_row("llm-proxy", AttentionClass::Blocked, "claude")]);
-        let lines = render_navigator_lines(&BaysSection::default(), &looms, FilterChip::All, 0, None);
+        let lines = render_navigator_lines(&BaysSection::default(), &looms, FilterChip::All, 0, None, None);
         assert!(lines.iter().any(|l| l.contains("⛔ llm-proxy  blocked·claude")));
     }
 
@@ -170,7 +187,7 @@ mod sidebar_tests {
             loom_row("blocked-one", AttentionClass::Blocked, "claude"),
             loom_row("working-one", AttentionClass::Working, "codex"),
         ]);
-        let lines = render_navigator_lines(&BaysSection::default(), &looms, FilterChip::Blocked, 0, None);
+        let lines = render_navigator_lines(&BaysSection::default(), &looms, FilterChip::Blocked, 0, None, None);
         assert!(lines.iter().any(|l| l.contains("blocked-one")));
         assert!(!lines.iter().any(|l| l.contains("working-one")));
     }
@@ -181,7 +198,7 @@ mod sidebar_tests {
             bay_row("a", 1, AttentionClass::Idle, AttentionCounts::default(), false, ""),
             bay_row("b", 2, AttentionClass::Idle, AttentionCounts::default(), false, ""),
         ]);
-        let lines = render_navigator_lines(&bays, &LoomsSection::default(), FilterChip::All, 0, None);
+        let lines = render_navigator_lines(&bays, &LoomsSection::default(), FilterChip::All, 0, None, None);
         assert!(lines[1].starts_with("> "));
         assert!(lines[2].starts_with("  "));
     }
@@ -190,7 +207,7 @@ mod sidebar_tests {
     fn cursor_past_bays_marks_a_loom_row() {
         let bays = BaysSection::new(vec![bay_row("a", 1, AttentionClass::Idle, AttentionCounts::default(), false, "")]);
         let looms = LoomsSection::new(vec![loom_row("x", AttentionClass::Working, "claude")]);
-        let lines = render_navigator_lines(&bays, &looms, FilterChip::All, 1, None);
+        let lines = render_navigator_lines(&bays, &looms, FilterChip::All, 1, None, None);
         let loom_line = lines.iter().find(|l| l.contains('x')).expect("present");
         assert!(loom_line.starts_with("> "));
     }
@@ -198,26 +215,102 @@ mod sidebar_tests {
     #[test]
     fn out_of_range_cursor_clamps_to_the_last_row_without_panicking() {
         let bays = BaysSection::new(vec![bay_row("a", 1, AttentionClass::Idle, AttentionCounts::default(), false, "")]);
-        let lines = render_navigator_lines(&bays, &LoomsSection::default(), FilterChip::All, 999, None);
+        let lines = render_navigator_lines(&bays, &LoomsSection::default(), FilterChip::All, 999, None, None);
         assert!(lines[1].starts_with("> "));
     }
 
     #[test]
     fn stale_seconds_none_omits_the_stale_banner() {
-        let lines = render_navigator_lines(&BaysSection::default(), &LoomsSection::default(), FilterChip::All, 0, None);
+        let lines = render_navigator_lines(&BaysSection::default(), &LoomsSection::default(), FilterChip::All, 0, None, None);
         assert!(!lines.iter().any(|l| l.contains("stale")));
     }
 
     #[test]
     fn stale_seconds_some_appends_the_stale_banner_as_the_last_line() {
-        let lines = render_navigator_lines(&BaysSection::default(), &LoomsSection::default(), FilterChip::All, 0, Some(42));
+        let lines = render_navigator_lines(&BaysSection::default(), &LoomsSection::default(), FilterChip::All, 0, Some(42), None);
         assert_eq!(lines.last(), Some(&"⟨stale 42s⟩".to_owned()));
     }
 
     #[test]
     fn chip_row_text_reflects_the_active_chip() {
-        let lines = render_navigator_lines(&BaysSection::default(), &LoomsSection::default(), FilterChip::DoneUnseen, 0, None);
+        let lines = render_navigator_lines(&BaysSection::default(), &LoomsSection::default(), FilterChip::DoneUnseen, 0, None, None);
         assert!(lines[2].contains("[◐]"));
+    }
+
+    // ── LLBUG-029: a reported topic state must not be silently dropped ──
+
+    #[test]
+    fn reported_live_state_renders_no_banner() {
+        use ll_navigator::topic::WireTopicState;
+        let lines = render_navigator_lines(
+            &BaysSection::default(),
+            &LoomsSection::default(),
+            FilterChip::All,
+            0,
+            None,
+            Some(WireTopicState::Live),
+        );
+        assert!(!lines.iter().any(|l| l.contains('⟨')));
+    }
+
+    #[test]
+    fn reported_degraded_state_appends_its_banner_as_the_last_line() {
+        use ll_navigator::topic::WireTopicState;
+        let lines = render_navigator_lines(
+            &BaysSection::default(),
+            &LoomsSection::default(),
+            FilterChip::All,
+            0,
+            None,
+            Some(WireTopicState::Degraded),
+        );
+        assert_eq!(lines.last(), Some(&"⟨topic degraded⟩".to_owned()));
+    }
+
+    #[test]
+    fn reported_down_state_appends_its_banner_as_the_last_line() {
+        use ll_navigator::topic::WireTopicState;
+        let lines = render_navigator_lines(
+            &BaysSection::default(),
+            &LoomsSection::default(),
+            FilterChip::All,
+            0,
+            None,
+            Some(WireTopicState::Down),
+        );
+        assert_eq!(lines.last(), Some(&"⟨topic down⟩".to_owned()));
+    }
+
+    #[test]
+    fn reported_stale_state_appends_its_banner_as_the_last_line() {
+        use ll_navigator::topic::WireTopicState;
+        let lines = render_navigator_lines(
+            &BaysSection::default(),
+            &LoomsSection::default(),
+            FilterChip::All,
+            0,
+            None,
+            Some(WireTopicState::Stale),
+        );
+        assert_eq!(lines.last(), Some(&"⟨topic stale⟩".to_owned()));
+    }
+
+    #[test]
+    fn local_staleness_banner_takes_precedence_over_a_reported_state() {
+        use ll_navigator::topic::WireTopicState;
+        // The absence of frames is the stronger signal: once the local
+        // staleness clock fires, the (old) frame's self-reported state is
+        // no longer trustworthy and only the stale banner renders.
+        let lines = render_navigator_lines(
+            &BaysSection::default(),
+            &LoomsSection::default(),
+            FilterChip::All,
+            0,
+            Some(9),
+            Some(WireTopicState::Degraded),
+        );
+        assert_eq!(lines.last(), Some(&"⟨stale 9s⟩".to_owned()));
+        assert!(!lines.iter().any(|l| l.contains("topic degraded")));
     }
 
     #[test]
@@ -226,7 +319,7 @@ mod sidebar_tests {
             bay_row("first", 1, AttentionClass::Idle, AttentionCounts::default(), false, ""),
             bay_row("second", 2, AttentionClass::Idle, AttentionCounts::default(), false, ""),
         ]);
-        let lines = render_navigator_lines(&bays, &LoomsSection::default(), FilterChip::All, 0, None);
+        let lines = render_navigator_lines(&bays, &LoomsSection::default(), FilterChip::All, 0, None, None);
         let first_pos = lines.iter().position(|l| l.contains("first")).expect("present");
         let second_pos = lines.iter().position(|l| l.contains("second")).expect("present");
         assert!(first_pos < second_pos);
@@ -239,7 +332,7 @@ mod sidebar_tests {
         // *data* rows specifically, not the whole rendered output.
         let bays = BaysSection::new(vec![bay_row("a", 1, AttentionClass::Working, AttentionCounts::default(), false, "")]);
         let looms = LoomsSection::new(vec![loom_row("x", AttentionClass::Idle, "claude")]);
-        let lines = render_navigator_lines(&bays, &looms, FilterChip::All, 0, None);
+        let lines = render_navigator_lines(&bays, &looms, FilterChip::All, 0, None, None);
         let bay_row_line = lines.iter().find(|l| l.contains('a')).expect("bay row present");
         let loom_row_line = lines.iter().find(|l| l.contains('x')).expect("loom row present");
         assert!(!bay_row_line.contains('⛔'));

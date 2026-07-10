@@ -286,6 +286,15 @@ pub struct StrideReport {
     /// runs unconditionally regardless of whether its surface's files
     /// exist.
     pub checks_run: usize,
+    /// The named (non-`TreeWide`) surfaces that actually contributed at
+    /// least one scanned `.rs` file. A surface whose declared root(s) are
+    /// all absent (renamed/moved/never-built) is simply NOT in this list.
+    /// This is the honest accounting behind [`Self::missing_named_surfaces`]
+    /// (LLBUG-009): the check matrix runs unconditionally and reports
+    /// `checks_run=30` even for an absent surface, so without this a
+    /// vanished surface's six checks would silently produce nothing and the
+    /// report would read clean — indistinguishable from a real clean scan.
+    pub scanned_named_surfaces: Vec<Surface>,
 }
 
 impl StrideReport {
@@ -293,6 +302,27 @@ impl StrideReport {
     #[must_use]
     pub fn is_clean(&self) -> bool {
         self.findings.is_empty()
+    }
+
+    /// The named (non-`TreeWide`) surfaces whose declared root(s) were ALL
+    /// absent, so the surface contributed zero files and its six checks had
+    /// nothing to run against (LLBUG-009).
+    ///
+    /// On a partial fixture tree an absent surface is legitimate ("not built
+    /// yet") and is deliberately NOT a finding — `checks_run` stays 30 and
+    /// [`Self::is_clean`] may still be true. But on the real, complete tree
+    /// every named surface MUST be present; a non-empty result here means a
+    /// surface directory was renamed/moved/deleted and its checks silently
+    /// vanished. The live `GATE-LL-9` acceptance suite (`tests/stride.rs`)
+    /// asserts this stays empty on the real workspace, turning the former
+    /// fail-open ("clean because the surface disappeared") into a hard test
+    /// failure.
+    #[must_use]
+    pub fn missing_named_surfaces(&self) -> Vec<Surface> {
+        Surface::all()
+            .into_iter()
+            .filter(|surface| !self.scanned_named_surfaces.contains(surface))
+            .collect()
     }
 
     /// Count of `Critical`/`High` findings -- `GATE-LL-9`'s BLOCK rule
@@ -486,9 +516,26 @@ fn first_line_of(file: &FileScan, marker: &str) -> Option<usize> {
     None
 }
 
-/// Finds every file in `files` where `second_marker` appears with
-/// `first_marker` either absent entirely or appearing textually AFTER it
-/// (see this module's docs, "Ordering-check limitation").
+/// Finds every file in `files` where `second_marker` appears without being
+/// properly gated by `first_marker`. A file is flagged when: (a)
+/// `first_marker` is absent entirely; (b) the first `first_marker` appears
+/// textually AFTER the first `second_marker`; or (c) the file contains MORE
+/// `second_marker` occurrences than `first_marker` occurrences — a strictly
+/// ungated seal riding behind an already-gated pair.
+///
+/// # LLBUG-008: why the count check (c) exists
+///
+/// Comparing only the FIRST occurrence of each marker (checks a/b) leaves a
+/// blind spot: a file whose first acquire correctly precedes its first seal
+/// still passes even if a LATER `sink.seal(` has no matching acquire (e.g.
+/// `let p = acquire(); sink.seal(a); sink.seal(b);` — one acquire, two
+/// seals, so seal `b` is ungated). Requiring at least as many acquisitions
+/// as seals closes that per-file hole. The co-location law (ruling 3036: a
+/// permit is acquired on the SAME delivery path immediately before its
+/// seal) makes a 1:1 acquire:seal ratio the intended shape, so this is a
+/// tightening of the real invariant, not an over-restriction — a genuine
+/// `for` loop that acquires-then-seals once per iteration is 1:1 textually
+/// and still passes.
 fn ordering_violations(files: &[FileScan], first_marker: &str, second_marker: &str) -> Vec<(PathBuf, String)> {
     let mut hits = Vec::new();
     for f in files {
@@ -496,14 +543,28 @@ fn ordering_violations(files: &[FileScan], first_marker: &str, second_marker: &s
             continue;
         };
         match first_line_of(f, first_marker) {
-            None => hits.push((
-                f.path.clone(),
-                format!("'{second_marker}' is present but '{first_marker}' never appears before it (or at all)"),
-            )),
+            None => {
+                hits.push((
+                    f.path.clone(),
+                    format!("'{second_marker}' is present but '{first_marker}' never appears before it (or at all)"),
+                ));
+                continue;
+            }
             Some(first_idx) if first_idx > second_idx => {
                 hits.push((f.path.clone(), format!("'{first_marker}' appears AFTER '{second_marker}' (wrong order)")));
+                continue;
             }
             Some(_) => {}
+        }
+        let second_count = count_marker(std::slice::from_ref(f), second_marker, false);
+        let first_count = count_marker(std::slice::from_ref(f), first_marker, false);
+        if second_count > first_count {
+            hits.push((
+                f.path.clone(),
+                format!(
+                    "{second_count} '{second_marker}' occurrence(s) but only {first_count} '{first_marker}' -- at least one seal is not individually gated"
+                ),
+            ));
         }
     }
     hits
@@ -1029,7 +1090,6 @@ fn dispatch_checks(files: &[FileScan]) -> Vec<StrideFinding> {
     let mut out = Vec::new();
     let without_permit_rs = exclude_named(files, "permit.rs");
     let error_rs = only_named(files, "error.rs");
-    let queue_rs = only_named(files, "queue.rs");
 
     out.extend(banned(
         &without_permit_rs,
@@ -1110,8 +1170,15 @@ fn dispatch_checks(files: &[FileScan]) -> Vec<StrideFinding> {
         DISPATCH_PATH,
     ));
 
+    // LLBUG-008: scan EVERY dispatch-surface file (except permit.rs, which
+    // only DEFINES `SendPermit` and exercises it in its own tests), not just
+    // queue.rs. The permit-before-seal invariant must hold on whatever file a
+    // `sink.seal(` lives on; scoping the check to queue.rs let an ungated
+    // seal added to any sibling dispatch file pass GATE-LL-9 clean. Files
+    // with no `sink.seal(` are skipped by `ordering_violations` itself, so
+    // widening the scope cannot manufacture a false finding.
     out.extend(require_ordering(
-        &queue_rs,
+        &without_permit_rs,
         "SendPermit::acquire(",
         "sink.seal(",
         CheckMeta {
@@ -1167,6 +1234,21 @@ pub fn run_stride_pass(workspace_root: &Path) -> io::Result<StrideReport> {
     let bridges = load_surface(workspace_root, Surface::Bridges)?;
     let dispatch = load_surface(workspace_root, Surface::Dispatch)?;
 
+    // LLBUG-009: record which named surfaces actually contributed files, so a
+    // renamed/moved surface (which loads zero files and silently drops its
+    // six checks) is caller-detectable via `missing_named_surfaces()` rather
+    // than masquerading as a clean scan.
+    let scanned_named_surfaces = [
+        (Surface::Glass, &glass),
+        (Surface::Installer, &installer),
+        (Surface::Socket, &socket),
+        (Surface::Bridges, &bridges),
+        (Surface::Dispatch, &dispatch),
+    ]
+    .into_iter()
+    .filter_map(|(surface, files)| (!files.is_empty()).then_some(surface))
+    .collect();
+
     let mut findings = Vec::new();
     findings.extend(glass_checks(&glass));
     findings.extend(installer_checks(&installer));
@@ -1177,6 +1259,7 @@ pub fn run_stride_pass(workspace_root: &Path) -> io::Result<StrideReport> {
     let mut report = StrideReport {
         findings,
         checks_run: Surface::all().len() * StrideCategory::all().len(),
+        scanned_named_surfaces,
     };
     report.sort_stable();
     Ok(report)
@@ -1225,6 +1308,19 @@ fn secrets_derived_debug_leak(files: &[FileScan]) -> Vec<StrideFinding> {
                 continue;
             }
             if !(line.contains("#[derive(") && line.contains("Debug")) {
+                continue;
+            }
+            // LLBUG-007/024 (single-line blind spot): the forward scan below
+            // starts at idx+1 and so never inspects the derive line ITSELF.
+            // A one-line `#[derive(Debug)] struct FooSecret(String);` (the
+            // attribute and the type declaration on the SAME physical line)
+            // therefore slipped past entirely. Check the derive line for an
+            // inline type declaration first, mirroring the multi-line arm's
+            // own name/decl test, before falling through to the forward scan
+            // for the conventional attribute-then-decl-on-next-line shape.
+            let inline_decl = line.contains("struct ") || line.contains("enum ");
+            if inline_decl && contains_ignore_ascii_case(line, "secret") {
+                out.push(StrideFinding::from_meta(meta, f.path.clone(), idx + 1, line.trim().to_string()));
                 continue;
             }
             let mut j = idx + 1;
@@ -1541,6 +1637,36 @@ mod tests {
         let report = run_stride_pass(&dir).expect("scan");
         assert!(report.is_clean());
         assert_eq!(report.checks_run, 30);
+    }
+
+    #[test]
+    fn all_surfaces_absent_reports_every_named_surface_missing() {
+        // LLBUG-009: an empty tree is still "clean" by design (nothing built
+        // yet), but the report must now HONESTLY account that no named
+        // surface was scanned -- the signal a caller uses to tell a genuine
+        // clean scan from a vanished-surface fail-open.
+        let dir = scratch_dir("all_surfaces_absent");
+        let report = run_stride_pass(&dir).expect("scan");
+        assert!(report.is_clean());
+        assert_eq!(report.missing_named_surfaces().len(), Surface::all().len());
+    }
+
+    #[test]
+    fn a_renamed_surface_directory_is_reported_missing_not_silently_clean() {
+        // LLBUG-009: populate four surfaces and leave the dispatch surface's
+        // directory absent (exactly what a rename/move does). The scan stays
+        // "clean" (no findings) by design, but the vanished surface is now
+        // DETECTABLE via missing_named_surfaces(), closing the fail-open where
+        // six checks silently drop while checks_run still reports 30.
+        let dir = scratch_dir("renamed_surface_detected");
+        write_file(&dir.join("crates/ll-glass/src/modules/x.rs"), "pub fn r() -> u32 {\n    1\n}\n");
+        write_file(&dir.join("crates/ll-agent/src/authority/installer.rs"), "pub fn i() -> u32 {\n    1\n}\n");
+        write_file(&dir.join("crates/ll-daemon/src/socket.rs"), "pub fn s() -> u32 {\n    1\n}\n");
+        write_file(&dir.join("crates/ll-comms/src/bridges/b.rs"), "pub fn b() -> u32 {\n    1\n}\n");
+        // crates/ll-comms/src/dispatch deliberately absent (the "renamed" surface).
+        let report = run_stride_pass(&dir).expect("scan");
+        let missing = report.missing_named_surfaces();
+        assert_eq!(missing, vec![Surface::Dispatch], "only the absent dispatch surface must be reported missing: {missing:?}");
     }
 
     // ---- Glass: seeded-violation RED tests -------------------------------------
@@ -2047,6 +2173,50 @@ mod tests {
         assert!(report.findings_for(Surface::Dispatch, StrideCategory::ElevationOfPrivilege).is_empty());
     }
 
+    #[test]
+    fn dispatch_ungated_sink_seal_in_a_sibling_file_is_flagged() {
+        // LLBUG-008 (scope): the ordering check used to scan only queue.rs, so
+        // an ungated `sink.seal(` added to ANY other dispatch-surface file
+        // passed clean. It must now be caught wherever it lives.
+        let dir = scratch_dir("dispatch_seal_sibling_file");
+        write_dispatch_file(&dir, "delivery.rs", "pub fn deliver(sink: &dyn Sink) {\n    sink.seal(\"d1\");\n}\n");
+        let report = run_stride_pass(&dir).expect("scan");
+        let found = report.findings_for(Surface::Dispatch, StrideCategory::ElevationOfPrivilege);
+        assert_eq!(found.len(), 1, "an ungated seal in a sibling dispatch file must be flagged: {found:?}");
+        assert_eq!(found[0].severity, Severity::Critical);
+    }
+
+    #[test]
+    fn dispatch_second_ungated_seal_behind_a_gated_pair_is_flagged() {
+        // LLBUG-008 (first-occurrence blind spot): a file whose FIRST acquire
+        // correctly precedes its FIRST seal still hid a LATER seal with no
+        // matching acquire. Two seals + one acquire now flags via the count
+        // check.
+        let dir = scratch_dir("dispatch_second_ungated_seal");
+        write_dispatch_file(
+            &dir,
+            "queue.rs",
+            "pub fn dispatch(sink: &dyn Sink) {\n    let _ = SendPermit::acquire(&d);\n    sink.seal(\"gated\");\n    sink.seal(\"ungated\");\n}\n",
+        );
+        let report = run_stride_pass(&dir).expect("scan");
+        let found = report.findings_for(Surface::Dispatch, StrideCategory::ElevationOfPrivilege);
+        assert_eq!(found.len(), 1, "a second ungated seal must be flagged even behind a gated pair: {found:?}");
+    }
+
+    #[test]
+    fn dispatch_one_acquire_per_seal_across_two_deliveries_passes() {
+        // The count check must not false-positive the legitimate 1:1 shape:
+        // two deliveries, each acquiring then sealing exactly once.
+        let dir = scratch_dir("dispatch_two_gated_pairs");
+        write_dispatch_file(
+            &dir,
+            "queue.rs",
+            "pub fn a(sink: &dyn Sink) {\n    let _ = SendPermit::acquire(&d);\n    sink.seal(\"a\");\n}\npub fn b(sink: &dyn Sink) {\n    let _ = SendPermit::acquire(&d);\n    sink.seal(\"b\");\n}\n",
+        );
+        let report = run_stride_pass(&dir).expect("scan");
+        assert!(report.findings_for(Surface::Dispatch, StrideCategory::ElevationOfPrivilege).is_empty());
+    }
+
     // ---- Secrets scan -----------------------------------------------------------
 
     fn secrets_scratch(name: &str) -> PathBuf {
@@ -2065,6 +2235,34 @@ mod tests {
             findings.iter().filter(|f| f.check_id == "secrets-no-derived-debug-on-secret-type").count(),
             1
         );
+    }
+
+    #[test]
+    fn secrets_scan_flags_single_line_derive_debug_on_secret_named_struct() {
+        // LLBUG-007/024: the forward scan started at idx+1 and so never
+        // inspected the derive line itself, letting a one-line
+        // `#[derive(Debug)] struct FooSecret(String);` (attribute + decl on
+        // the SAME physical line) slip past the Critical leak check.
+        let dir = secrets_scratch("single_line_derived_debug");
+        write_file(
+            &dir.join("crates/ll-router/src/inline.rs"),
+            "#[derive(Debug)] pub struct FooSecret(String);\n",
+        );
+        let findings = run_secrets_scan(&dir).expect("scan");
+        assert_eq!(
+            findings.iter().filter(|f| f.check_id == "secrets-no-derived-debug-on-secret-type").count(),
+            1,
+            "a single-line derive+decl on a Secret-named type must be flagged: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn secrets_scan_single_line_derive_debug_on_a_non_secret_type_passes() {
+        // The single-line detection must not over-fire on a non-Secret type.
+        let dir = secrets_scratch("single_line_non_secret");
+        write_file(&dir.join("crates/ll-router/src/inline_ok.rs"), "#[derive(Debug)] pub struct PlainRow(u32);\n");
+        let findings = run_secrets_scan(&dir).expect("scan");
+        assert!(findings.iter().all(|f| f.check_id != "secrets-no-derived-debug-on-secret-type"));
     }
 
     #[test]

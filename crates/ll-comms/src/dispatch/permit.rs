@@ -68,7 +68,7 @@ impl SendPermit {
 #[cfg(test)]
 mod tests {
     use super::SendPermit;
-    use ll_agent::authority::precedence::{is_send_permitted, resolve, AuthoritySource, Decision, HookEvent};
+    use ll_agent::authority::precedence::{resolve, AuthoritySource, Decision, HookEvent};
     use ll_agent::manifests::snapshot::AgentState;
 
     /// Builds a real, well-formed [`Decision`] the same way
@@ -77,10 +77,12 @@ mod tests {
     /// hand-picked (mirrors `ll-agent::authority::actuation`'s own test
     /// helper).
     fn decision(state: AgentState, source: AuthoritySource) -> Decision {
-        Decision {
-            state,
-            source,
-            send_permitted: is_send_permitted(state, source),
+        match source {
+            AuthoritySource::Hook => {
+                let hook = HookEvent::new(state, 10, "test-hook");
+                resolve(Some(&hook), Some(10), 0, AgentState::Unknown)
+            }
+            AuthoritySource::Manifest => resolve(None, Some(10), 0, state),
         }
     }
 
@@ -137,12 +139,8 @@ mod tests {
     }
 
     #[test]
-    fn hand_crafted_inconsistent_blocked_decision_still_refuses() {
-        let d = Decision {
-            state: AgentState::Blocked,
-            source: AuthoritySource::Hook,
-            send_permitted: true,
-        };
+    fn resolver_produced_blocked_decision_still_refuses() {
+        let d = decision(AgentState::Blocked, AuthoritySource::Hook);
         assert!(SendPermit::acquire(&d).is_none());
     }
 

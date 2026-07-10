@@ -28,6 +28,12 @@ const READBACK_SEAL_ACTION: &str = "readback.seal";
 /// long-lived subscription cannot grow without bound.
 pub const MAX_CAPTURED_FRAMES: usize = 200;
 
+/// Maximum distinct capture buffers held by one daemon instance.
+pub const MAX_CAPTURES: usize = 256;
+
+/// Maximum byte length of a capture identifier.
+pub const MAX_CAPTURE_ID_BYTES: usize = 128;
+
 /// A readback-ledger operation was rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadbackError {
@@ -44,6 +50,10 @@ pub enum ReadbackError {
     /// [`ll_core::CoreError`], stringified — e.g. a blank `actor` or a
     /// malformed `ts`).
     Receipt(String),
+    /// The capture identifier was empty, oversized, or contained controls.
+    InvalidCaptureId,
+    /// The bounded capture registry is full.
+    CaptureCapacityReached,
 }
 
 impl core::fmt::Display for ReadbackError {
@@ -55,6 +65,8 @@ impl core::fmt::Display for ReadbackError {
                 write!(f, "capture '{capture_id}' is not known (call readback.subscribe first)")
             }
             ReadbackError::Receipt(reason) => write!(f, "failed to mint readback.seal receipt: {reason}"),
+            ReadbackError::InvalidCaptureId => write!(f, "capture id is empty, oversized, or contains controls"),
+            ReadbackError::CaptureCapacityReached => write!(f, "readback capture capacity reached"),
         }
     }
 }
@@ -119,14 +131,24 @@ impl ReadbackLedger {
     /// registered [`crate::topics::TOPIC_REGISTRY`] row, or
     /// [`ReadbackError::ReservedTopic`] if it names a reserved row.
     pub fn subscribe(&self, capture_id: impl Into<String>, topic: impl Into<String>) -> Result<(), ReadbackError> {
+        let capture_id = capture_id.into();
+        if capture_id.is_empty()
+            || capture_id.len() > MAX_CAPTURE_ID_BYTES
+            || capture_id.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        {
+            return Err(ReadbackError::InvalidCaptureId);
+        }
         let topic = topic.into();
         let spec = find_topic(&topic).ok_or_else(|| ReadbackError::UnknownTopic(topic.clone()))?;
         if spec.reserved {
             return Err(ReadbackError::ReservedTopic(topic));
         }
         let mut captures = self.captures.lock().unwrap_or_else(PoisonError::into_inner);
+        if !captures.contains_key(&capture_id) && captures.len() >= MAX_CAPTURES {
+            return Err(ReadbackError::CaptureCapacityReached);
+        }
         captures.insert(
-            capture_id.into(),
+            capture_id,
             CaptureBuffer {
                 topic,
                 frames: VecDeque::new(),
@@ -238,6 +260,9 @@ impl ReadbackLedger {
 /// Mints and appends one `"readback.seal"` receipt into `chain`, returning
 /// its freshly assigned identifier.
 fn mint_seal_receipt(chain: &mut ReceiptChain, actor: &str, ts: &str, evidence: Vec<Evidence>) -> Result<String, String> {
+    if chain.len() >= crate::MAX_RUNTIME_RECEIPTS {
+        return Err("runtime receipt capacity reached".to_string());
+    }
     let receipt_id = ReceiptId::new(format!("readback-{:04}", chain.len())).map_err(|err| err.to_string())?;
     let id_text = receipt_id.as_str().to_string();
     let receipt = LatticeReceipt::new(
@@ -372,6 +397,27 @@ mod tests {
         assert_eq!(dump_a.frames.len(), 2);
         assert_eq!(dump_b.frames.len(), 1);
         assert_eq!(dump_b.frames[0].payload, json!(2));
+    }
+
+    #[test]
+    fn subscribe_enforces_capture_identity_and_registry_bounds() {
+        let ledger = ReadbackLedger::new();
+        for invalid in ["", "contains space", "line\nbreak"] {
+            assert_eq!(
+                ledger.subscribe(invalid, "lattice://spine"),
+                Err(ReadbackError::InvalidCaptureId)
+            );
+        }
+        for index in 0..super::MAX_CAPTURES {
+            ledger
+                .subscribe(format!("cap-{index}"), "lattice://spine")
+                .expect("within capacity");
+        }
+        assert_eq!(
+            ledger.subscribe("one-too-many", "lattice://spine"),
+            Err(ReadbackError::CaptureCapacityReached)
+        );
+        assert!(ledger.subscribe("cap-0", "lattice://navigator").is_ok());
     }
 
     #[test]

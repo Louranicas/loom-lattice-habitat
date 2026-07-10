@@ -22,8 +22,9 @@
 //! already establishes for `ll_daemon::socket::SOCKET_FILE_NAME`. Starting
 //! the daemon means spawning the compiled `lattice-daemon` **binary** as a
 //! child process (never linking its `runtime::bind_and_serve` in-process);
-//! stopping it means signaling that process's PID, read from the PID file
-//! `ll_daemon::runtime::bind_and_serve` writes at bind time.
+//! stopping it means reading the PID file through a no-follow descriptor,
+//! verifying that PID against the listener's kernel peer credentials, and
+//! signaling the pinned process through a Linux pidfd.
 //!
 //! Test-only exception: this crate's `[dev-dependencies]` already carry
 //! `ll-daemon` (for `tests/json_parity.rs`), so `#[cfg(test)]` code in this
@@ -39,9 +40,14 @@
 //! connect probe (and, for `stop`, a real post-signal re-probe) backing
 //! that claim.
 
+use std::ffi::OsStr;
+use std::io::Read as _;
+use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitCode, Stdio};
+#[cfg(test)]
+use std::process::ExitStatus;
 use std::time::{Duration, Instant};
 
 use clap::Subcommand;
@@ -59,10 +65,8 @@ pub enum DaemonAction {
     /// Report the daemon's own runtime status — a real, honest connect
     /// probe against `lattice.sock`, never a fabricated "running".
     Status,
-    /// Gracefully stop the daemon: reads its PID file, sends `SIGTERM` (via
-    /// the system `kill` utility — this crate is `#![forbid(unsafe_code)]`
-    /// and has no direct syscall access to signal an arbitrary PID), and
-    /// waits for the socket to disappear.
+    /// Gracefully stop the daemon after binding its PID file to the live
+    /// listener's kernel credentials, then wait for the socket to disappear.
     Stop,
     /// Reload the daemon's configuration (not implemented at this phase).
     ReloadConfig,
@@ -151,6 +155,9 @@ fn wait_for_presence(socket_path: &Path, target: Presence, timeout: Duration, po
 /// `lattice.sock` at bind time (re-derived here — see this module's docs).
 const PID_FILE_NAME: &str = "lattice-daemon.pid";
 
+/// Maximum accepted daemon PID-file size before parsing.
+const MAX_PIDFILE_BYTES: u64 = 32;
+
 /// The outcome of reading a daemon's PID file (LOW fix: distinguishes
 /// legitimately-absent from present-but-damaged, which `read_pid`'s old
 /// `Option<u32>` collapsed into a single `None`).
@@ -173,15 +180,100 @@ enum PidFileState {
 /// exists but is unreadable or does not parse as a `u32`"
 /// ([`PidFileState::Corrupt`]).
 fn read_pid(socket_dir: &Path) -> PidFileState {
-    let path = socket_dir.join(PID_FILE_NAME);
-    match std::fs::read_to_string(&path) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => PidFileState::Absent,
-        Err(_) => PidFileState::Corrupt,
-        Ok(contents) => match contents.trim().parse::<u32>() {
-            Ok(pid) => PidFileState::Present(pid),
-            Err(_) => PidFileState::Corrupt,
-        },
+    let dir_fd = match pin_existing_directory(socket_dir) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return PidFileState::Absent,
+        Err(_) => return PidFileState::Corrupt,
+    };
+    let fd = match rustix::fs::openat(
+        &dir_fd,
+        PID_FILE_NAME,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return PidFileState::Absent,
+        Err(_) => return PidFileState::Corrupt,
+    };
+    let stat = match rustix::fs::fstat(&fd) {
+        Ok(stat)
+            if rustix::fs::FileType::from_raw_mode(stat.st_mode)
+                == rustix::fs::FileType::RegularFile =>
+        {
+            stat
+        }
+        Ok(_) | Err(_) => return PidFileState::Corrupt,
+    };
+    if u64::try_from(stat.st_size).unwrap_or(u64::MAX) > MAX_PIDFILE_BYTES {
+        return PidFileState::Corrupt;
     }
+    let mut bytes = Vec::new();
+    if std::fs::File::from(fd)
+        .take(MAX_PIDFILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_PIDFILE_BYTES
+    {
+        return PidFileState::Corrupt;
+    }
+    let Ok(contents) = String::from_utf8(bytes) else {
+        return PidFileState::Corrupt;
+    };
+    match contents
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    {
+        Some(pid) => PidFileState::Present(
+            u32::try_from(pid.as_raw_nonzero().get()).unwrap_or(u32::MAX),
+        ),
+        None => PidFileState::Corrupt,
+    }
+}
+
+fn pin_existing_directory(path: &Path) -> Result<OwnedFd, rustix::io::Errno> {
+    let mut components = path.components().peekable();
+    let mut fd = if matches!(components.peek(), Some(std::path::Component::RootDir)) {
+        components.next();
+        rustix::fs::open(
+            "/",
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?
+    } else {
+        rustix::fs::open(
+            ".",
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?
+    };
+    for component in components {
+        let name = match component {
+            std::path::Component::Normal(name) => name,
+            std::path::Component::ParentDir => OsStr::new(".."),
+            std::path::Component::CurDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => continue,
+        };
+        fd = rustix::fs::openat(
+            &fd,
+            name,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?;
+    }
+    Ok(fd)
 }
 
 // ── spawning the daemon binary ──────────────────────────────────────────
@@ -237,11 +329,69 @@ fn spawn_daemon(binary: &Path) -> std::io::Result<Child> {
         .spawn()
 }
 
-/// Sends `SIGTERM` to `pid` via the system `kill` utility (never a raw
-/// syscall: this crate is `#![forbid(unsafe_code)]` and carries no `libc`/
-/// `nix` dependency to make one safely).
+/// Test-only compatibility helper for the legacy command-based signal path.
+#[cfg(test)]
 fn send_terminate(pid: u32) -> std::io::Result<ExitStatus> {
     Command::new("kill").arg("-TERM").arg(pid.to_string()).status()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VerifiedSignalError {
+    PeerMismatch { claimed: u32, actual: u32 },
+    Other(String),
+}
+
+#[cfg(target_os = "linux")]
+fn terminate_verified_peer(socket_path: &Path, claimed_pid: u32) -> Result<(), VerifiedSignalError> {
+    let raw_pid = i32::try_from(claimed_pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+        .ok_or_else(|| {
+            VerifiedSignalError::Other(
+                "pid file does not contain a positive platform PID".to_string(),
+            )
+        })?;
+    // Open first: the pidfd pins this process before the socket identity is
+    // checked, so PID reuse cannot redirect the eventual signal.
+    let pidfd = rustix::process::pidfd_open(
+        raw_pid,
+        rustix::process::PidfdFlags::empty(),
+    )
+    .map_err(|error| VerifiedSignalError::Other(format!("pidfd_open failed: {error}")))?;
+    let stream = UnixStream::connect(socket_path)
+        .map_err(|error| VerifiedSignalError::Other(format!("socket reconnect failed: {error}")))?;
+    let credentials = rustix::net::sockopt::get_socket_peercred(&stream)
+        .map_err(|error| VerifiedSignalError::Other(format!("SO_PEERCRED failed: {error}")))?;
+    let expected_uid = rustix::process::getuid();
+    if credentials.uid != expected_uid {
+        return Err(VerifiedSignalError::Other(format!(
+            "listener uid {} does not match client uid {}",
+            credentials.uid.as_raw(),
+            expected_uid.as_raw()
+        )));
+    }
+    let actual_pid =
+        u32::try_from(credentials.pid.as_raw_nonzero().get()).unwrap_or(u32::MAX);
+    if actual_pid != claimed_pid {
+        return Err(VerifiedSignalError::PeerMismatch {
+            claimed: claimed_pid,
+            actual: actual_pid,
+        });
+    }
+    rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::Term)
+        .map_err(|error| {
+            VerifiedSignalError::Other(format!("pidfd_send_signal failed: {error}"))
+        })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn terminate_verified_peer(
+    _socket_path: &Path,
+    _claimed_pid: u32,
+) -> Result<(), VerifiedSignalError> {
+    Err(VerifiedSignalError::Other(
+        "verified daemon termination requires Linux SO_PEERCRED and pidfd support".to_string(),
+    ))
 }
 
 // ── start ────────────────────────────────────────────────────────────────
@@ -380,10 +530,10 @@ enum StopOutcome {
     /// `SIGTERM` was sent but the socket was still present after the
     /// timeout.
     StopTimedOut(u32),
-    /// The `kill` command itself ran but reported a non-zero exit.
-    KillCommandFailed(u32, Option<i32>),
-    /// The `kill` command could not even be run (e.g. not on `PATH`).
-    KillCommandErrored(u32, String),
+    /// The PID file did not name the process that owns the live listener.
+    PidPeerMismatch { claimed: u32, actual: u32 },
+    /// Kernel peer verification or pidfd signaling failed closed.
+    VerifiedSignalFailed(u32, String),
 }
 
 /// Stops a daemon at `socket_path` (bound under `socket_dir`), reading its
@@ -395,15 +545,19 @@ fn stop_daemon_at(socket_path: &Path, socket_dir: &Path, timeout: Duration, poll
         Presence::Listening => match read_pid(socket_dir) {
             PidFileState::Absent => StopOutcome::NoPidfile,
             PidFileState::Corrupt => StopOutcome::PidfileCorrupt,
-            PidFileState::Present(pid) => match send_terminate(pid) {
-                Ok(status) if status.success() => {
+            PidFileState::Present(pid) => match terminate_verified_peer(socket_path, pid) {
+                Ok(()) => {
                     match wait_for_presence(socket_path, Presence::Absent, timeout, poll_interval) {
                         Presence::Absent => StopOutcome::Stopped(pid),
                         _still_present => StopOutcome::StopTimedOut(pid),
                     }
                 }
-                Ok(status) => StopOutcome::KillCommandFailed(pid, status.code()),
-                Err(err) => StopOutcome::KillCommandErrored(pid, err.to_string()),
+                Err(VerifiedSignalError::PeerMismatch { claimed, actual }) => {
+                    StopOutcome::PidPeerMismatch { claimed, actual }
+                }
+                Err(VerifiedSignalError::Other(reason)) => {
+                    StopOutcome::VerifiedSignalFailed(pid, reason)
+                }
             },
         },
     }
@@ -478,25 +632,29 @@ fn handle_stop(json_flag: bool) -> ExitCode {
             );
             ExitCode::from(2)
         }
-        StopOutcome::KillCommandFailed(pid, code) => {
+        StopOutcome::PidPeerMismatch { claimed, actual } => {
             emit(
                 json_flag,
                 "stop",
-                "kill-failed",
+                "pid-peer-mismatch",
                 &socket_path,
-                Some(pid),
-                Some(&format!("the 'kill' command exited with status {code:?}")),
+                Some(claimed),
+                Some(&format!(
+                    "PID file names {claimed}, but the live socket listener is process {actual}; refusing to signal"
+                )),
             );
             ExitCode::from(2)
         }
-        StopOutcome::KillCommandErrored(pid, reason) => {
+        StopOutcome::VerifiedSignalFailed(pid, reason) => {
             emit(
                 json_flag,
                 "stop",
-                "kill-errored",
+                "verified-signal-failed",
                 &socket_path,
                 Some(pid),
-                Some(&format!("could not run the 'kill' command: {reason}")),
+                Some(&format!(
+                    "could not verify and signal the socket-owning daemon: {reason}"
+                )),
             );
             ExitCode::from(2)
         }
@@ -548,7 +706,7 @@ fn report_usage_error(_json_flag: bool, verb: &str, message: &str) -> ExitCode {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{symlink, PermissionsExt};
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -573,19 +731,38 @@ mod tests {
         std::fs::write(dir.join(PID_FILE_NAME), pid.to_string()).expect("write pidfile");
     }
 
-    /// A panic-safe test fixture cleanup guard: kills and reaps `child` on
-    /// drop (including an unwinding panic from a failed assertion), and
-    /// keeps `_listener`'s fd open for exactly as long as the guard itself
-    /// is alive (never read directly — held purely for its `Drop` timing).
+    fn spawn_socket_child(path: &std::path::Path) -> std::process::Child {
+        let child = std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(8); time.sleep(30)",
+                &path.display().to_string(),
+            ])
+            .spawn()
+            .expect("spawn socket-owning child");
+        assert_eq!(
+            wait_for_presence(
+                path,
+                Presence::Listening,
+                Duration::from_secs(3),
+                Duration::from_millis(10),
+            ),
+            Presence::Listening
+        );
+        child
+    }
+
+    /// A panic-safe test fixture cleanup guard.
     struct ChildCleanup {
         child: std::process::Child,
-        _listener: UnixListener,
+        socket_path: PathBuf,
     }
 
     impl Drop for ChildCleanup {
         fn drop(&mut self) {
             let _ = self.child.kill();
             let _ = self.child.wait();
+            let _ = std::fs::remove_file(&self.socket_path);
         }
     }
 
@@ -737,6 +914,32 @@ mod tests {
         let dir = unique_test_dir();
         std::fs::write(dir.join(PID_FILE_NAME), "").expect("write");
         assert_eq!(read_pid(&dir), PidFileState::Corrupt);
+    }
+
+    #[test]
+    fn read_pid_refuses_symlinked_files_and_parent_directories() {
+        let dir = unique_test_dir();
+        let decoy = dir.join("decoy");
+        std::fs::write(&decoy, "4242").expect("write decoy");
+        symlink(&decoy, dir.join(PID_FILE_NAME)).expect("create pidfile symlink");
+        assert_eq!(read_pid(&dir), PidFileState::Corrupt);
+
+        let base = unique_test_dir();
+        let real = base.join("real");
+        std::fs::create_dir(&real).expect("create real dir");
+        write_pid(&real, 4242);
+        let alias = base.join("alias");
+        symlink(&real, &alias).expect("create parent symlink");
+        assert_eq!(read_pid(&alias), PidFileState::Corrupt);
+    }
+
+    #[test]
+    fn read_pid_refuses_zero_negative_and_oversized_platform_values() {
+        for raw in ["0", "-1", "2147483648"] {
+            let dir = unique_test_dir();
+            std::fs::write(dir.join(PID_FILE_NAME), raw).expect("write invalid pid");
+            assert_eq!(read_pid(&dir), PidFileState::Corrupt);
+        }
     }
 
     #[test]
@@ -981,15 +1184,7 @@ mod tests {
         let _guard = risky_op_guard().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = unique_test_dir();
         let path = dir.join("lattice.sock");
-        let listener = UnixListener::bind(&path).expect("bind the socket the child will not itself manage");
-        // The listener is bound by THIS process (so probe_presence sees
-        // Listening); the child is only the signal target standing in for
-        // "the daemon process" — it never touches the socket itself. To
-        // make the socket disappear once the child is killed (mirroring a
-        // real daemon's SIGTERM handler unlinking it), a companion thread
-        // watches the child and removes the socket file once `kill`
-        // succeeds and the child has exited.
-        let mut child = std::process::Command::new("sleep").arg("30").spawn().expect("spawn child");
+        let mut child = spawn_socket_child(&path);
         write_pid(&dir, child.id());
         let watch_path = path.clone();
         let watcher = std::thread::spawn(move || {
@@ -998,7 +1193,6 @@ mod tests {
         });
         let outcome = stop_daemon_at(&path, &dir, Duration::from_secs(3), Duration::from_millis(10));
         watcher.join().expect("watcher thread joins");
-        drop(listener);
         match outcome {
             StopOutcome::Stopped(_pid) => {}
             other => panic!("expected Stopped, got {other:?}"),
@@ -1006,14 +1200,21 @@ mod tests {
     }
 
     #[test]
-    fn stop_daemon_at_reports_kill_command_failed_for_an_implausible_pid() {
+    fn stop_daemon_at_refuses_a_pid_that_does_not_own_the_listener() {
         let _guard = risky_op_guard().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = unique_test_dir();
         let path = dir.join("lattice.sock");
         let _listener = UnixListener::bind(&path).expect("bind");
-        write_pid(&dir, 2_147_483_600);
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().expect("spawn victim");
+        write_pid(&dir, child.id());
         let outcome = stop_daemon_at(&path, &dir, Duration::from_millis(50), Duration::from_millis(10));
-        assert!(matches!(outcome, StopOutcome::KillCommandFailed(_, _)));
+        assert!(matches!(outcome, StopOutcome::PidPeerMismatch { .. }));
+        assert!(
+            child.try_wait().expect("inspect victim").is_none(),
+            "mismatched process must not be signaled"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]
@@ -1021,24 +1222,21 @@ mod tests {
         // The `StopTimedOut` path does not actually require the signaled
         // process to survive `SIGTERM` — it only requires the SOCKET FILE
         // to remain present, since `stop_daemon_at` waits for the socket
-        // to disappear, not for the process to exit. This fixture's
-        // `listener` is never dropped until this guard's own `Drop`, so
-        // the socket is guaranteed present for the whole wait regardless
-        // of whether the killed child dies quickly (it does — `sleep`
-        // does not ignore `SIGTERM`).
+        // to disappear, not for the process to exit. A Unix socket inode
+        // remains present after its owning child exits unless it is
+        // explicitly unlinked.
         let _guard = risky_op_guard().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = unique_test_dir();
         let path = dir.join("lattice.sock");
-        let listener = UnixListener::bind(&path).expect("bind");
-        let child = std::process::Command::new("sleep").arg("30").spawn().expect("spawn child");
+        let child = spawn_socket_child(&path);
         write_pid(&dir, child.id());
         // A panic-safe cleanup guard (`ChildCleanup`, defined at module
         // scope below): even if the assertion below fails, `Drop` still
-        // reaps the child and releases the listener, so this test never
+        // reaps the child and removes the socket, so this test never
         // leaks a stray process (LAWS: no stray processes after tests).
         let _cleanup = ChildCleanup {
             child,
-            _listener: listener,
+            socket_path: path.clone(),
         };
         let outcome = stop_daemon_at(&path, &dir, Duration::from_millis(80), Duration::from_millis(10));
         assert!(matches!(outcome, StopOutcome::StopTimedOut(_)));

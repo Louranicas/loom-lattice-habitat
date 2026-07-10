@@ -8,7 +8,7 @@
 use core::fmt;
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::id::MessageId;
@@ -17,7 +17,7 @@ use crate::id::MessageId;
 ///
 /// `params` defaults to JSON `null` when the field is omitted on the wire,
 /// matching the common "no-argument call" shape.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct Envelope {
     /// Correlation id echoed back on the matching [`crate::response::Response`].
     pub id: MessageId,
@@ -26,6 +26,30 @@ pub struct Envelope {
     /// Method arguments. Defaults to JSON `null` when the field is absent.
     #[serde(default)]
     pub params: Value,
+}
+
+impl<'de> Deserialize<'de> for Envelope {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct WireEnvelope {
+            id: MessageId,
+            method: String,
+            #[serde(default)]
+            params: Value,
+        }
+
+        let wire = WireEnvelope::deserialize(deserializer)?;
+        validate_method_name(&wire.method).map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            id: wire.id,
+            method: wire.method,
+            params: wire.params,
+        })
+    }
 }
 
 /// A rejected `method` name on an [`Envelope`].
@@ -37,6 +61,12 @@ pub enum MethodNameError {
     ContainsWhitespace,
     /// The method name contained a non-printable control character.
     ContainsControlCharacter,
+    /// The method name exceeded the protocol's fixed byte bound.
+    TooLong,
+    /// The method contained characters outside the identifier vocabulary.
+    InvalidCharacter,
+    /// A dot-separated namespace segment was empty.
+    EmptySegment,
 }
 
 impl fmt::Display for MethodNameError {
@@ -48,6 +78,13 @@ impl fmt::Display for MethodNameError {
             }
             MethodNameError::ContainsControlCharacter => {
                 write!(f, "method name must not contain control characters")
+            }
+            MethodNameError::TooLong => write!(f, "method name must not exceed 128 bytes"),
+            MethodNameError::InvalidCharacter => {
+                write!(f, "method name contains a character outside [A-Za-z0-9_.-]")
+            }
+            MethodNameError::EmptySegment => {
+                write!(f, "method name must not contain an empty namespace segment")
             }
         }
     }
@@ -72,6 +109,18 @@ pub fn validate_method_name(method: &str) -> Result<(), MethodNameError> {
     }
     if method.chars().any(char::is_control) {
         return Err(MethodNameError::ContainsControlCharacter);
+    }
+    if method.len() > 128 {
+        return Err(MethodNameError::TooLong);
+    }
+    if !method
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+    {
+        return Err(MethodNameError::InvalidCharacter);
+    }
+    if method.split('.').any(str::is_empty) {
+        return Err(MethodNameError::EmptySegment);
     }
     Ok(())
 }
@@ -169,6 +218,13 @@ mod tests {
     }
 
     #[test]
+    fn validate_method_name_rejects_oversized_and_ambiguous_names() {
+        assert_eq!(validate_method_name(&"a".repeat(129)), Err(MethodNameError::TooLong));
+        assert_eq!(validate_method_name("bay/list"), Err(MethodNameError::InvalidCharacter));
+        assert_eq!(validate_method_name("bay..list"), Err(MethodNameError::EmptySegment));
+    }
+
+    #[test]
     fn has_no_params_true_for_null() {
         let envelope = Envelope::new(1u64, "ping", json!(null)).expect("valid");
         assert!(envelope.has_no_params());
@@ -227,6 +283,20 @@ mod tests {
     #[test]
     fn deserialize_rejects_missing_id() {
         let result: Result<Envelope, _> = serde_json::from_str(r#"{"method": "ping"}"#);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn deserialize_rejects_an_invalid_method_instead_of_bypassing_new() {
+        let result: Result<Envelope, _> =
+            serde_json::from_str(r#"{"id": 1, "method": "bay list"}"#);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn deserialize_rejects_unknown_envelope_fields() {
+        let result: Result<Envelope, _> =
+            serde_json::from_str(r#"{"id": 1, "method": "ping", "admin": true}"#);
         assert!(result.is_err());
     }
 

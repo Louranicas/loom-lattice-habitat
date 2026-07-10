@@ -537,38 +537,10 @@ pub fn drill_and_record<R: CommandRunner>(
 ///
 /// # Security
 ///
-/// This is the function every FUTURE live-emit caller of
-/// [`ZellijActionSubstrate::emit`]/[`drill_and_record`] MUST use to obtain
-/// its `SendPermit` — never hand-build a
-/// [`Decision`](ll_agent::authority::precedence::Decision) and call
-/// `SendPermit::acquire` on it directly. Doing so bypasses the entire point
-/// of this helper: `Decision`'s three fields (`state`/`source`/
-/// `send_permitted`) are all `pub` with no private invariant enforced at
-/// construction — it is a plain, freely-constructible struct, NOT a sealed
-/// token like [`SendPermit`] itself (contrast [`SendPermit`]'s own doc:
-/// "its field is private and this module exposes no public constructor
-/// other than `acquire`"). A caller who builds a `Decision` by hand can
-/// claim ANY `source`/`send_permitted` combination for ANY `state` —
-/// including e.g. `AuthoritySource::Hook` with `send_permitted: true` for a
-/// state that was never actually backed by a live hook event — and
-/// `SendPermit::acquire` has no way to tell that apart from a genuine
-/// [`resolve`] output, because it only ever inspects the `Decision`'s
-/// fields, never how they were produced.
-///
-/// **This is a paved road, not a guardrail.** It closes the mistake for
-/// every caller that routes through it — this function (via its delegate
-/// [`acquire_send_permit_observed`], the single `resolve` call site) is the
-/// ONLY place in this crate that builds a `Decision` from raw inputs — but it cannot
-/// stop a different call site elsewhere in the dependency graph from still
-/// hand-building a `Decision` and calling `SendPermit::acquire` directly:
-/// `Decision` construction itself is not sealed at the type level. The
-/// complete fix — making `Decision` non-forgeable (e.g. private fields with
-/// [`resolve`] as the sole constructor, mirroring how [`SendPermit`] is
-/// already sealed) — requires editing `ll_agent::authority::precedence`, a
-/// P4-SEALED authority module out of this fix's scope (frozen: this fix may
-/// not touch `ll-agent/src/authority/{precedence,actuation}.rs`). That
-/// hardening is a TRACKED follow-up for Luke @ 0.A, not something this
-/// helper can complete unilaterally.
+/// [`Decision`](ll_agent::authority::precedence::Decision) is sealed at the
+/// type level: downstream crates can inspect its result fields but cannot
+/// construct one. This helper keeps the resolver and permit acquisition in
+/// one operation and is the required path for future live emitters.
 #[must_use]
 pub fn acquire_send_permit_from_authority(
     hook: Option<&HookEvent>,
@@ -627,7 +599,7 @@ pub fn acquire_send_permit_observed(
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use ll_agent::authority::precedence::{is_send_permitted, resolve, AuthoritySource, Decision, HookEvent};
+    use ll_agent::authority::precedence::{resolve, Decision, HookEvent};
     use ll_agent::manifests::snapshot::AgentState;
     use ll_comms::dispatch::permit::SendPermit;
     use ll_core::{ReceiptChain, Verdict};
@@ -657,20 +629,14 @@ mod tests {
     /// `send_permitted` is always derived from [`is_send_permitted`], never
     /// hand-picked.
     fn permitted() -> SendPermit {
-        let decision = Decision {
-            state: AgentState::Working,
-            source: AuthoritySource::Hook,
-            send_permitted: is_send_permitted(AgentState::Working, AuthoritySource::Hook),
-        };
+        let hook = HookEvent::new(AgentState::Working, 10, "test-hook");
+        let decision = resolve(Some(&hook), Some(10), 0, AgentState::Unknown);
         SendPermit::acquire(&decision).expect("Working+Hook is permitted")
     }
 
     fn refused_decision() -> Decision {
-        Decision {
-            state: AgentState::Blocked,
-            source: AuthoritySource::Hook,
-            send_permitted: is_send_permitted(AgentState::Blocked, AuthoritySource::Hook),
-        }
+        let hook = HookEvent::new(AgentState::Blocked, 10, "test-hook");
+        resolve(Some(&hook), Some(10), 0, AgentState::Unknown)
     }
 
     #[derive(Default, Clone)]

@@ -81,6 +81,8 @@
 //! together regardless of which fiber's diff physically carries the line).
 #![forbid(unsafe_code)]
 
+pub(crate) const MAX_RUNTIME_RECEIPTS: usize = 100_000;
+
 pub mod api;
 pub mod bay_authority;
 pub mod degrade;

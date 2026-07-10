@@ -173,6 +173,16 @@ pub enum AdvisoryError {
     /// An [`AdvisoryAfferent`] was built with a blank `actor`.
     #[error("advisory afferent actor must not be empty")]
     EmptyActor,
+    /// The afferent's in-memory receipt ledger reached its capacity bound.
+    /// Minting refuses rather than growing without limit in a long-lived
+    /// process; [`CounselSource::advise`]'s fail-closed law then degrades
+    /// the afferent to "no counsel" (routing continues on the default
+    /// pick) until the process restarts.
+    #[error("advisory receipt ledger reached its capacity bound of {capacity} receipts")]
+    LedgerFull {
+        /// The capacity bound that was hit.
+        capacity: usize,
+    },
     /// The underlying `ll-core` receipt/chain machinery rejected an
     /// operation (e.g. a zero checkpoint interval, or a malformed
     /// timestamp from an injected [`AdvisoryClock`]).
@@ -184,6 +194,7 @@ impl PartialEq for AdvisoryError {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::EmptyModelId, Self::EmptyModelId) | (Self::EmptyActor, Self::EmptyActor) => true,
+            (Self::LedgerFull { capacity: a }, Self::LedgerFull { capacity: b }) => a == b,
             (Self::ReadingOutOfRange { field: af, value: av }, Self::ReadingOutOfRange { field: bf, value: bv }) => {
                 af == bf && av.to_bits() == bv.to_bits()
             }
@@ -413,7 +424,18 @@ pub struct AdvisoryAfferent {
     clock: Box<dyn AdvisoryClock>,
     actor: String,
     ledger: Mutex<ReceiptChain>,
+    ledger_capacity: usize,
 }
+
+/// The default bound on [`AdvisoryAfferent`]'s in-memory receipt ledger
+/// (mirrors `ll-daemon`'s `MAX_RUNTIME_RECEIPTS` posture): every `advise`
+/// call mints one receipt, so an unbounded ledger in a long-lived routing
+/// process grows without limit. At the bound, minting refuses
+/// ([`AdvisoryError::LedgerFull`]) and the fail-closed `advise` law
+/// degrades the afferent to "no counsel" rather than dropping ledger
+/// entries (the chain's verifiability is the point — silently pruning
+/// admitted receipts would falsify the audit trail).
+pub const MAX_ADVISORY_RECEIPTS: usize = 100_000;
 
 impl AdvisoryAfferent {
     /// Builds a new advisory afferent.
@@ -435,7 +457,22 @@ impl AdvisoryAfferent {
             return Err(AdvisoryError::EmptyActor);
         }
         let chain = ReceiptChain::new(checkpoint_interval)?;
-        Ok(Self { telemetry, profile, clock, actor, ledger: Mutex::new(chain) })
+        Ok(Self {
+            telemetry,
+            profile,
+            clock,
+            actor,
+            ledger: Mutex::new(chain),
+            ledger_capacity: MAX_ADVISORY_RECEIPTS,
+        })
+    }
+
+    /// Test-only override of the ledger-capacity bound, so the refusal
+    /// mechanism is provable without minting [`MAX_ADVISORY_RECEIPTS`]
+    /// real receipts.
+    #[cfg(test)]
+    fn set_ledger_capacity(&mut self, capacity: usize) {
+        self.ledger_capacity = capacity;
     }
 
     /// Returns `true` if this afferent's injected [`ProfileWitness`] presently
@@ -473,10 +510,12 @@ impl AdvisoryAfferent {
     ///
     /// # Errors
     ///
-    /// Returns [`AdvisoryError::Core`] if [`ReceiptId::new`],
-    /// [`LatticeReceipt::new`], or [`ReceiptChain::append`] reject the built
-    /// receipt (e.g. a malformed timestamp from this afferent's injected
-    /// [`AdvisoryClock`]).
+    /// Returns [`AdvisoryError::LedgerFull`] if the ledger has reached its
+    /// capacity bound (the caller's fail-closed law then degrades this
+    /// afferent to "no counsel"), or [`AdvisoryError::Core`] if
+    /// [`ReceiptId::new`], [`LatticeReceipt::new`], or
+    /// [`ReceiptChain::append`] reject the built receipt (e.g. a malformed
+    /// timestamp from this afferent's injected [`AdvisoryClock`]).
     fn mint_admission(
         &self,
         task_family: TaskFamily,
@@ -486,6 +525,9 @@ impl AdvisoryAfferent {
     ) -> Result<AppendOutcome, AdvisoryError> {
         let mut chain = self.ledger.lock().unwrap_or_else(PoisonError::into_inner);
         let index = chain.len();
+        if index >= self.ledger_capacity {
+            return Err(AdvisoryError::LedgerFull { capacity: self.ledger_capacity });
+        }
         let receipt_id = ReceiptId::new(format!("router-advisory-{task_family}-{index}"))?;
         let ts = self.clock.now_rfc3339();
         let verdict = if is_habitat { Verdict::Pass } else { Verdict::Skipped };
@@ -1291,5 +1333,42 @@ mod tests {
     fn capability_score_helper_still_validates_zero_to_one() {
         assert!(CapabilityScore::new(0.5).is_ok());
         assert!(ModelEntry::new("m", ProviderFamily::Local, std::collections::BTreeMap::new(), ts()).is_ok());
+    }
+
+    // ==== LLBUG-038: the receipt ledger is bounded ====
+
+    #[test]
+    fn advise_degrades_to_no_counsel_once_the_ledger_capacity_is_reached() {
+        let telemetry =
+            FixedTelemetry::new().with_readings(TaskFamily::RustEdit, vec![reading("model-a", 0.9, 0.9)]);
+        let mut afferent = afferent(telemetry, true);
+        afferent.set_ledger_capacity(3);
+        let qualifying = [candidate("model-a")];
+
+        // Below the bound: counsel flows and every call mints a receipt.
+        for expected_count in 1..=3 {
+            let advice = afferent.advise(TaskFamily::RustEdit, &qualifying);
+            assert!(advice.is_some(), "counsel must flow below the ledger bound");
+            assert_eq!(afferent.receipt_count(), expected_count);
+        }
+
+        // At the bound: minting refuses, the fail-closed law degrades the
+        // afferent to "no counsel", and the ledger stops growing.
+        for _ in 0..2 {
+            assert!(afferent.advise(TaskFamily::RustEdit, &qualifying).is_none());
+            assert_eq!(afferent.receipt_count(), 3);
+        }
+
+        // The already-minted chain stays fully verifiable: bounding is a
+        // refusal to grow, never a silent prune of admitted receipts.
+        assert!(afferent.chain_verifies());
+    }
+
+    #[test]
+    fn ledger_full_error_reports_the_capacity_that_was_hit() {
+        let err = AdvisoryError::LedgerFull { capacity: 7 };
+        assert_eq!(err.to_string(), "advisory receipt ledger reached its capacity bound of 7 receipts");
+        assert_eq!(err, AdvisoryError::LedgerFull { capacity: 7 });
+        assert_ne!(err, AdvisoryError::LedgerFull { capacity: 8 });
     }
 }

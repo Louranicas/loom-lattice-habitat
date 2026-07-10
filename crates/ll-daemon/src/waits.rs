@@ -137,6 +137,14 @@ pub struct WaitOutcome {
     pub receipt_id: String,
 }
 
+impl WaitOutcome {
+    /// Returns the receipt-mint failure reason, if no receipt was appended.
+    #[must_use]
+    pub fn receipt_mint_failure(&self) -> Option<&str> {
+        self.receipt_id.strip_prefix(MINT_FAILED_PREFIX)
+    }
+}
+
 /// Per-ledger bookkeeping behind [`WaitLedger`]'s [`Mutex`]: a generation
 /// counter bumped by every [`WaitLedger::notify`] call, giving tests (and
 /// future diagnostics) an observable proof that a notify genuinely occurred.
@@ -235,6 +243,30 @@ impl WaitLedger {
         }
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
+            // LLBUG-005 (lost-wakeup close): re-check the predicate UNDER the
+            // ledger lock at the TOP of every iteration -- including before
+            // the FIRST `wait_timeout`. The lock-free check above races the
+            // publisher: `api::publish_and_notify` writes the hub state (making
+            // the predicate true) and only THEN calls `notify()`, which bumps
+            // `generation` + `notify_all` while holding THIS lock. If that
+            // publish+notify lands in the window between the lock-free check
+            // and this point, the old code went straight into `wait_timeout`
+            // and blocked for the full `deadline` on a notification that had
+            // already fired. Checking here, under the same lock `notify()`
+            // serializes on, observes the now-satisfied predicate and returns
+            // at once: `notify()` cannot have run between this check and the
+            // `wait_timeout` below (it needs the lock we hold), and any
+            // notify that ran before we took the lock is reflected in the hub
+            // state this check reads.
+            if predicate_satisfied(hub, pred) {
+                drop(guard);
+                self.observe_wait(
+                    ll_observe::bands::p3_event::WAIT_SATISFIED,
+                    ll_observe::Outcome::Ok,
+                    Some(elapsed(wait_started)),
+                );
+                return Self::mint_outcome(pred, chain, actor, ts, true);
+            }
             let now = Instant::now();
             if now >= deadline {
                 drop(guard);
@@ -249,18 +281,10 @@ impl WaitLedger {
             let (next_guard, _wait_result) =
                 self.cv.wait_timeout(guard, remaining).unwrap_or_else(PoisonError::into_inner);
             guard = next_guard;
-            if predicate_satisfied(hub, pred) {
-                drop(guard);
-                self.observe_wait(
-                    ll_observe::bands::p3_event::WAIT_SATISFIED,
-                    ll_observe::Outcome::Ok,
-                    Some(elapsed(wait_started)),
-                );
-                return Self::mint_outcome(pred, chain, actor, ts, true);
-            }
-            // Either a spurious wakeup, or a `notify()` fired while the
-            // predicate was still unmet: loop back, recompute the
-            // remaining time against `deadline`, and wait again.
+            // Woken by `notify()`, a spurious wakeup, or the timeout elapsing:
+            // loop back so the top-of-loop predicate re-check (above) decides
+            // whether to return satisfied, time out, or wait the (now-shorter)
+            // remaining duration again.
         }
     }
 
@@ -336,6 +360,9 @@ fn mint_receipt(
     verdict: Verdict,
     evidence: Vec<Evidence>,
 ) -> Result<String, String> {
+    if chain.len() >= crate::MAX_RUNTIME_RECEIPTS {
+        return Err("runtime receipt capacity reached".to_string());
+    }
     let receipt_id = ReceiptId::new(format!("wait-{:04}", chain.len())).map_err(|err| err.to_string())?;
     let id_text = receipt_id.as_str().to_string();
     let receipt = LatticeReceipt::new(

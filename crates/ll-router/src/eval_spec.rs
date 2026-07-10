@@ -19,8 +19,9 @@
 //! ([`model-evals/EVAL_SPEC.md`]'s "Operability Eval Harness Contract"
 //! section).
 
-use std::fs;
 use std::path::{Path, PathBuf};
+
+const MAX_EVAL_SPEC_BYTES: usize = 1024 * 1024;
 
 /// The `##`-level section headers [`parse_eval_spec_sections`] requires
 /// `model-evals/EVAL_SPEC.md` to declare, in the order this module checks
@@ -220,7 +221,7 @@ pub fn parse_eval_spec_sections(text: &str) -> Result<EvalSpecSections, EvalSpec
 /// section contract.
 pub fn eval_spec_contract(root: &Path) -> Result<(), EvalSpecError> {
     let path = eval_spec_path(root);
-    let text = fs::read_to_string(&path).map_err(|source| EvalSpecError::Io {
+    let text = crate::fsio::read_bounded_utf8(&path, MAX_EVAL_SPEC_BYTES).map_err(|source| EvalSpecError::Io {
         path: path.clone(),
         source,
     })?;

@@ -12,15 +12,29 @@
 //! whichever later fiber wires real methods).
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use ll_protocol::{Envelope, MessageId, ProtocolError, Response};
+use ll_protocol::{validate_method_name, Envelope, MessageId, ProtocolError, Response};
 
 /// The canonical socket file name (`DESIGN_P1.md` §1/`ARCHITECTURE_CRATES.md`
 /// §3/§4): `lattice.sock`.
 pub const SOCKET_FILE_NAME: &str = "lattice.sock";
+
+/// Maximum encoded request frame accepted by the control socket.
+pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+
+/// Maximum encoded response frame emitted by the control socket.
+pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum requests served on one connection before the peer reconnects.
+pub const MAX_REQUESTS_PER_CONNECTION: usize = 256;
+
+/// Read and write deadline for socket I/O. Handler deadlines are enforced
+/// separately by the API layer.
+pub const IO_DEADLINE_SECS: u64 = 30;
 
 /// A socket setup or IO failure.
 #[derive(Debug, PartialEq, Eq)]
@@ -28,6 +42,8 @@ pub enum SocketError {
     /// The socket path was already occupied by a non-socket file (refused
     /// to remove it — only a stale UDS socket file is ever cleaned up).
     PathOccupiedByNonSocket(PathBuf),
+    /// A live listener already owns the requested socket path.
+    SocketAlreadyActive(PathBuf),
     /// `bind(2)` (or the surrounding filesystem setup) failed.
     Bind(String),
     /// `accept(2)` failed.
@@ -38,6 +54,23 @@ pub enum SocketError {
     /// invent a fallback location for a security-sensitive socket (SHO P2
     /// carry-over: never silently bind in `/tmp`).
     NoRuntimeDir,
+    /// `XDG_RUNTIME_DIR` was present but was not an absolute, traversal-free
+    /// path suitable for a security-sensitive socket.
+    UnsafeRuntimeDir(PathBuf),
+    /// The runtime directory is not owned by the daemon process's uid.
+    RuntimeDirOwnerMismatch {
+        /// The daemon process's uid.
+        expected: u32,
+        /// The directory owner's uid.
+        actual: u32,
+    },
+    /// An accepted peer is not owned by the daemon process's uid.
+    PeerUidMismatch {
+        /// The daemon process's uid.
+        expected: u32,
+        /// The uid reported by `SO_PEERCRED` for the peer.
+        actual: u32,
+    },
 }
 
 impl core::fmt::Display for SocketError {
@@ -45,6 +78,9 @@ impl core::fmt::Display for SocketError {
         match self {
             SocketError::PathOccupiedByNonSocket(path) => {
                 write!(f, "'{}' exists and is not a socket; refusing to remove it", path.display())
+            }
+            SocketError::SocketAlreadyActive(path) => {
+                write!(f, "'{}' already has a live listener; refusing to unlink it", path.display())
             }
             SocketError::Bind(reason) => write!(f, "socket bind failed: {reason}"),
             SocketError::Accept(reason) => write!(f, "socket accept failed: {reason}"),
@@ -54,6 +90,18 @@ impl core::fmt::Display for SocketError {
                 "XDG_RUNTIME_DIR is unset/empty; refusing to fall back to a shared \
                  temp directory for a security-sensitive socket"
             ),
+            SocketError::UnsafeRuntimeDir(path) => write!(
+                f,
+                "XDG_RUNTIME_DIR '{}' is not an absolute, traversal-free path",
+                path.display()
+            ),
+            SocketError::RuntimeDirOwnerMismatch { expected, actual } => write!(
+                f,
+                "runtime directory uid {actual} does not match daemon uid {expected}"
+            ),
+            SocketError::PeerUidMismatch { expected, actual } => {
+                write!(f, "socket peer uid {actual} does not match daemon uid {expected}")
+            }
         }
     }
 }
@@ -104,7 +152,17 @@ pub fn default_runtime_dir() -> PathBuf {
 /// contains only whitespace.
 pub fn resolve_runtime_dir_strict(xdg_runtime_dir: Option<&str>) -> Result<PathBuf, SocketError> {
     match xdg_runtime_dir {
-        Some(dir) if !dir.trim().is_empty() => Ok(PathBuf::from(dir)),
+        Some(dir) if !dir.trim().is_empty() => {
+            let path = PathBuf::from(dir);
+            if !path.is_absolute()
+                || path
+                    .components()
+                    .any(|component| matches!(component, std::path::Component::ParentDir))
+            {
+                return Err(SocketError::UnsafeRuntimeDir(path));
+            }
+            Ok(path)
+        }
         _ => Err(SocketError::NoRuntimeDir),
     }
 }
@@ -137,34 +195,29 @@ pub fn socket_path(runtime_dir: &Path) -> PathBuf {
 /// not a socket, or [`SocketError::Io`] if removing a stale socket file
 /// fails.
 pub fn clear_stale_socket(path: &Path) -> Result<(), SocketError> {
-    match std::fs::symlink_metadata(path) {
-        Err(_) => Ok(()), // nothing there; nothing to clear
-        Ok(metadata) if metadata.file_type().is_socket() => {
-            std::fs::remove_file(path).map_err(|err| SocketError::Io(err.to_string()))
-        }
-        Ok(_) => Err(SocketError::PathOccupiedByNonSocket(path.to_path_buf())),
+    let before = match std::fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(SocketError::Io(err.to_string())),
+        Ok(metadata) => metadata,
+    };
+    if !before.file_type().is_socket() {
+        return Err(SocketError::PathOccupiedByNonSocket(path.to_path_buf()));
     }
-}
-
-/// Binds a [`UnixListener`] at `path`, clearing a stale socket file first
-/// (see [`clear_stale_socket`]) and then tightening permissions to `0600`
-/// (LL-GENESIS BUILD LAW: "UDS `lattice.sock` (0600 perms ...)").
-///
-/// # Errors
-///
-/// Returns [`SocketError::PathOccupiedByNonSocket`] if a non-socket file
-/// already occupies `path`, [`SocketError::Bind`] if the bind syscall
-/// fails, or [`SocketError::Io`] if reading/setting permissions fails.
-pub fn bind(path: &Path) -> Result<UnixListener, SocketError> {
-    clear_stale_socket(path)?;
-    let listener = UnixListener::bind(path).map_err(|err| SocketError::Bind(err.to_string()))?;
-    let metadata =
-        std::fs::metadata(path).map_err(|err| SocketError::Io(err.to_string()))?;
-    let mut permissions = metadata.permissions();
-    permissions.set_mode(0o600);
-    std::fs::set_permissions(path, permissions)
-        .map_err(|err| SocketError::Io(err.to_string()))?;
-    Ok(listener)
+    match UnixStream::connect(path) {
+        Ok(_) => return Err(SocketError::SocketAlreadyActive(path.to_path_buf())),
+        Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(SocketError::Io(format!("could not establish whether socket is stale: {err}"))),
+    }
+    let after = match std::fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(SocketError::Io(err.to_string())),
+        Ok(metadata) => metadata,
+    };
+    if !after.file_type().is_socket() || before.dev() != after.dev() || before.ino() != after.ino() {
+        return Err(SocketError::Io("socket path changed during stale-socket verification".to_string()));
+    }
+    std::fs::remove_file(path).map_err(|err| SocketError::Io(err.to_string()))
 }
 
 /// The owner-only directory mode [`bind_secure`] enforces on the socket's
@@ -184,14 +237,25 @@ const SECURE_PARENT_DIR_MODE: u32 = 0o700;
 /// reach the socket path at all, no matter what transient mode the freshly
 /// created socket file itself briefly carries.
 fn ensure_secure_parent_dir(dir: &Path) -> Result<(), SocketError> {
-    std::fs::create_dir_all(dir).map_err(|err| {
-        SocketError::Bind(format!("failed to create runtime dir '{}': {err}", dir.display()))
+    if dir.components().any(|component| matches!(component, std::path::Component::ParentDir)) {
+        return Err(SocketError::Bind(format!(
+            "runtime dir '{}' contains a parent traversal",
+            dir.display()
+        )));
+    }
+    let pinned = crate::persist::fdio::pin_directory(dir, true).map_err(|err| {
+        SocketError::Bind(format!("failed to securely open runtime dir '{}': {err:?}", dir.display()))
     })?;
-    let mut permissions = std::fs::metadata(dir)
-        .map_err(|err| SocketError::Io(err.to_string()))?
-        .permissions();
-    permissions.set_mode(SECURE_PARENT_DIR_MODE);
-    std::fs::set_permissions(dir, permissions).map_err(|err| SocketError::Io(err.to_string()))
+    let stat = rustix::fs::fstat(&pinned).map_err(|err| SocketError::Io(err.to_string()))?;
+    let expected = rustix::process::getuid().as_raw();
+    if stat.st_uid != expected {
+        return Err(SocketError::RuntimeDirOwnerMismatch {
+            expected,
+            actual: stat.st_uid,
+        });
+    }
+    rustix::fs::fchmod(&pinned, rustix::fs::Mode::from_bits_truncate(SECURE_PARENT_DIR_MODE))
+        .map_err(|err| SocketError::Io(err.to_string()))
 }
 
 /// Returns the directory `path` should be created under before binding,
@@ -214,10 +278,6 @@ fn secure_parent_of(path: &Path) -> PathBuf {
 /// (SHO P2 carry-over: "close the umask window ... the socket is NEVER
 /// world-readable even transiently").
 ///
-/// This is the secure counterpart to [`bind`] (which keeps its existing
-/// looser behavior for any non-security-sensitive caller); the real
-/// `lattice.sock` daemon entry point uses this one.
-///
 /// # Errors
 ///
 /// Returns [`SocketError::Bind`] if the parent directory cannot be created,
@@ -235,6 +295,93 @@ pub fn bind_secure(path: &Path) -> Result<UnixListener, SocketError> {
     permissions.set_mode(0o600);
     std::fs::set_permissions(path, permissions).map_err(|err| SocketError::Io(err.to_string()))?;
     Ok(listener)
+}
+
+#[cfg(test)]
+fn bind(path: &Path) -> Result<UnixListener, SocketError> {
+    bind_secure(path)
+}
+
+/// Verifies that an accepted stream belongs to the same uid as this daemon.
+#[cfg(target_os = "linux")]
+pub(crate) fn verify_peer_uid(stream: &UnixStream) -> Result<(), SocketError> {
+    let expected = rustix::process::getuid();
+    let actual = rustix::net::sockopt::get_socket_peercred(stream)
+        .map_err(|err| SocketError::Io(format!("failed to read socket peer credentials: {err}")))?
+        .uid;
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(SocketError::PeerUidMismatch {
+            expected: expected.as_raw(),
+            actual: actual.as_raw(),
+        })
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn verify_peer_uid(_stream: &UnixStream) -> Result<(), SocketError> {
+    Ok(())
+}
+
+/// Returns an actor label grounded in the accepted socket's kernel peer
+/// credentials. Linux supplies both uid and pid via `SO_PEERCRED`; other
+/// Unix targets retain the owner-only socket guarantee and identify the
+/// local uid without claiming a peer pid the kernel API did not provide.
+#[cfg(target_os = "linux")]
+fn authenticated_peer_actor(stream: &UnixStream) -> Result<String, SocketError> {
+    let expected = rustix::process::getuid();
+    let credentials = rustix::net::sockopt::get_socket_peercred(stream)
+        .map_err(|err| SocketError::Io(format!("failed to read socket peer credentials: {err}")))?;
+    if credentials.uid != expected {
+        return Err(SocketError::PeerUidMismatch {
+            expected: expected.as_raw(),
+            actual: credentials.uid.as_raw(),
+        });
+    }
+    Ok(format!(
+        "uds:uid={}:pid={}",
+        credentials.uid.as_raw(),
+        credentials.pid.as_raw_nonzero().get()
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn authenticated_peer_actor(stream: &UnixStream) -> Result<String, SocketError> {
+    verify_peer_uid(stream)?;
+    Ok(format!("uds:uid={}", rustix::process::getuid().as_raw()))
+}
+
+enum BoundedLine {
+    Eof,
+    TooLarge,
+    Line(String),
+}
+
+fn read_bounded_line(reader: &mut impl BufRead, max: usize) -> Result<BoundedLine, SocketError> {
+    let mut line = Vec::new();
+    loop {
+        let buf = reader.fill_buf().map_err(|err| SocketError::Io(err.to_string()))?;
+        if buf.is_empty() {
+            return Ok(BoundedLine::Eof);
+        }
+        if let Some(newline_at) = buf.iter().position(|byte| *byte == b'\n') {
+            if line.len().saturating_add(newline_at) >= max {
+                return Ok(BoundedLine::TooLarge);
+            }
+            line.extend_from_slice(&buf[..newline_at]);
+            reader.consume(newline_at + 1);
+            return String::from_utf8(line)
+                .map(BoundedLine::Line)
+                .map_err(|err| SocketError::Io(format!("request frame is not UTF-8: {err}")));
+        }
+        if line.len().saturating_add(buf.len()) >= max {
+            return Ok(BoundedLine::TooLarge);
+        }
+        line.extend_from_slice(buf);
+        let consumed = buf.len();
+        reader.consume(consumed);
+    }
 }
 
 /// Reads one line from `reader`, parses it as an [`Envelope`], and returns
@@ -257,25 +404,44 @@ pub fn serve_one_message<F>(
 where
     F: Fn(Envelope) -> Response,
 {
-    let mut line = String::new();
-    let bytes_read = reader
-        .read_line(&mut line)
-        .map_err(|err| SocketError::Io(err.to_string()))?;
-    if bytes_read == 0 {
-        return Ok(false); // EOF
-    }
+    let line = match read_bounded_line(reader, MAX_REQUEST_BYTES)? {
+        BoundedLine::Eof => return Ok(false),
+        BoundedLine::TooLarge => {
+            let response = Response::failure(
+                MessageId::Number(0),
+                ProtocolError::parse_error("request frame exceeds MAX_REQUEST_BYTES"),
+            );
+            let mut out = serde_json::to_string(&response).map_err(|err| SocketError::Io(err.to_string()))?;
+            out.push('\n');
+            writer.write_all(out.as_bytes()).map_err(|err| SocketError::Io(err.to_string()))?;
+            return Ok(false);
+        }
+        BoundedLine::Line(line) => line,
+    };
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return Ok(true); // blank keep-alive line; nothing to dispatch
     }
     let response = match serde_json::from_str::<Envelope>(trimmed) {
-        Ok(envelope) => dispatch(envelope),
+        Ok(envelope) if validate_method_name(&envelope.method).is_ok() => dispatch(envelope),
+        Ok(envelope) => Response::failure(
+            envelope.id,
+            ProtocolError::parse_error("invalid method name"),
+        ),
         Err(err) => Response::failure(
             MessageId::Number(0),
             ProtocolError::parse_error(err.to_string()),
         ),
     };
+    let response_id = response.id.clone();
     let mut out = serde_json::to_string(&response).map_err(|err| SocketError::Io(err.to_string()))?;
+    if out.len() >= MAX_RESPONSE_BYTES {
+        out = serde_json::to_string(&Response::failure(
+            response_id,
+            ProtocolError::internal("response exceeds MAX_RESPONSE_BYTES"),
+        ))
+        .map_err(|err| SocketError::Io(err.to_string()))?;
+    }
     out.push('\n');
     writer
         .write_all(out.as_bytes())
@@ -294,10 +460,30 @@ pub fn serve_connection<F>(stream: UnixStream, dispatch: F) -> Result<(), Socket
 where
     F: Fn(Envelope) -> Response,
 {
+    serve_authenticated_connection(stream, |_peer_actor, envelope| dispatch(envelope))
+}
+
+/// Serves one connection while supplying every dispatch with the
+/// kernel-authenticated peer actor derived when the connection was
+/// accepted. This is the runtime path for receipt-bearing methods: callers
+/// cannot choose the identity ultimately written into a receipt.
+pub(crate) fn serve_authenticated_connection<F>(stream: UnixStream, dispatch: F) -> Result<(), SocketError>
+where
+    F: Fn(&str, Envelope) -> Response,
+{
+    let peer_actor = authenticated_peer_actor(&stream)?;
+    stream.set_nonblocking(false).map_err(|err| SocketError::Io(err.to_string()))?;
+    let deadline = Some(Duration::from_secs(IO_DEADLINE_SECS));
+    stream.set_read_timeout(deadline).map_err(|err| SocketError::Io(err.to_string()))?;
+    stream.set_write_timeout(deadline).map_err(|err| SocketError::Io(err.to_string()))?;
     let read_half = stream.try_clone().map_err(|err| SocketError::Io(err.to_string()))?;
     let mut reader = BufReader::new(read_half);
     let mut writer = stream;
-    while serve_one_message(&mut reader, &mut writer, &dispatch)? {}
+    for _ in 0..MAX_REQUESTS_PER_CONNECTION {
+        if !serve_one_message(&mut reader, &mut writer, |envelope| dispatch(&peer_actor, envelope))? {
+            return Ok(());
+        }
+    }
     Ok(())
 }
 
@@ -431,11 +617,11 @@ mod tests {
     }
 
     #[test]
-    fn resolve_runtime_dir_strict_accepts_a_relative_looking_value_verbatim() {
-        // The strict resolver's only job is the empty/whitespace refusal;
-        // it does not otherwise second-guess a supplied value.
-        let dir = resolve_runtime_dir_strict(Some("relative/path")).expect("accepted verbatim");
-        assert_eq!(dir, PathBuf::from("relative/path"));
+    fn resolve_runtime_dir_strict_refuses_relative_and_parent_traversal_paths() {
+        for raw in ["relative/path", "/run/user/1000/../1000"] {
+            let err = resolve_runtime_dir_strict(Some(raw)).expect_err("unsafe path must be refused");
+            assert!(matches!(err, SocketError::UnsafeRuntimeDir(_)));
+        }
     }
 
     #[test]
@@ -445,7 +631,7 @@ mod tests {
         let strict = default_runtime_dir_strict();
         match std::env::var("XDG_RUNTIME_DIR") {
             Ok(value) if !value.trim().is_empty() => {
-                assert_eq!(strict, Ok(PathBuf::from(value)));
+                assert_eq!(strict, resolve_runtime_dir_strict(Some(&value)));
             }
             _ => {
                 assert_eq!(strict, Err(SocketError::NoRuntimeDir));
@@ -499,6 +685,16 @@ mod tests {
         assert!(path.exists());
         assert!(clear_stale_socket(&path).is_ok());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn clear_stale_socket_refuses_to_unlink_a_live_listener() {
+        let dir = unique_test_dir();
+        let path = socket_path(&dir);
+        let _listener = bind(&path).expect("listener binds");
+        let err = clear_stale_socket(&path).expect_err("live listener must be preserved");
+        assert!(matches!(err, SocketError::SocketAlreadyActive(_)));
+        assert!(path.exists());
     }
 
     // ── bind: permissions + stale-socket recovery ──────────────────────
@@ -812,6 +1008,57 @@ mod tests {
             assert_eq!(response.id, MessageId::Number(expected));
         }
         handle.join().expect("server thread joins").expect("server serves cleanly");
+    }
+
+    #[test]
+    fn serve_one_message_refuses_an_oversized_frame_without_dispatching() {
+        use std::cell::Cell;
+        use std::io::Cursor;
+
+        let mut input = vec![b'x'; super::MAX_REQUEST_BYTES];
+        input.push(b'\n');
+        let mut reader = Cursor::new(input);
+        let mut writer = Vec::new();
+        let dispatched = Cell::new(false);
+        let keep_serving = super::serve_one_message(&mut reader, &mut writer, |envelope| {
+            dispatched.set(true);
+            echo_dispatch(envelope)
+        })
+        .expect("bounded refusal is a protocol response");
+        assert!(!keep_serving);
+        assert!(!dispatched.get());
+        let response: Response = serde_json::from_slice(&writer).expect("valid refusal response");
+        assert!(response.is_failure());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn authenticated_connection_supplies_kernel_peer_identity() {
+        let dir = unique_test_dir();
+        let path = socket_path(&dir);
+        let listener = bind(&path).expect("binds");
+        let handle = thread::spawn(move || {
+            let (stream, _addr) = listener.accept().expect("accept");
+            super::serve_authenticated_connection(stream, |actor, envelope| {
+                Response::success(envelope.id, serde_json::json!({"actor": actor}))
+            })
+        });
+        let mut client = UnixStream::connect(&path).expect("client connects");
+        let envelope = Envelope::new(1u64, "ping", serde_json::json!(null)).expect("valid");
+        let mut line = serde_json::to_string(&envelope).expect("serializes");
+        line.push('\n');
+        client.write_all(line.as_bytes()).expect("write request");
+        client.shutdown(std::net::Shutdown::Write).expect("half close");
+        let mut response_line = String::new();
+        BufReader::new(client).read_line(&mut response_line).expect("read response");
+        let response: Response = serde_json::from_str(response_line.trim()).expect("valid response");
+        let expected = format!(
+            "uds:uid={}:pid={}",
+            rustix::process::getuid().as_raw(),
+            std::process::id()
+        );
+        assert_eq!(response.outcome.result().and_then(|value| value["actor"].as_str()), Some(expected.as_str()));
+        handle.join().expect("server joins").expect("server succeeds");
     }
 
     #[test]

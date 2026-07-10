@@ -98,6 +98,20 @@ impl HookEvent {
 
 /// The outcome of [`resolve`]: which state won, which source produced it,
 /// and whether it is safe to act on.
+///
+/// The visible fields are read-only output. A private seal prevents any
+/// downstream crate from constructing a `Decision` literal; [`resolve`] is
+/// the only production constructor.
+///
+/// ```compile_fail
+/// # use ll_agent::authority::precedence::{AuthoritySource, Decision};
+/// # use ll_agent::manifests::snapshot::AgentState;
+/// let forged = Decision {
+///     state: AgentState::Working,
+///     source: AuthoritySource::Hook,
+///     send_permitted: true,
+/// };
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decision {
     /// The winning [`AgentState`].
@@ -108,6 +122,46 @@ pub struct Decision {
     /// `true` only for an explicitly-recognised safe state -- see the
     /// module docs' "`send_permitted`" section.
     pub send_permitted: bool,
+    sealed: DecisionSeal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DecisionSeal;
+
+impl Decision {
+    /// Returns the state selected by [`resolve`].
+    #[must_use]
+    pub fn state(&self) -> AgentState {
+        self.state
+    }
+
+    /// Returns the authority source selected by [`resolve`].
+    #[must_use]
+    pub fn source(&self) -> AuthoritySource {
+        self.source
+    }
+
+    /// Returns the classification-grade send decision computed by
+    /// [`resolve`]. Actuation callers must still use
+    /// [`super::actuation::actuation_send_permitted`].
+    #[must_use]
+    pub fn send_permitted(&self) -> bool {
+        self.send_permitted
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_only_from_parts(
+        state: AgentState,
+        source: AuthoritySource,
+        send_permitted: bool,
+    ) -> Self {
+        Self {
+            state,
+            source,
+            send_permitted,
+            sealed: DecisionSeal,
+        }
+    }
 }
 
 /// Returns `true` if `state`, produced by `source`, is safe to act on.
@@ -155,15 +209,16 @@ pub fn is_send_permitted(state: AgentState, source: AuthoritySource) -> bool {
 /// Real-clock fail-safe: if `now` is `None` (the caller's clock could not
 /// be read), this ALWAYS returns `false` -- a hook is never treated as
 /// fresh without a real clock reading to compare it against. If
-/// `hook.observed_at` is (nonsensically) after `now`, the elapsed tick
-/// count saturates to zero rather than underflowing, which also reads as
-/// fresh -- still never a *fabricated* reading, since both values came
-/// from the caller, not from this function inventing one.
+/// `hook.observed_at` is after `now`, the event is refused as temporally
+/// inconsistent rather than being treated as fresh through subtraction
+/// saturation.
 fn hook_is_fresh(hook: &HookEvent, now: Option<u64>, freshness_window: u64) -> bool {
     let Some(now) = now else {
         return false;
     };
-    let elapsed = now.saturating_sub(hook.observed_at);
+    let Some(elapsed) = now.checked_sub(hook.observed_at) else {
+        return false;
+    };
     elapsed <= freshness_window
 }
 
@@ -191,6 +246,7 @@ pub fn resolve(
                 state: hook.state,
                 source,
                 send_permitted: is_send_permitted(hook.state, source),
+                sealed: DecisionSeal,
             };
         }
     }
@@ -199,6 +255,7 @@ pub fn resolve(
         state: manifest_state,
         source,
         send_permitted: is_send_permitted(manifest_state, source),
+        sealed: DecisionSeal,
     }
 }
 
@@ -354,12 +411,11 @@ mod tests {
     }
 
     #[test]
-    fn resolve_treats_a_hook_observed_in_the_future_as_fresh() {
-        // now < observed_at: elapsed saturates to zero (still <= any
-        // freshness_window) rather than underflowing/panicking.
+    fn resolve_refuses_a_hook_observed_in_the_future() {
         let hook = HookEvent::new(AgentState::Working, 500, "Stop");
         let decision = resolve(Some(&hook), Some(100), 10, AgentState::Idle);
-        assert_eq!(decision.source, AuthoritySource::Hook);
+        assert_eq!(decision.source, AuthoritySource::Manifest);
+        assert_eq!(decision.state, AgentState::Idle);
     }
 
     #[test]
@@ -448,16 +504,8 @@ mod tests {
 
     #[test]
     fn decision_equality_distinguishes_state_source_and_permitted_independently() {
-        let a = Decision {
-            state: AgentState::Working,
-            source: AuthoritySource::Hook,
-            send_permitted: true,
-        };
-        let b = Decision {
-            state: AgentState::Working,
-            source: AuthoritySource::Manifest,
-            send_permitted: true,
-        };
+        let a = Decision::test_only_from_parts(AgentState::Working, AuthoritySource::Hook, true);
+        let b = Decision::test_only_from_parts(AgentState::Working, AuthoritySource::Manifest, true);
         assert_ne!(a, b);
     }
 }

@@ -105,6 +105,30 @@ impl TopicHub {
     /// Returns [`HubError::UnknownTopic`]/[`HubError::ReservedTopic`] if
     /// `topic` fails registry validation.
     pub fn publish(&self, topic: &str, state: FrameState, payload: Value) -> Result<u64, HubError> {
+        self.publish_capturing(topic, state, payload).map(|(sequence, _frame)| sequence)
+    }
+
+    /// Like [`Self::publish`], additionally returning the exact
+    /// [`TopicFrame`] this call inserted (its `sequence`, `age_ms = 0`, and
+    /// the same age-classified `state` [`Self::latest`]/[`Self::drain`] would
+    /// derive for a just-published frame).
+    ///
+    /// # Why this exists (LLBUG-023)
+    ///
+    /// A caller that must feed *the frame it just published* somewhere — the
+    /// readback ledger's [`crate::readback::ReadbackLedger::on_publish`] — must
+    /// NOT re-read [`Self::latest`] to obtain it: `latest` returns whatever is
+    /// newest RIGHT NOW, so a concurrent publisher landing between this
+    /// publish and that re-read hands back the OTHER thread's newer frame.
+    /// Both threads then feed the newest frame (double-counting one sequence)
+    /// while this call's own frame is never captured. Returning the frame
+    /// built atomically inside the publish critical section closes that race.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HubError::UnknownTopic`]/[`HubError::ReservedTopic`] if
+    /// `topic` fails registry validation.
+    pub fn publish_capturing(&self, topic: &str, state: FrameState, payload: Value) -> Result<(u64, TopicFrame), HubError> {
         let spec = match find_topic(topic) {
             None => {
                 if let Some(obs) = &self.observation {
@@ -122,6 +146,7 @@ impl TopicHub {
         };
         let coalesced;
         let sequence;
+        let frame;
         {
             let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
             coalesced = slots.get(spec.name).is_some_and(|slot| slot.pending);
@@ -129,6 +154,18 @@ impl TopicHub {
             let dropped_frames = slots.get(spec.name).map_or(0, |slot| {
                 slot.dropped_frames + u64::from(slot.pending)
             });
+            // Build the frame this publish represents BEFORE `payload` is
+            // moved into the slot: `age_ms = 0` (just published) and the
+            // state age-classified exactly as `latest`/`drain` would for a
+            // zero-age frame, so the captured frame is identical to what a
+            // (race-free) `latest()` would have returned for this sequence.
+            frame = TopicFrame {
+                topic: spec.name.to_string(),
+                sequence,
+                age_ms: 0,
+                state: classify_age(spec, 0, state),
+                payload: payload.clone(),
+            };
             slots.insert(
                 spec.name,
                 TopicSlot {
@@ -148,7 +185,7 @@ impl TopicHub {
         if let Some(obs) = &self.observation {
             let _ = obs.hub_publish_accepted(coalesced);
         }
-        Ok(sequence)
+        Ok((sequence, frame))
     }
 
     /// Takes the pending frame for `topic` if one has arrived since the
@@ -238,6 +275,42 @@ mod tests {
             .publish("lattice://spine", FrameState::Live, json!({"r": 1}))
             .expect("valid topic");
         assert_eq!(sequence, 1);
+    }
+
+    #[test]
+    fn publish_capturing_returns_the_exact_frame_it_inserted() {
+        // LLBUG-023: the returned frame IS the one this publish inserted —
+        // its sequence, topic, and payload — so a caller can feed it directly
+        // to the readback ledger instead of a race-prone `latest()` re-read.
+        let hub = TopicHub::new();
+        let (sequence, frame) = hub
+            .publish_capturing("lattice://spine", FrameState::Live, json!({"r": 0.7}))
+            .expect("valid topic");
+        assert_eq!(frame.sequence, sequence, "captured frame carries the sequence this publish assigned");
+        assert_eq!(frame.topic, "lattice://spine");
+        assert_eq!(frame.payload, json!({"r": 0.7}));
+        assert_eq!(frame.age_ms, 0, "a just-published frame is zero-age");
+        // The captured frame agrees with what a (race-free) `latest()` reports
+        // for the same sequence — the property a `latest()` re-read only holds
+        // when NO concurrent publisher intervenes.
+        let latest = hub.latest("lattice://spine").expect("present");
+        assert_eq!(latest.sequence, sequence);
+        assert_eq!(latest.payload, frame.payload);
+    }
+
+    #[test]
+    fn publish_and_publish_capturing_assign_the_same_sequence_progression() {
+        // `publish` delegates to `publish_capturing`, so the two share one
+        // monotonic sequence counter — a `publish` followed by a
+        // `publish_capturing` increments exactly once each.
+        let hub = TopicHub::new();
+        let first = hub.publish("lattice://spine", FrameState::Live, json!(1)).expect("first");
+        let (second, frame) = hub
+            .publish_capturing("lattice://spine", FrameState::Live, json!(2))
+            .expect("second");
+        assert_eq!(first, 1);
+        assert_eq!(second, 2);
+        assert_eq!(frame.sequence, 2);
     }
 
     #[test]

@@ -31,12 +31,10 @@
 //! ([`crate::socket::bind_secure`]): parent directory verified/created
 //! `0700`, stale SOCKET removed, a non-socket occupant REFUSED without
 //! unlinking (`OBS-CTL-007`), socket tightened to `0600` (`OBS-UDS-002`).
-//! Peer-UID validation (`OBS-UDS-003`/`OBS-CTL-006`) is deliberately
-//! deferred with a documented policy: same-user access is already enforced
-//! by the kernel through the `0700` parent + `0600` socket modes on every
-//! supported target; an explicit `SO_PEERCRED` check would add a second,
-//! redundant layer and is tracked as optional hardening, not silently
-//! skipped. Shutdown unlinks the socket ([`ObserveServer::shutdown`],
+//! Accepted peers are also checked against the daemon uid using the control
+//! socket's `SO_PEERCRED` verification on Linux (`OBS-UDS-003`/
+//! `OBS-CTL-006`), in addition to the `0700` parent + `0600` socket modes.
+//! Shutdown unlinks the socket ([`ObserveServer::shutdown`],
 //! `OBS-UDS-012`); `Drop` also unlinks best-effort.
 //!
 //! Nothing in production binds this socket yet — staged enablement is
@@ -188,26 +186,39 @@ impl ObserveServer {
     /// Returns [`SocketError::Io`] if setting stream deadlines fails.
     /// Per-request I/O errors after that terminate the connection quietly.
     pub fn serve_accepted(&self, stream: UnixStream, cell: &SnapshotCell) -> Result<(), SocketError> {
-        // A stream accepted from a non-blocking listener must be forced
-        // back to blocking — read/write TIMEOUTS (below) are the bounded
-        // discipline here, and they only apply to blocking sockets.
-        stream.set_nonblocking(false).map_err(|err| SocketError::Io(err.to_string()))?;
-        let deadline = Some(Duration::from_secs(IO_DEADLINE_SECS));
-        stream.set_read_timeout(deadline).map_err(|err| SocketError::Io(err.to_string()))?;
-        stream.set_write_timeout(deadline).map_err(|err| SocketError::Io(err.to_string()))?;
-
-        let previously_active = self.active_clients.fetch_add(1, Ordering::SeqCst);
-        // Structural decrement (Wave-7 review finding 4): the guard's Drop
-        // releases the slot on EVERY exit path — refusal, completion, or a
-        // future panic — so a slot can never leak.
-        let _slot = ActiveClientGuard(&self.active_clients);
-        if previously_active >= MAX_ACTIVE_CLIENTS {
-            self.refused_over_capacity.fetch_add(1, Ordering::Relaxed);
-            let mut stream = stream;
-            let refusal = error_envelope("over_capacity", "active client limit reached");
-            let _write = stream.write_all(refusal.as_bytes());
-            return Ok(());
+        if !self.try_reserve_client() {
+            return self.refuse_over_capacity(stream);
         }
+        self.serve_reserved(stream, cell)
+    }
+
+    pub(super) fn try_reserve_client(&self) -> bool {
+        self.active_clients
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |active| {
+                (active < MAX_ACTIVE_CLIENTS).then_some(active + 1)
+            })
+            .is_ok()
+    }
+
+    pub(super) fn release_reserved_client(&self) {
+        self.active_clients.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    pub(super) fn refuse_over_capacity(&self, mut stream: UnixStream) -> Result<(), SocketError> {
+        crate::socket::verify_peer_uid(&stream)?;
+        configure_stream(&stream)?;
+        self.refused_over_capacity.fetch_add(1, Ordering::Relaxed);
+        let refusal = error_envelope("over_capacity", "active client limit reached");
+        let _write = stream.write_all(refusal.as_bytes());
+        Ok(())
+    }
+
+    pub(super) fn serve_reserved(&self, stream: UnixStream, cell: &SnapshotCell) -> Result<(), SocketError> {
+        // Structural decrement: the guard releases the pre-reserved slot
+        // on completion, error, or panic.
+        let _slot = ActiveClientGuard(&self.active_clients);
+        crate::socket::verify_peer_uid(&stream)?;
+        configure_stream(&stream)?;
         self.serve_stream(stream, cell)
     }
 
@@ -374,6 +385,15 @@ impl ObserveServer {
     fn force_active_clients(&self, n: usize) {
         self.active_clients.store(n, Ordering::SeqCst);
     }
+}
+
+fn configure_stream(stream: &UnixStream) -> Result<(), SocketError> {
+    // A stream accepted from a non-blocking listener must be forced back to
+    // blocking so the bounded read/write timeouts apply.
+    stream.set_nonblocking(false).map_err(|err| SocketError::Io(err.to_string()))?;
+    let deadline = Some(Duration::from_secs(IO_DEADLINE_SECS));
+    stream.set_read_timeout(deadline).map_err(|err| SocketError::Io(err.to_string()))?;
+    stream.set_write_timeout(deadline).map_err(|err| SocketError::Io(err.to_string()))
 }
 
 impl Drop for ObserveServer {

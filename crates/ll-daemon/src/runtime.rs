@@ -61,7 +61,7 @@
 use std::io::{ErrorKind, Write};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -100,6 +100,9 @@ const SHUTDOWN_POLL_CHUNK: Duration = Duration::from_millis(20);
 /// Per-probe network timeout the background sweep applies to each
 /// [`crate::probes::probe_service`] call.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Maximum control connections with a live worker at once.
+pub const MAX_ACTIVE_CONNECTIONS: usize = 32;
 
 /// The PID file name written alongside `lattice.sock` at bind time and
 /// removed at clean shutdown — the mechanism `ll-cli`'s `lattice daemon
@@ -253,18 +256,27 @@ impl FileLogger {
     /// `DaemonHandle`) is the sole owner of `path` itself thereafter — this
     /// type only ever needs the open file handle to append to.
     fn open(path: &Path) -> Result<Self, RuntimeError> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|err| {
-                    RuntimeError::Log(format!("creating log dir '{}': {err}", parent.display()))
-                })?;
-            }
-        }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .map_err(|err| RuntimeError::Log(format!("opening log file '{}': {err}", path.display())))?;
+        let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let name = path
+            .file_name()
+            .ok_or_else(|| RuntimeError::Log(format!("log path '{}' has no filename", path.display())))?;
+        let dir_fd = crate::persist::fdio::pin_directory(parent, true).map_err(|err| {
+            RuntimeError::Log(format!("securely opening log dir '{}': {err:?}", parent.display()))
+        })?;
+        let fd = rustix::fs::openat(
+            &dir_fd,
+            name,
+            rustix::fs::OFlags::WRONLY
+                | rustix::fs::OFlags::APPEND
+                | rustix::fs::OFlags::CREATE
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::from_bits_truncate(0o600),
+        )
+        .map_err(|err| RuntimeError::Log(format!("opening log file '{}': {err}", path.display())))?;
+        rustix::fs::fchmod(&fd, rustix::fs::Mode::from_bits_truncate(0o600))
+            .map_err(|err| RuntimeError::Log(format!("tightening log file '{}': {err}", path.display())))?;
+        let file = std::fs::File::from(fd);
         Ok(Self {
             file: Mutex::new(file),
         })
@@ -307,6 +319,7 @@ pub struct DaemonHandle {
     hub: TopicHub,
     state: Arc<ApiState>,
     connections_served: Arc<AtomicU64>,
+    active_connections: Arc<AtomicUsize>,
 }
 
 impl DaemonHandle {
@@ -347,6 +360,12 @@ impl DaemonHandle {
     #[must_use]
     pub fn connections_served(&self) -> u64 {
         self.connections_served.load(Ordering::SeqCst)
+    }
+
+    /// Returns the number of control-connection workers currently active.
+    #[must_use]
+    pub fn active_connections(&self) -> usize {
+        self.active_connections.load(Ordering::SeqCst)
     }
 
     /// Returns `true` once a shutdown has been requested — explicitly via
@@ -428,9 +447,18 @@ pub fn bind_and_serve(cfg: &DaemonConfig) -> Result<DaemonHandle, RuntimeError> 
     // (T2.d), not load-bearing for this process's own correctness, so a
     // write failure here is logged, never fatal.
     let pidfile_path = pidfile_path(&cfg.socket_dir);
-    match std::fs::write(&pidfile_path, std::process::id().to_string()) {
+    let pid_write = crate::persist::fdio::pin_directory(&cfg.socket_dir, false)
+        .and_then(|dir_fd| {
+            crate::persist::fdio::write_exclusive(
+                &dir_fd,
+                PID_FILE_NAME,
+                &pidfile_path,
+                std::process::id().to_string().as_bytes(),
+            )
+        });
+    match pid_write {
         Ok(()) => logger.log(&format!("wrote pidfile at {}", pidfile_path.display())),
-        Err(err) => logger.log(&format!("failed to write pidfile: {err}")),
+        Err(err) => logger.log(&format!("failed to write pidfile: {err:?}")),
     }
 
     // OBS Wave 7 staged enablement: fail-closed — if the operator asked
@@ -463,6 +491,7 @@ pub fn bind_and_serve(cfg: &DaemonConfig) -> Result<DaemonHandle, RuntimeError> 
         .map_err(|err| RuntimeError::Signal(format!("SIGINT: {err}")))?;
 
     let connections_served = Arc::new(AtomicU64::new(0));
+    let active_connections = Arc::new(AtomicUsize::new(0));
 
     let accept_thread = spawn_accept_loop(
         listener,
@@ -471,6 +500,7 @@ pub fn bind_and_serve(cfg: &DaemonConfig) -> Result<DaemonHandle, RuntimeError> 
         Arc::clone(&state),
         Arc::clone(&logger),
         Arc::clone(&connections_served),
+        Arc::clone(&active_connections),
         cfg.accept_poll_interval,
         dispatch_taps,
     );
@@ -494,7 +524,16 @@ pub fn bind_and_serve(cfg: &DaemonConfig) -> Result<DaemonHandle, RuntimeError> 
         hub,
         state,
         connections_served,
+        active_connections,
     })
+}
+
+struct ActiveConnectionGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Spawns the accept loop thread: polls `listener` (already set
@@ -509,6 +548,7 @@ fn spawn_accept_loop(
     state: Arc<ApiState>,
     logger: Arc<FileLogger>,
     connections_served: Arc<AtomicU64>,
+    active_connections: Arc<AtomicUsize>,
     poll_interval: Duration,
     dispatch_taps: Option<ll_observe::P2Taps>,
 ) -> JoinHandle<()> {
@@ -520,16 +560,25 @@ fn spawn_accept_loop(
             match listener.accept() {
                 Ok((stream, _addr)) => {
                     connections_served.fetch_add(1, Ordering::SeqCst);
+                    let previously_active = active_connections.fetch_add(1, Ordering::SeqCst);
+                    if previously_active >= MAX_ACTIVE_CONNECTIONS {
+                        active_connections.fetch_sub(1, Ordering::SeqCst);
+                        logger.log("connection refused: active connection limit reached");
+                        continue;
+                    }
                     let connection_hub = hub.clone();
                     let connection_state = Arc::clone(&state);
                     let connection_logger = Arc::clone(&logger);
                     let connection_taps = dispatch_taps.clone();
-                    thread::spawn(move || {
-                        let outcome = socket::serve_connection(stream, |envelope| {
-                            api::dispatch_observed(
+                    let connection_active = Arc::clone(&active_connections);
+                    let spawn_result = thread::Builder::new().name("lattice-connection".to_string()).spawn(move || {
+                        let _active_guard = ActiveConnectionGuard(connection_active);
+                        let outcome = socket::serve_authenticated_connection(stream, |peer_actor, envelope| {
+                            api::dispatch_peer_authenticated(
                                 &connection_hub,
                                 &connection_state,
                                 envelope,
+                                peer_actor,
                                 connection_taps.as_ref(),
                             )
                         });
@@ -537,6 +586,10 @@ fn spawn_accept_loop(
                             connection_logger.log(&format!("connection error: {err}"));
                         }
                     });
+                    if let Err(err) = spawn_result {
+                        active_connections.fetch_sub(1, Ordering::SeqCst);
+                        logger.log(&format!("connection worker spawn failed: {err}"));
+                    }
                 }
                 Err(err) if err.kind() == ErrorKind::WouldBlock => {
                     thread::sleep(poll_interval);
@@ -737,15 +790,20 @@ mod tests {
             if self.down_ports.contains(&port) {
                 return Err(ProbeError::Connect("fake: connection refused".to_owned()));
             }
-            // Reasoning Memory (port 8130) expects a TSV body; every other
-            // profile expects JSON. Both are healthy so a fresh sweep
-            // (absent an explicit `down_ports` entry) aggregates `Live`.
-            let body = if port == 8130 {
-                "status\tok\n".to_owned()
-            } else {
-                r#"{"status":"healthy"}"#.to_owned()
-            };
-            Ok(HttpResponse { status: 200, body })
+            // Every `SERVICE_PROFILES` entry now declares `HealthFormat::Json`
+            // — including Reasoning Memory (port 8130), whose /health endpoint
+            // is a JSON object with an explicit status field even though its
+            // read/write records are TSV (see the profile's own comment). A
+            // healthy fake response is therefore JSON for EVERY port; a fresh
+            // sweep (absent an explicit `down_ports` entry) aggregates `Live`.
+            // (The obsolete port-8130 → TSV special-case here modelled the old
+            // `HealthFormat::Tsv` profile and, once that profile flipped to
+            // JSON, made `classify_json` reject the TSV body and mis-render the
+            // fleet frame `Degraded`.)
+            Ok(HttpResponse {
+                status: 200,
+                body: r#"{"status":"healthy"}"#.to_owned(),
+            })
         }
     }
 
@@ -1469,10 +1527,19 @@ mod tests {
     }
 
     #[test]
-    fn fake_transport_reports_a_tsv_body_for_the_reasoning_memory_port() {
+    fn fake_transport_reports_healthy_json_for_the_reasoning_memory_port() {
+        // Reasoning Memory's /health endpoint is a JSON object (its
+        // `SERVICE_PROFILES` entry declares `HealthFormat::Json`), even though
+        // its data records are TSV — so the fake models it as healthy JSON,
+        // exactly like every other profile. (Previously this asserted a TSV
+        // body, modelling the obsolete `HealthFormat::Tsv` profile; once the
+        // real profile flipped to JSON, that TSV fake made `classify_json`
+        // reject the body and mis-render the fleet frame `Degraded`.)
         let transport = FakeTransport::default();
         let response = transport.get("127.0.0.1", 8130, "/health", Duration::from_secs(1)).expect("ok");
-        assert!(response.body.contains('\t'));
+        assert_eq!(response.status, 200);
+        assert!(response.body.contains("healthy"));
+        assert!(!response.body.contains('\t'), "8130's /health is JSON now, not TSV");
     }
 
     #[test]

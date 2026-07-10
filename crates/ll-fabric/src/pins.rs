@@ -8,18 +8,18 @@
 //! design (seq 3040) names explicitly.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::fsio::{read_bounded, write_atomic, ReadError};
 use crate::hashutil::is_well_formed_hash;
 use crate::pattern::Pattern;
 
 /// The largest `pins.toml` file [`PinSet::load`] will even attempt to read,
-/// in bytes, checked via [`fs::metadata`] BEFORE the file is ever read to a
-/// string (P3-ratified "cap sizes" law: an oversized hostile/corrupted pins
+/// in bytes, checked on the already-open descriptor BEFORE the file is ever
+/// read to a string (P3-ratified "cap sizes" law: an oversized hostile/corrupted pins
 /// file must never force an unbounded read or TOML-parser amplification
 /// work). `pins.toml` is one small `pattern -> content-hash` table (the
 /// live registry is well under 1 KiB); `262_144` (256 KiB, matching the
@@ -137,26 +137,29 @@ impl PinSet {
     ///
     /// Returns [`PinError::Read`] if the file exists but cannot be read,
     /// [`PinError::TooLarge`] if it exceeds [`MAX_PINS_FILE_BYTES`] (checked
-    /// via [`fs::metadata`] BEFORE any read is attempted),
+    /// on the already-open descriptor BEFORE any read is attempted),
     /// [`PinError::Corrupt`] if its contents are not well-formed TOML
     /// matching the `[pins]` table shape, or [`PinError::MalformedHash`] if
     /// any entry's hash is not a well-formed digest.
     pub fn load(path: &Path) -> Result<Self, PinError> {
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let metadata = fs::metadata(path).map_err(|e| PinError::Read {
-            path: path.display().to_string(),
-            reason: e.to_string(),
-        })?;
-        if metadata.len() > MAX_PINS_FILE_BYTES {
-            return Err(PinError::TooLarge {
-                path: path.display().to_string(),
-                bytes: metadata.len(),
-                max: MAX_PINS_FILE_BYTES,
-            });
-        }
-        let raw = fs::read_to_string(path).map_err(|e| PinError::Read {
+        let bytes = match read_bounded(path, usize::try_from(MAX_PINS_FILE_BYTES).unwrap_or(usize::MAX)) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Ok(Self::default()),
+            Err(ReadError::TooLarge { bytes, .. }) => {
+                return Err(PinError::TooLarge {
+                    path: path.display().to_string(),
+                    bytes,
+                    max: MAX_PINS_FILE_BYTES,
+                });
+            }
+            Err(ReadError::Other(reason)) => {
+                return Err(PinError::Read {
+                    path: path.display().to_string(),
+                    reason,
+                });
+            }
+        };
+        let raw = String::from_utf8(bytes).map_err(|e| PinError::Read {
             path: path.display().to_string(),
             reason: e.to_string(),
         })?;
@@ -179,9 +182,9 @@ impl PinSet {
             path: path.display().to_string(),
             reason: e.to_string(),
         })?;
-        fs::write(path, raw).map_err(|e| PinError::Write {
+        write_atomic(path, raw.as_bytes()).map_err(|reason| PinError::Write {
             path: path.display().to_string(),
-            reason: e.to_string(),
+            reason,
         })
     }
 
@@ -446,8 +449,8 @@ mod tests {
     #[test]
     fn load_rejects_a_file_exceeding_the_byte_cap_before_ever_reading_it() {
         // P3-ratified "cap sizes" law: an oversized pins.toml is refused via
-        // `fs::metadata` alone, before any read-to-string or TOML parse is
-        // attempted.
+        // the already-open descriptor's metadata, before any bounded read or
+        // TOML parse is attempted.
         let path = unique_path("oversize");
         let oversized = "#".repeat(usize::try_from(super::MAX_PINS_FILE_BYTES).expect("fits usize") + 1);
         std::fs::write(&path, &oversized).expect("writes oversized file");

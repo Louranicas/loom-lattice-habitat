@@ -14,11 +14,16 @@
 //! ([`install_self_skill`], [`export_skill_manifest`]).
 
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
+use std::io::{Read as _, Write as _};
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Subcommand;
+use rustix::fs::{open, openat, Mode, OFlags};
+use rustix::io::Errno;
 use serde_json::json;
 
 /// The skill manual body (a Claude-Code `SKILL.md`: YAML frontmatter +
@@ -273,19 +278,87 @@ pub fn export_skill_manifest(path: &Path) -> Result<usize, SkillError> {
 /// skill-directory check does: writing through a pre-planted symlink here
 /// would land the manifest bytes wherever that symlink points, not at
 /// `path` itself.
+///
+/// # Security (LLBUG-002: fd-relative final-component open closes the
+/// check-then-use TOCTOU)
+///
+/// The previous implementation did `ensure_not_symlink(path)` (an lstat
+/// check) and *then* `fs::write(path, ..)`. A hostile actor with write
+/// access to the parent directory could swap `path` for a symlink in the
+/// window between that check and the write, so the write followed the link
+/// and clobbered its target. This version opens the parent directory once
+/// and creates the final component through `openat(.., O_NOFOLLOW, ..)`:
+/// the kernel refuses a symlink at `path` atomically, at open time, with
+/// `ELOOP` (mapped to [`SkillError::SymlinkRefused`]) — there is no separate
+/// check left to race, mirroring the fd-relative discipline
+/// `profiles::store.rs` already established for the keymap SSOT.
+///
+/// The parent directory is opened WITHOUT `O_NOFOLLOW` (a legitimately
+/// symlinked ancestor directory — a common dotfile-layout choice — must
+/// still work, exactly as the prior `fs::write` allowed); only the final
+/// component's symlink-following is refused, which is precisely the swap
+/// this finding named.
 fn write_and_verify(path: &Path) -> Result<usize, SkillError> {
-    ensure_not_symlink(path)?;
-    fs::write(path, SKILL_MANIFEST).map_err(|source| SkillError::Write {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let Some(file_name) = path.file_name() else {
+        return Err(SkillError::Write {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no final file-name component"),
+        });
+    };
+    let dir_fd = open(parent, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).map_err(|errno| SkillError::Write {
         path: path.to_path_buf(),
-        source,
+        source: std::io::Error::from(errno),
     })?;
-    let read_back = fs::read(path).map_err(|source| SkillError::ReadBack {
-        path: path.to_path_buf(),
+    write_and_verify_at(&dir_fd, file_name, path)
+}
+
+/// The fd-relative body of [`write_and_verify`]: creates `file_name`
+/// (relative to the already-opened `dir_fd`) `O_CREAT | O_TRUNC |
+/// O_NOFOLLOW`, writes [`SKILL_MANIFEST`], `fsync`s, then re-opens the same
+/// name `O_NOFOLLOW` read-only to byte-verify. `display` is the original
+/// path, used only for error messages.
+fn write_and_verify_at(dir_fd: &OwnedFd, file_name: &OsStr, display: &Path) -> Result<usize, SkillError> {
+    // O_TRUNC preserves the prior `fs::write` overwrite semantics for an
+    // existing regular file; O_NOFOLLOW turns an existing SYMLINK at the
+    // name into an atomic `ELOOP` refusal instead of a write-through. Mode
+    // 0644 matches what `fs::write` produced under a typical umask (ignored
+    // when the file already exists).
+    let write_flags = OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let write_fd = match openat(dir_fd, file_name, write_flags, Mode::from(0o644)) {
+        Ok(fd) => fd,
+        Err(Errno::LOOP | Errno::NOTDIR) => return Err(SkillError::SymlinkRefused { path: display.to_path_buf() }),
+        Err(errno) => {
+            return Err(SkillError::Write {
+                path: display.to_path_buf(),
+                source: std::io::Error::from(errno),
+            })
+        }
+    };
+    let mut file = fs::File::from(write_fd);
+    file.write_all(SKILL_MANIFEST.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|source| SkillError::Write {
+            path: display.to_path_buf(),
+            source,
+        })?;
+    drop(file);
+
+    let read_fd = openat(dir_fd, file_name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()).map_err(|errno| SkillError::ReadBack {
+        path: display.to_path_buf(),
+        source: std::io::Error::from(errno),
+    })?;
+    let mut read_back = Vec::new();
+    fs::File::from(read_fd).read_to_end(&mut read_back).map_err(|source| SkillError::ReadBack {
+        path: display.to_path_buf(),
         source,
     })?;
     if read_back.as_slice() != SKILL_MANIFEST.as_bytes() {
         return Err(SkillError::VerifyMismatch {
-            path: path.to_path_buf(),
+            path: display.to_path_buf(),
             written: SKILL_MANIFEST.len(),
             read_back: read_back.len(),
         });
@@ -666,6 +739,23 @@ mod tests {
         assert!(matches!(result, Err(SkillError::SymlinkRefused { .. })));
         let on_disk = std::fs::read_to_string(&decoy_target).expect("decoy file still readable");
         assert_eq!(on_disk, "pre-existing, must not be clobbered");
+    }
+
+    #[test]
+    fn export_skill_manifest_refuses_a_dangling_symlink_and_never_creates_its_target() {
+        // LLBUG-002: the fd-relative O_NOFOLLOW open must refuse a symlink
+        // regardless of whether its target exists — proving the rewrite did
+        // NOT regress to "follow the link when the target is missing" (which
+        // an O_CREAT that followed a dangling symlink would do, creating the
+        // attacker-chosen target file).
+        let target = unique_temp_dir("export-dangling-symlink");
+        let outside = unique_temp_dir("export-dangling-symlink-outside");
+        let missing_target = outside.join("victim-does-not-exist.md");
+        let export_path = target.join("skill-link.md");
+        std::os::unix::fs::symlink(&missing_target, &export_path).expect("seed dangling attacker symlink");
+        let result = export_skill_manifest(&export_path);
+        assert!(matches!(result, Err(SkillError::SymlinkRefused { .. })), "expected SymlinkRefused, got {result:?}");
+        assert!(!missing_target.exists(), "must never create the symlink's (absent) target");
     }
 
     #[test]

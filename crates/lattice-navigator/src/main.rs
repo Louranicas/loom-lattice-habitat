@@ -212,7 +212,13 @@ impl ZellijPlugin for SidebarState {
         let stale_seconds = if stale { Some(self.tracker().stale_seconds(now_tick)) } else { None };
         let bays = self.tracker().effective_bays();
         let looms = self.tracker().effective_looms();
-        let mut lines = render_navigator_lines(&bays, &looms, self.chip, self.cursor, stale_seconds);
+        // The last frame's own reported topic-delivery state: a fresh frame
+        // can itself report Degraded/Down/Stale, and dropping that report
+        // would leave the rail rendering healthy against the daemon's own
+        // word until the local staleness clock aged out (LLBUG-029).
+        let reported_state = self.tracker().last_frame().map(|frame| frame.topic_state);
+        let mut lines =
+            render_navigator_lines(&bays, &looms, self.chip, self.cursor, stale_seconds, reported_state);
         if let Some(hint) = &self.hint {
             lines.push(hint.clone());
         }

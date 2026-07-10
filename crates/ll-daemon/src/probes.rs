@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+/// Maximum complete HTTP response accepted from a health endpoint.
+pub const MAX_HTTP_RESPONSE_BYTES: usize = 64 * 1024;
+
 /// The health of one external service, as directly observed by a probe.
 ///
 /// Distinct from [`crate::topics::FrameState`]: this is the raw read of one
@@ -92,7 +95,9 @@ pub const SERVICE_PROFILES: &[ServiceProfile] = &[
         host: "127.0.0.1",
         port: 8130,
         health_path: "/health",
-        format: HealthFormat::Tsv,
+        // The memory API's read/write records are TSV, but its /health
+        // endpoint is a JSON object with an explicit status field.
+        format: HealthFormat::Json,
     },
     ServiceProfile {
         id: "orac-sidecar",
@@ -218,6 +223,18 @@ impl Transport for TcpTransport {
         path: &str,
         timeout: Duration,
     ) -> Result<HttpResponse, ProbeError> {
+        if host.is_empty() || host.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+            return Err(ProbeError::Malformed("host contains whitespace or control characters".to_owned()));
+        }
+        if !matches!(host, "localhost" | "127.0.0.1") {
+            return Err(ProbeError::Malformed("habitat probes are restricted to loopback hosts".to_owned()));
+        }
+        if port == 0 {
+            return Err(ProbeError::Malformed("probe port must be nonzero".to_owned()));
+        }
+        if !path.starts_with('/') || path.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+            return Err(ProbeError::Malformed("path must be absolute and contain no whitespace or control characters".to_owned()));
+        }
         let address = format!("{host}:{port}");
         let mut addresses = address
             .to_socket_addrs()
@@ -238,10 +255,16 @@ impl Transport for TcpTransport {
         stream
             .write_all(request.as_bytes())
             .map_err(|err| ProbeError::Io(err.to_string()))?;
-        let mut raw = Vec::new();
+        let mut raw = Vec::with_capacity(MAX_HTTP_RESPONSE_BYTES.min(8192));
         stream
+            .take(u64::try_from(MAX_HTTP_RESPONSE_BYTES).unwrap_or(u64::MAX).saturating_add(1))
             .read_to_end(&mut raw)
             .map_err(|err| ProbeError::Io(err.to_string()))?;
+        if raw.len() > MAX_HTTP_RESPONSE_BYTES {
+            return Err(ProbeError::Malformed(format!(
+                "response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes"
+            )));
+        }
         parse_http_response(&raw)
     }
 }
@@ -258,19 +281,30 @@ pub fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, ProbeError> {
     let head = sections
         .next()
         .ok_or_else(|| ProbeError::Malformed("empty response".to_owned()))?;
-    let body = sections.next().unwrap_or("").to_owned();
+    let body = sections
+        .next()
+        .ok_or_else(|| ProbeError::Malformed("missing header terminator".to_owned()))?
+        .to_owned();
     let status_line = head
         .lines()
         .next()
         .ok_or_else(|| ProbeError::Malformed("missing status line".to_owned()))?;
     let mut tokens = status_line.split_whitespace();
-    let _http_version = tokens.next();
+    let http_version = tokens
+        .next()
+        .ok_or_else(|| ProbeError::Malformed("missing HTTP version".to_owned()))?;
+    if !matches!(http_version, "HTTP/1.0" | "HTTP/1.1") {
+        return Err(ProbeError::Malformed(format!("unsupported HTTP version '{http_version}'")));
+    }
     let status_token = tokens
         .next()
         .ok_or_else(|| ProbeError::Malformed(format!("no status code in '{status_line}'")))?;
     let status: u16 = status_token
         .parse()
         .map_err(|_err| ProbeError::Malformed(format!("invalid status code '{status_token}'")))?;
+    if !(100..=599).contains(&status) {
+        return Err(ProbeError::Malformed(format!("status code '{status}' is outside HTTP range")));
+    }
     Ok(HttpResponse { status, body })
 }
 
@@ -307,6 +341,12 @@ fn classify_json(body: &str) -> (ServiceState, Option<String>) {
                 !UNHEALTHY_WORDS.iter().any(|w| s.eq_ignore_ascii_case(w))
                     && !HEALTHY_WORDS.iter().any(|w| s.eq_ignore_ascii_case(w))
             });
+            let healthy_flag = match map.get("healthy") {
+                Some(Value::Bool(flag)) => Some(*flag),
+                Some(Value::String(s)) if s.eq_ignore_ascii_case("true") => Some(true),
+                Some(Value::String(s)) if s.eq_ignore_ascii_case("false") => Some(false),
+                Some(_) | None => None,
+            };
             let reports_unhealthy_flag = match map.get("healthy") {
                 Some(Value::Bool(flag)) => !flag,
                 Some(Value::String(s)) => s.eq_ignore_ascii_case("false"),
@@ -317,16 +357,21 @@ fn classify_json(body: &str) -> (ServiceState, Option<String>) {
                     ServiceState::Degraded,
                     Some("service body reports an unhealthy condition".to_owned()),
                 )
-            } else if unknown_status {
+            } else if unknown_status || (map.contains_key("healthy") && healthy_flag.is_none()) {
                 (
                     ServiceState::Degraded,
-                    Some(format!(
-                        "unrecognized status word {:?} — refusing to render green on unknown vocabulary",
-                        status_word.unwrap_or_default()
-                    )),
+                    Some("unrecognized health vocabulary — refusing to render green".to_owned()),
                 )
-            } else {
+            } else if status_word.is_some_and(|status| {
+                HEALTHY_WORDS.iter().any(|word| status.eq_ignore_ascii_case(word))
+            }) || healthy_flag == Some(true)
+            {
                 (ServiceState::Healthy, None)
+            } else {
+                (
+                    ServiceState::Degraded,
+                    Some("health body contains no explicit healthy signal".to_owned()),
+                )
             }
         }
         Ok(_) => (
@@ -346,28 +391,33 @@ fn classify_tsv(body: &str) -> (ServiceState, Option<String>) {
     // being well-formed TSV.
     const UNHEALTHY_WORDS: [&str; 6] =
         ["down", "error", "degraded", "unhealthy", "critical", "failed"];
+    const HEALTHY_WORDS: [&str; 4] = ["healthy", "ok", "up", "running"];
     let mut has_data_row = false;
+    let mut has_healthy_field = false;
     for line in body.lines() {
         if line.trim().is_empty() || !line.contains('\t') {
             continue;
         }
         has_data_row = true;
-        if line
-            .split('\t')
-            .any(|field| UNHEALTHY_WORDS.iter().any(|w| field.trim().eq_ignore_ascii_case(w)))
-        {
+        let fields: Vec<&str> = line.split('\t').map(str::trim).collect();
+        if fields.iter().any(|field| {
+            UNHEALTHY_WORDS.iter().any(|word| field.eq_ignore_ascii_case(word))
+        }) {
             return (
                 ServiceState::Degraded,
                 Some("TSV health body carries an unhealthy field".to_owned()),
             );
         }
+        has_healthy_field |= fields.iter().any(|field| {
+            HEALTHY_WORDS.iter().any(|word| field.eq_ignore_ascii_case(word))
+        });
     }
-    if has_data_row {
+    if has_data_row && has_healthy_field {
         (ServiceState::Healthy, None)
     } else {
         (
             ServiceState::Degraded,
-            Some("empty or non-TSV health body".to_owned()),
+            Some("TSV health body contains no explicit healthy field".to_owned()),
         )
     }
 }
@@ -418,7 +468,7 @@ pub fn probe_service(
 mod tests {
     use super::{
         classify_json, classify_tsv, find_service, parse_http_response, probe_service,
-        HealthFormat, HttpResponse, ProbeError, ServiceProfile, ServiceState, Transport,
+        HealthFormat, HttpResponse, ProbeError, ServiceProfile, ServiceState, TcpTransport, Transport,
         SERVICE_PROFILES,
     };
     use std::io::{Read, Write};
@@ -448,9 +498,9 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_memory_uses_tsv_format_not_json() {
+    fn reasoning_memory_health_uses_json_even_though_memory_records_are_tsv() {
         let profile = find_service("reasoning-memory").expect("registered");
-        assert_eq!(profile.format, HealthFormat::Tsv);
+        assert_eq!(profile.format, HealthFormat::Json);
         assert_eq!(profile.port, 8130);
     }
 
@@ -569,17 +619,16 @@ mod tests {
     }
 
     #[test]
-    fn classify_json_empty_object_is_healthy() {
-        // No explicit unhealthy signal present ⇒ healthy; absence of a
-        // "status" field is not itself a degradation signal.
-        let (state, _) = classify_json("{}");
-        assert_eq!(state, ServiceState::Healthy);
+    fn classify_json_empty_object_is_degraded_without_an_explicit_signal() {
+        let (state, message) = classify_json("{}");
+        assert_eq!(state, ServiceState::Degraded);
+        assert!(message.is_some());
     }
 
     #[test]
-    fn classify_tsv_with_tab_separated_row_is_healthy() {
+    fn classify_tsv_generic_tab_separated_row_is_not_enough_to_claim_healthy() {
         let (state, _) = classify_tsv("key\tvalue\nfoo\tbar\n");
-        assert_eq!(state, ServiceState::Healthy);
+        assert_eq!(state, ServiceState::Degraded);
     }
 
     #[test]
@@ -647,7 +696,7 @@ mod tests {
 
     #[test]
     fn probe_service_tsv_fixture_classifies_healthy() {
-        let port = spawn_fixture("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nkey\tvalue\n");
+        let port = spawn_fixture("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nstatus\tok\n");
         let profile = ServiceProfile {
             id: "fixture-rm",
             host: "127.0.0.1",
@@ -821,7 +870,16 @@ mod tests {
     fn classify_json_unknown_status_word_is_degraded_with_message() {
         let (state, msg) = classify_json(r#"{"status":"weird-new-word"}"#);
         assert_eq!(state, ServiceState::Degraded);
-        assert!(msg.unwrap().contains("unrecognized status word"));
+        assert!(msg.unwrap().contains("unrecognized health vocabulary"));
+    }
+
+    #[test]
+    fn classify_json_without_an_explicit_health_signal_is_degraded() {
+        for body in ["{}", r#"{"version":"1"}"#, r#"{"healthy":"maybe"}"#] {
+            let (state, message) = classify_json(body);
+            assert_eq!(state, ServiceState::Degraded);
+            assert!(message.is_some());
+        }
     }
 
     #[test]
@@ -856,8 +914,28 @@ mod tests {
 
     #[test]
     fn classify_tsv_wellformed_healthy_rows_stay_green() {
-        let (state, msg) = classify_tsv("key\tvalue\ncount\t42\n");
+        let (state, msg) = classify_tsv("status\tok\ncount\t42\n");
         assert_eq!(state, ServiceState::Healthy);
         assert!(msg.is_none());
+    }
+
+    #[test]
+    fn classify_tsv_generic_rows_do_not_imply_health() {
+        let (state, message) = classify_tsv("version\t1\ncount\t42\n");
+        assert_eq!(state, ServiceState::Degraded);
+        assert!(message.is_some());
+    }
+
+    #[test]
+    fn tcp_transport_refuses_non_loopback_and_zero_port_before_connecting() {
+        let transport = TcpTransport;
+        assert!(matches!(
+            transport.get("example.com", 80, "/health", Duration::from_millis(1)),
+            Err(ProbeError::Malformed(_))
+        ));
+        assert!(matches!(
+            transport.get("127.0.0.1", 0, "/health", Duration::from_millis(1)),
+            Err(ProbeError::Malformed(_))
+        ));
     }
 }

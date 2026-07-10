@@ -41,7 +41,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ll_core::{validate_timestamp, BayId, ReceiptChain, SeatId};
 use ll_loom::{seat as loom_seat, LoomContract, LoomEnvelope, LoomState, Seat, SeatError, SeatPlacement};
@@ -87,6 +87,12 @@ const PANE_TOPIC: &str = "lattice://fleet/seats";
 /// shared chain with. Large enough that no Merkle-anchor receipt is minted
 /// at this phase's small in-session receipt volumes.
 const CHECKPOINT_INTERVAL: usize = 1_000;
+
+/// Maximum time a single server-side wait may occupy a connection worker.
+const MAX_SERVER_WAIT_MS: u64 = 60_000;
+
+/// Maximum number of loom records retained by one daemon instance.
+const MAX_LOOMS: usize = 1024;
 
 /// A loom this daemon instance knows about: its contract, its seat (once
 /// seated), and its current lifecycle state.
@@ -242,6 +248,26 @@ impl ApiState {
         self.chain.lock().unwrap_or_else(PoisonError::into_inner).len()
     }
 
+    #[cfg(test)]
+    fn latest_receipt_actor(&self) -> Option<String> {
+        self.chain
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .receipts()
+            .last()
+            .map(|receipt| receipt.actor.clone())
+    }
+
+    #[cfg(test)]
+    fn latest_receipt_timestamp(&self) -> Option<String> {
+        self.chain
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .receipts()
+            .last()
+            .map(|receipt| receipt.ts.clone())
+    }
+
     /// T8.2 (`crate::persist::snapshot::capture`): exports every loom this
     /// instance has recorded as the EXACT [`LoomSummary`] rows
     /// [`handle_loom_list`] itself would report with no filter applied —
@@ -297,11 +323,15 @@ impl ApiState {
     /// (an unknown or reserved topic); notifying waiters and feeding the
     /// readback ledger never fail.
     pub fn publish_and_notify(&self, hub: &TopicHub, topic: &str, state: FrameState, payload: Value) -> Result<u64, HubError> {
-        let sequence = hub.publish(topic, state, payload)?;
+        // LLBUG-023: feed the readback ledger the EXACT frame this publish
+        // produced (captured atomically inside `publish_capturing`), never a
+        // `hub.latest(topic)` re-read. A re-read races a concurrent publisher
+        // to the same topic: it would hand back the OTHER thread's newer frame,
+        // so both callers feed that newest frame (double-counting its sequence)
+        // while this call's own frame is silently dropped from every capture.
+        let (sequence, frame) = hub.publish_capturing(topic, state, payload)?;
         self.waits.notify();
-        if let Some(frame) = hub.latest(topic) {
-            self.readback.on_publish(topic, &frame);
-        }
+        self.readback.on_publish(topic, &frame);
         Ok(sequence)
     }
 }
@@ -371,6 +401,9 @@ fn handle_loom_create(state: &ApiState, params: &LoomCreateParams) -> Result<Loo
     let mut looms = state.looms.lock().unwrap_or_else(PoisonError::into_inner);
     if looms.contains_key(&loom_id) {
         return Err(ProtocolError::new(1, format!("loom '{loom_id}' already exists")));
+    }
+    if looms.len() >= MAX_LOOMS {
+        return Err(ProtocolError::new(9, format!("loom registry capacity ({MAX_LOOMS}) reached")));
     }
     looms.insert(
         loom_id.clone(),
@@ -450,6 +483,9 @@ fn handle_loom_seat(state: &ApiState, params: &LoomSeatParams) -> Result<LoomSea
     let contract = record.contract.clone();
 
     let mut chain = state.chain.lock().unwrap_or_else(PoisonError::into_inner);
+    if chain.len() >= crate::MAX_RUNTIME_RECEIPTS {
+        return Err(ProtocolError::new(10, "runtime receipt capacity reached"));
+    }
     let placement = SeatPlacement::new(
         bay_id,
         seat_id,
@@ -583,10 +619,11 @@ fn handle_wait_loom(state: &ApiState, params: &WaitLoomParams) -> Result<WaitLoo
     })
 }
 
-/// Validates the two fields every receipt-minting wire method carries
-/// verbatim onto its minted receipt: `actor` must not be blank, and `ts`
-/// must be a well-formed RFC 3339 UTC timestamp (real-clock fail-safe —
-/// this daemon never fabricates a timestamp on the caller's behalf).
+/// Validates the two fields every receipt-minting method carries onto its
+/// receipt: `actor` must not be blank, and `ts` must be a well-formed RFC
+/// 3339 UTC timestamp. Socket dispatch replaces both values with trusted
+/// ingress metadata before this validation; direct in-memory callers retain
+/// their supplied values for deterministic embedding and tests.
 fn validate_actor_and_ts(actor: &str, ts: &str) -> Result<(), ProtocolError> {
     if actor.trim().is_empty() {
         return Err(ProtocolError::invalid_params("actor must not be blank"));
@@ -595,13 +632,60 @@ fn validate_actor_and_ts(actor: &str, ts: &str) -> Result<(), ProtocolError> {
     Ok(())
 }
 
-/// Builds a safe [`Instant`] deadline `timeout_ms` milliseconds from now,
-/// saturating (rather than panicking on overflow) for a pathologically
-/// large `timeout_ms`.
-fn deadline_from_timeout_ms(timeout_ms: u64) -> Instant {
+/// Converts a day count since the Unix epoch into a Gregorian calendar date.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    };
+    let year = if month <= 2 { year + 1 } else { year };
+    (
+        year,
+        u32::try_from(month).unwrap_or(1),
+        u32::try_from(day).unwrap_or(1),
+    )
+}
+
+/// Returns the daemon's current UTC wall-clock time in receipt format.
+/// Clock or representability failures refuse receipt-bearing dispatches;
+/// they never silently mint an epoch or malformed timestamp.
+fn current_receipt_timestamp() -> Result<String, ProtocolError> {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|err| ProtocolError::internal(format!("daemon wall clock precedes Unix epoch: {err}")))?;
+    let total_seconds = elapsed.as_secs();
+    let days = i64::try_from(total_seconds / 86_400).unwrap_or(i64::MAX);
+    let seconds_of_day = total_seconds % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    let hour = seconds_of_day / 3600;
+    let minute = (seconds_of_day % 3600) / 60;
+    let second = seconds_of_day % 60;
+    let timestamp = format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z");
+    validate_timestamp(&timestamp)
+        .map_err(|err| ProtocolError::internal(format!("daemon wall clock is not receipt-representable: {err}")))?;
+    Ok(timestamp)
+}
+
+/// Builds a bounded [`Instant`] deadline for a server-side wait.
+fn deadline_from_timeout_ms(timeout_ms: u64) -> Result<Instant, ProtocolError> {
+    if timeout_ms > MAX_SERVER_WAIT_MS {
+        return Err(ProtocolError::invalid_params(format!(
+            "timeout_ms must be <= {MAX_SERVER_WAIT_MS}"
+        )));
+    }
     Instant::now()
         .checked_add(Duration::from_millis(timeout_ms))
-        .unwrap_or_else(|| Instant::now() + Duration::from_hours(1))
+        .ok_or_else(|| ProtocolError::invalid_params("timeout_ms overflows the monotonic clock"))
 }
 
 fn handle_wait_pane(state: &ApiState, hub: &TopicHub, params: &WaitPaneParams) -> Result<WaitPaneResult, ProtocolError> {
@@ -610,8 +694,11 @@ fn handle_wait_pane(state: &ApiState, hub: &TopicHub, params: &WaitPaneParams) -
         pane_id: params.pane_id.clone(),
         until: params.until.clone(),
     };
-    let deadline = deadline_from_timeout_ms(params.timeout_ms);
+    let deadline = deadline_from_timeout_ms(params.timeout_ms)?;
     let outcome = state.waits.wait_until(hub, &predicate, deadline, &state.chain, &params.actor, &params.ts);
+    if let Some(reason) = outcome.receipt_mint_failure() {
+        return Err(ProtocolError::internal(format!("wait outcome was not receipted: {reason}")));
+    }
     Ok(WaitPaneResult {
         pane_id: params.pane_id.clone(),
         reached: outcome.reached,
@@ -626,8 +713,11 @@ fn handle_wait_output(state: &ApiState, hub: &TopicHub, params: &WaitOutputParam
         pane_id: params.pane_id.clone(),
         contains: params.contains.clone(),
     };
-    let deadline = deadline_from_timeout_ms(params.timeout_ms);
+    let deadline = deadline_from_timeout_ms(params.timeout_ms)?;
     let outcome = state.waits.wait_until(hub, &predicate, deadline, &state.chain, &params.actor, &params.ts);
+    if let Some(reason) = outcome.receipt_mint_failure() {
+        return Err(ProtocolError::internal(format!("wait outcome was not receipted: {reason}")));
+    }
     Ok(WaitOutputResult {
         pane_id: params.pane_id.clone(),
         reached: outcome.reached,
@@ -655,6 +745,8 @@ fn map_readback_error(err: &ReadbackError) -> ProtocolError {
             format!("capture '{capture_id}' is not known (call readback.subscribe first)"),
         ),
         ReadbackError::Receipt(reason) => ProtocolError::internal(reason.clone()),
+        ReadbackError::InvalidCaptureId => ProtocolError::invalid_params("invalid capture_id"),
+        ReadbackError::CaptureCapacityReached => ProtocolError::new(11, "readback capture capacity reached"),
     }
 }
 
@@ -784,10 +876,12 @@ fn handle_events_subscribe(hub: &TopicHub, params: &EventsSubscribeParams) -> Ev
 
 /// Routes one envelope exactly as [`dispatch`] does, additionally emitting
 /// one observation per call: the method (bucketed to `"unknown"` unless it
-/// is in [`ll_protocol::ALL_METHODS`] — the closed 19-method
-/// registry, so hostile method strings never enter telemetry), the outcome
-/// (success vs error response), and the wall-to-wall handler duration from
-/// a monotonic clock.
+/// is a method this daemon actually dispatches — [`ll_protocol::ALL_METHODS`]
+/// (the closed 19-method wire registry) plus the one daemon-local P5 method
+/// [`METHOD_STATUS_SUBSTRATE`], so hostile/unknown method strings never enter
+/// telemetry while every genuinely-dispatchable method is bucketed under its
+/// own name), the outcome (success vs error response), and the wall-to-wall
+/// handler duration from a monotonic clock.
 ///
 /// With `taps == None` this IS [`dispatch`] — same code path, no timing, no
 /// allocation (the Wave-1 production default). The sealed dispatch table
@@ -803,7 +897,15 @@ pub fn dispatch_observed(
     let Some(taps) = taps else {
         return dispatch(hub, state, envelope);
     };
-    let method_op = if ll_protocol::is_known_method(&envelope.method) {
+    // LLBUG-022: `status.substrate` is a genuine, dispatchable daemon method
+    // (handled in `dispatch` above) but lives in this crate, not
+    // `ll_protocol`'s phase-1 wire registry, so `is_known_method` alone
+    // bucketed every successful `status.substrate` call to `"unknown"` —
+    // conflating a legitimate operation with the hostile/unknown method
+    // strings that bucket exists to isolate. Recognize the daemon-local
+    // method here too, exactly as the dispatch table already does, so real
+    // hostile-method signal in `"unknown"` is not diluted by a valid call.
+    let method_op = if ll_protocol::is_known_method(&envelope.method) || envelope.method == METHOD_STATUS_SUBSTRATE {
         envelope.method.clone()
     } else {
         "unknown".to_string()
@@ -817,6 +919,36 @@ pub fn dispatch_observed(
     };
     let _ = taps.api_dispatch(&method_op, outcome, duration);
     response
+}
+
+/// Dispatches a request accepted over the daemon's owner-only UDS while
+/// replacing every receipt-bearing method's caller-supplied `actor` and `ts`
+/// fields with identity derived from kernel peer credentials and the daemon's
+/// current wall clock. Direct in-memory callers keep
+/// [`dispatch_observed`]'s existing behavior; only the socket trust boundary
+/// applies this authentication step.
+#[must_use]
+pub(crate) fn dispatch_peer_authenticated(
+    hub: &TopicHub,
+    state: &ApiState,
+    mut envelope: Envelope,
+    peer_actor: &str,
+    taps: Option<&ll_observe::P2Taps>,
+) -> Response {
+    if matches!(
+        envelope.method.as_str(),
+        METHOD_LOOM_SEAT | METHOD_WAIT_PANE | METHOD_WAIT_OUTPUT | METHOD_READBACK_DUMP
+    ) {
+        if let Some(params) = envelope.params.as_object_mut() {
+            params.insert("actor".to_string(), Value::String(peer_actor.to_string()));
+            let trusted_ts = match current_receipt_timestamp() {
+                Ok(timestamp) => timestamp,
+                Err(error) => return Response::failure(envelope.id.clone(), error),
+            };
+            params.insert("ts".to_string(), Value::String(trusted_ts));
+        }
+    }
+    dispatch_observed(hub, state, envelope, taps)
 }
 
 // ── the dispatch table ────────────────────────────────────────────────────
@@ -1744,6 +1876,36 @@ mod tests {
     }
 
     #[test]
+    fn peer_authenticated_dispatch_overrides_spoofed_receipt_provenance() {
+        let h = hub();
+        let s = state();
+        let request = Envelope::new(
+            1u64,
+            METHOD_WAIT_PANE,
+            json!({
+                "pane_id": "pane-missing",
+                "until": "working",
+                "timeout_ms": 0,
+                "actor": "spoofed-admin",
+                "ts": "2001-01-01T00:00:00Z"
+            }),
+        )
+        .expect("valid envelope");
+        let response = super::dispatch_peer_authenticated(
+            &h,
+            &s,
+            request,
+            "uds:uid=1000:pid=4242",
+            None,
+        );
+        assert!(response.is_success());
+        assert_eq!(s.latest_receipt_actor().as_deref(), Some("uds:uid=1000:pid=4242"));
+        let trusted_ts = s.latest_receipt_timestamp().expect("receipt timestamp");
+        assert_ne!(trusted_ts, "2001-01-01T00:00:00Z");
+        assert!(ll_core::validate_timestamp(&trusted_ts).is_ok());
+    }
+
+    #[test]
     fn receipt_count_grows_after_a_wait_pane_timeout() {
         let h = hub();
         let s = state();
@@ -1754,6 +1916,25 @@ mod tests {
             json!({"pane_id": "pane-x", "until": "seated", "timeout_ms": 10, "actor": "tester", "ts": "2026-07-06T00:00:00Z"}),
         );
         assert_eq!(s.receipt_count(), 1);
+    }
+
+    #[test]
+    fn wait_pane_refuses_a_timeout_above_the_server_bound_without_blocking() {
+        let started = std::time::Instant::now();
+        let response = call(
+            &hub(),
+            &state(),
+            METHOD_WAIT_PANE,
+            json!({
+                "pane_id": "pane-x",
+                "until": "working",
+                "timeout_ms": super::MAX_SERVER_WAIT_MS + 1,
+                "actor": "tester",
+                "ts": "2026-07-10T00:00:00Z"
+            }),
+        );
+        assert!(response.is_failure());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 
     // ---- wait.pane ----------------------------------------------------------
@@ -2160,6 +2341,31 @@ mod tests {
             METHOD_RECEIPT_LIST,
             "wire-declared-but-unwired methods stay honestly visible under their own name (OBS-P2-003)"
         );
+    }
+
+    #[test]
+    fn observed_status_substrate_buckets_under_its_own_name_not_unknown() {
+        // LLBUG-022: `status.substrate` is a genuine, dispatchable daemon
+        // method (handled in `dispatch`) but lives in THIS crate, not
+        // `ll_protocol`'s wire registry, so `is_known_method` alone bucketed
+        // every successful call to `"unknown"` — diluting the hostile/unknown
+        // bucket with a legitimate operation. It must record under its own
+        // name and succeed.
+        let h = hub();
+        let s = state();
+        let (taps, rx, _obs) = observed_taps();
+        let response = super::dispatch_observed(&h, &s, envelope(super::METHOD_STATUS_SUBSTRATE), Some(&taps));
+        assert!(
+            matches!(response.outcome, ll_protocol::ResponseOutcome::Success { .. }),
+            "status.substrate dispatches successfully"
+        );
+        let records = rx.drain(10);
+        assert_eq!(
+            records[0].operation.as_str(),
+            super::METHOD_STATUS_SUBSTRATE,
+            "a real daemon method must bucket under its own name, never the hostile-string 'unknown' bucket"
+        );
+        assert_eq!(records[0].outcome, ll_observe::Outcome::Ok);
     }
 
     #[test]

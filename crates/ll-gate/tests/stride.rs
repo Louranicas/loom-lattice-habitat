@@ -49,7 +49,7 @@ use ll_comms::blackboard::schema::{BayRow, ClaimsLeaseRow};
 use ll_comms::blackboard::BlackboardStore;
 use ll_comms::consent::{admit, CommandIntent, Decision, DecisionIdMinter, RefusalReason, WATCHER_BAY_ID};
 use ll_core::{CoreError, Evidence, LatticeReceipt, PermissionClass, ReceiptId, Verdict};
-use ll_gate::stride::{run_secrets_scan, run_stride_pass, Severity, StrideCategory, Surface};
+use ll_gate::stride::{run_secrets_scan, run_stride_pass};
 use std::path::PathBuf;
 
 // ── shared fixtures ─────────────────────────────────────────────────────
@@ -486,6 +486,21 @@ fn real_tree_stride_pass_runs_all_thirty_checks() {
 }
 
 #[test]
+fn real_tree_stride_pass_finds_every_named_surface() {
+    // LLBUG-009 (live regression pin): a surface whose source directory is
+    // renamed/moved/deleted loads zero files and silently drops all six of
+    // its checks while still reporting checks_run=30 and is_clean()=true. On
+    // the real, shipped tree every named surface MUST be present; a relocation
+    // that would have passed as a fabricated clean scan now fails here.
+    let report = run_stride_pass(&workspace_root()).expect("scan the real workspace tree");
+    assert!(
+        report.missing_named_surfaces().is_empty(),
+        "every named STRIDE surface must be present on the real tree; missing (renamed/moved?): {:?}",
+        report.missing_named_surfaces()
+    );
+}
+
+#[test]
 fn real_tree_stride_pass_has_zero_block_count() {
     // `GATE-LL-9`'s BLOCK rule: Critical/High must be zero on the real,
     // shipped tree -- never fabricated, never waived by weakening a check.
@@ -499,27 +514,27 @@ fn real_tree_stride_pass_has_zero_block_count() {
 }
 
 #[test]
-fn real_tree_stride_pass_known_residual_is_pinned_medium_not_a_silent_regression() {
+fn real_tree_stride_pass_is_clean_after_the_socket_residual_was_closed() {
     // Regression pin (mirrors `engine::tests::own_crate_source_tree_is_clean`'s
-    // whitelist idiom, one crate over): the one known finding on the real
-    // tree today is the documented `docs/risk-register.md` Medium residual
-    // (`ll-daemon::socket::bind`, the pre-`bind_secure` legacy path, is
-    // still a public, un-gated fn whose own body never calls
-    // `ensure_secure_parent_dir`). If this test ever observes a DIFFERENT
-    // finding set, that is new signal requiring triage, never silently
-    // absorbed drift.
+    // whitelist idiom, one crate over). This previously pinned exactly ONE
+    // finding: the documented `docs/risk-register.md` Medium residual
+    // (`ll-daemon::socket::bind`, the pre-`bind_secure` legacy path, a public
+    // un-gated fn whose body never called `ensure_secure_parent_dir`). That
+    // residual has since been CLOSED at the source: `socket::bind` is now a
+    // `#[cfg(test)]`-only alias that delegates to `bind_secure`, which calls
+    // `ensure_secure_parent_dir` BEFORE `UnixListener::bind` — so the
+    // `socket-parent-dir-secured-before-bind` ordering check no longer fires
+    // and the real tree carries ZERO STRIDE findings. The pin's regression-
+    // detection value is preserved: any finding reappearing here is fresh
+    // signal requiring triage, never silently absorbed drift. (The check
+    // itself is unchanged and still runs — the tree simply satisfies it now,
+    // which is why this is a pin update, not a weakened gate.)
     let report = run_stride_pass(&workspace_root()).expect("scan the real workspace tree");
-    assert_eq!(
-        report.findings.len(),
-        1,
-        "expected exactly the one documented residual, found: {:?}",
+    assert!(
+        report.findings.is_empty(),
+        "the real tree must carry zero STRIDE findings now that the socket residual is closed; found: {:?}",
         report.findings
     );
-    let finding = &report.findings[0];
-    assert_eq!(finding.check_id, "socket-parent-dir-secured-before-bind");
-    assert_eq!(finding.surface, Surface::Socket);
-    assert_eq!(finding.category, StrideCategory::DenialOfService);
-    assert_eq!(finding.severity, Severity::Medium);
 }
 
 #[test]

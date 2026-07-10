@@ -1,4 +1,4 @@
-# Risk Register — `GATE-LL-9` STRIDE + Secrets Scan Residuals (T8.1) · P8 · 2026-07-09
+# Risk Register — `GATE-LL-9` STRIDE + Secrets Scan Residuals (T8.1) · P8 · 2026-07-10
 
 > Back to: `gates/gate-map.snapshot.toml` (`GATE-LL-9` row) · `crates/ll-gate/src/stride.rs` ·
 > `crates/ll-gate/tests/stride.rs` · `DESIGN_P7.md` (prior-phase residuals carried forward below).
@@ -11,20 +11,45 @@ are explicitly tracked here instead of blocking (`"Critical/High = 0 open (BLOCK
 -> risk register (T8.1)"`). This document is the register that criterion points to. Every entry
 below either (a) was found live by `ll_gate::stride::{run_stride_pass, run_secrets_scan}` running
 against the real, shipped `loom-lattice-habitat` tree (reproducible: `cargo test -p ll-gate --test
-stride real_tree_stride_pass_known_residual_is_pinned_medium_not_a_silent_regression`), or (b) is a
+stride real_tree_stride_pass_is_clean_after_the_socket_residual_was_closed`), or (b) is a
 pre-existing residual carried forward from an earlier phase's own honest-residuals section, for
 which this fiber (T8.1, STRIDE/security) does not own the affected file and therefore does not
 attempt a fix — per this fiber's own build law: "Critical/High findings = report ... (DO NOT fix
 files you don't own); Medium/Low -> append to docs/risk-register.md."
 
-As of this writing, **zero Critical/High findings exist** on the real tree (`GATE-LL-9`'s BLOCK
-rule is satisfied) — see `real_tree_stride_pass_has_zero_block_count` and
-`real_tree_secrets_scan_is_clean` in `crates/ll-gate/tests/stride.rs` for the live, regression-pinned
-proof. The entries below are all Medium or Low.
+## Current posture (2026-07-10 hardening pass)
 
-## Open residuals
+The end-to-end hardening pass is recorded in
+[`security-hardening-2026-07-10.md`](security-hardening-2026-07-10.md). The live STRIDE and
+secrets scanners report zero findings, and the workspace compiles, passes strict Clippy, and
+passes its full test suite. The existing `GATE-LL-9-0001` receipt is nevertheless **stale by
+construction**: it predates the new `reviewed_tree_sha256` evidence requirement and therefore
+cannot authorize this changed tree. `scripts/security-gate.sh --json` now refuses it with
+`tree_digest_status=missing`; a new independent review and receipt mint are required.
 
-### RISK-001 (Medium) — `ll-daemon::socket::bind` never secures its parent directory before `bind(2)`
+No Critical or High residual is open. Current accepted/deferred residuals are RISK-002,
+RISK-003, and RISK-005 through RISK-008 below. Closed historical findings are retained for audit
+provenance under `HIST-*` identifiers so they cannot be confused with the open register.
+
+As of this writing, **zero STRIDE/secrets findings exist** on the real tree (the sole prior Medium
+residual, RISK-001, has since been closed at the source — see its entry) — so `GATE-LL-9`'s BLOCK
+rule (Critical/High = 0) is satisfied with room to spare. See `real_tree_stride_pass_has_zero_block_count`,
+`real_tree_stride_pass_is_clean_after_the_socket_residual_was_closed`, and `real_tree_secrets_scan_is_clean`
+in `crates/ll-gate/tests/stride.rs` for the live, regression-pinned proof. The Socket-surface entry
+below is now CLOSED; the remaining entries are pre-existing Low residuals carried forward from earlier
+phases (outside this gate's five named surfaces).
+
+## Earlier phase entries
+
+### RISK-001 (Medium) — `ll-daemon::socket::bind` never secures its parent directory before `bind(2)` — **CLOSED**
+
+> **CLOSED (LLBUG-009 pass, 2026-07-10):** the suggested remediation (a) below was applied at the
+> source — `socket::bind` is no longer a `pub fn`; it is now a `#[cfg(test)]`-only alias
+> (`crates/ll-daemon/src/socket.rs:301`) that delegates to `bind_secure`. The umask-window-open path
+> is therefore unreachable AND no longer a public footgun, and the `socket-parent-dir-secured-before-bind`
+> ordering check no longer fires on the real tree. The live pin (renamed
+> `real_tree_stride_pass_is_clean_after_the_socket_residual_was_closed`) now asserts the real tree
+> carries **zero** STRIDE findings. The finding detail below is retained for provenance.
 
 - **Surface / category:** Socket (`ll-daemon::socket` + `ll-daemon::runtime`) / Denial of Service.
 - **Check:** `socket-parent-dir-secured-before-bind` (`crates/ll-gate/src/stride.rs`).
@@ -56,11 +81,10 @@ proof. The entries below are all Medium or Low.
   calling `ensure_secure_parent_dir` unconditionally too, collapsing the two functions into one
   hardened path with no looser sibling. Either closes this finding to zero without touching
   `bind_secure` itself.
-- **Regression pin:** `crates/ll-gate/tests/stride.rs::
-  real_tree_stride_pass_known_residual_is_pinned_medium_not_a_silent_regression` asserts the real
-  tree carries exactly this one finding, at exactly this check/surface/category/severity — if a
-  future edit changes the finding set (fixes this one, or introduces a new one), that test fails
-  and forces conscious triage rather than silent drift in either direction.
+- **Regression pin:** now `crates/ll-gate/tests/stride.rs::
+  real_tree_stride_pass_is_clean_after_the_socket_residual_was_closed` asserts the real tree carries
+  ZERO findings (this residual having been closed) — if a future edit reintroduces this or any other
+  finding, that test fails and forces conscious triage rather than silent drift in either direction.
 
 ### RISK-002 (Low) — `ll-memory/src/store.rs` `persist` still conflates missing-vs-unreadable parent-open (carried forward, P7)
 
@@ -98,12 +122,12 @@ source-grounded scanners (banned-pattern scans and structural "required marker p
 correctly ordered" assertions), the same two shapes `crate::patterns` already established for
 `GATE-LL-0`'s T0.6 anti-pattern scanner. Both scanners were run against the real, shipped workspace
 tree (not a fixture) to produce this register; `crates/ll-gate/tests/stride.rs` pins the exact
-result (zero Critical/High, exactly the one Medium finding above, zero secrets-scan findings) as a
-live regression guard — any future change to either the scanned surfaces or the checks themselves
-that shifts this result will fail that test and require a conscious update to this document, never
-a silent drift in either direction.
+result (zero Critical/High, zero STRIDE findings now that the one Medium residual above is closed,
+zero secrets-scan findings) as a live regression guard — any future change to either the scanned
+surfaces or the checks themselves that shifts this result will fail that test and require a conscious
+update to this document, never a silent drift in either direction.
 
-## RISK-002 — `live_cross_family_sho_detail` log echo (LOW, defence-in-depth, CLOSED)
+## HIST-001 — `live_cross_family_sho_detail` log echo (LOW, defence-in-depth, CLOSED)
 
 **Class:** log injection / shortcut-over-ground-truth.
 **Found:** P8 main loop (self-disclosed to the cross-family SHO before it judged the round).
@@ -128,7 +152,7 @@ raw on the JSON path where `jq --arg` escapes it correctly. Pinned by
 reproduces the pre-fix injection inline and asserts 0 forged lines / exactly 1 log line /
 no ESC byte afterwards.
 
-## RISK-003 — `at_seal_test_count` recorded the last crate, not the workspace total (was HIGH, CLOSED pre-mint)
+## HIST-002 — `at_seal_test_count` recorded the last crate, not the workspace total (was HIGH, CLOSED pre-mint)
 
 **Class:** receipt integrity / the P5 receipt-vs-tree-drift scar, re-instantiated by the
 very code whose comment claimed to close it.
@@ -160,7 +184,7 @@ pre-fix `tail -1` shape trips the pin forbidding it. Observed live: the pin fail
 first run for exactly that reason, which is also the proof it is non-vacuous. Verified to
 still bite against a genuinely reverted copy with the comments left intact.
 
-## RISK-004 — gate-map `required_receipts` prose says `lattice.receipt.v1`; as-built gate seals are `fable.receipt.v1` (LOW, docs drift, DEFERRED — three mirrors must move together)
+## HIST-003 — gate-map `required_receipts` prose says `lattice.receipt.v1`; as-built gate seals are `fable.receipt.v1` (LOW, docs drift, CLOSED)
 
 **Class:** documentation drift / SSOT-mirror coupling.
 **Found:** S1009370 Path C execution (main loop), while reconciling the seal machinery to
@@ -184,7 +208,7 @@ mid-judging-window would also move audit-surface bytes under the judge. The amen
 single, mechanical three-mirror pass to run post-seal (or at Luke's door), recorded here so
 it is conscious debt, never silent drift.
 
-### RISK-004 — CLOSED (2026-07-10, S1009370 door 4a)
+### HIST-003 closure (2026-07-10, S1009370 door 4a)
 All three mirrors amended TOGETHER (`lattice.receipt.v1` → `fable.receipt.v1` in the three
 `required_receipts` prose rows: GATE-LL-0 / GATE-LL-SEAL / GATE-LL-10-STUB): corpus SSOT
 `../loom-lattice/gates/gate-map.toml` + vendored `gates/gate-map.snapshot.toml` + the Rust
@@ -194,3 +218,60 @@ receipt_coverage tests 82 passed · full 4-stage gate GREEN (check=0 clippy(--al
 pedantic=0; **7732 passed / 0 failed / 3 ignored**). The :118 `hermetic_criteria` mention of
 `lattice.receipt.v1` is NOT drift and was deliberately left (it describes the runtime
 schema's own T0.3 validation tests, which remain lattice and green).
+
+## RISK-005 — `content_hash` seals only `{content, prev_hash}`: `authority`/`confidence`/`ttl_ms` are outside the tamper-evident envelope (LOW, DEFERRED — chain-format migration is a one-way door)
+
+Found by the S1009371 full-stack bug hunt (**LLBUG-027**). `hash_capsule`
+(`crates/ll-memory/src/capsule.rs:141`) covers `content` + `prev_hash` only, so an
+in-place edit of `capsules.json` flipping one capsule's `"authority":"advisory"` to
+`"authoritative"` (leaving `content`/`content_hash` untouched) passes
+`CapsuleStore::open`'s full `validate()` + `verify_chain()` clean, and `recall()`
+then reports the demoted memory as ground truth. The equivalent *content* edit IS
+caught (`verify_self` mismatch) — the asymmetry is the finding.
+
+**Why deferred, not fixed:** widening the hash's coverage changes what
+`content_hash` means, which invalidates every persisted chain on disk — a
+breaking schema migration (re-hash + re-link or dual-format acceptance window)
+that is Luke's one-way door, not a maintenance fix. Severity stays LOW because
+an attacker with the same local file-write access could also recompute the
+unkeyed tail hashes to defeat content sealing; the chain is tamper-*evident*
+against accident and casual edits, not keyed-MAC tamper-*proof*.
+
+**Interim posture (shipped with the LLBUG fixes, 2026-07-10):** admission now
+holds an exclusive advisory flock and re-checks the on-disk tip
+(`StoreError::ConcurrentModification`), and a failed persist rolls back the
+in-memory tip (LLBUG-013/028) — narrowing the unsupervised-write surface the
+authority flip would ride on. Full fix rides the next ratified chain-format
+bump (fold `authority`, `confidence`, `ttl_ms` into `hash_capsule`, migrate
+stores at open with an explicit, receipted rewrite).
+
+## RISK-006 — owner-account Unix-socket trust boundary (LOW, ACCEPTED)
+
+The daemon and observer sockets are created under an owner-only directory, refuse unsafe path
+components and live-listener replacement, and authenticate peers with `SO_PEERCRED`. Receipt
+actors are derived from the peer UID/PID and receipt timestamps from the daemon clock. This
+authenticates the operating-system account, not an individual process: any process already running
+as the lattice owner can connect. Per-process allowlisting or cryptographic client identities would
+add key lifecycle and recovery machinery not present in the current single-owner architecture.
+Revisit before exposing the socket through a group-writable directory, container boundary, remote
+transport, or multi-user host.
+
+## RISK-007 — local security receipts are integrity-linked, not externally signed (MEDIUM, ACCEPTED)
+
+`reviewed_tree_sha256` now binds a GATE-LL-9 verdict to a bounded, no-follow, stable snapshot of the
+current source tree, while the fable chain detects accidental or partial receipt edits. The digest
+and receipt hashes remain unkeyed. An actor with write access to the repository, verdict artifact,
+and receipt chain can fabricate a self-consistent replacement. Independent cross-family review and
+operator control of the repository remain process-trust requirements. A future higher-assurance
+deployment should sign the tree digest and verdict with a key held outside the repository and
+verify it against a configured trust root.
+
+## RISK-008 — frozen Zellij transitive maintenance debt (LOW, ACCEPTED)
+
+The shipped dependency graph is explicitly scoped to `x86_64-unknown-linux-gnu` and
+`wasm32-wasip1`; `cargo deny check` reports advisories, bans, licenses, and sources clean. The
+D7-frozen Zellij dependency still pulls several duplicate versions and three documented
+unmaintained (not vulnerability) advisories: `async-std`, `atty`, and `proc-macro-error`. They are
+accepted in `deny.toml` because moving them requires moving the patched Zellij substrate. Re-triage
+immediately if any advisory is upgraded to a vulnerability, a supported target changes, or the
+Zellij pin is legitimately replaced.

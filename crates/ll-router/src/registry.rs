@@ -34,7 +34,6 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -60,6 +59,8 @@ const FLOOR_TOLERANCE: f64 = 0.10;
 /// calendar-aware comparison instead — a disclosed, honest simplification,
 /// not a hidden one.
 const TIMESTAMP_COMPARISON_PREFIX_LEN: usize = 19;
+
+const MAX_REGISTRY_OVERRIDE_BYTES: usize = 1024 * 1024;
 
 /// The provider family a model belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -552,7 +553,7 @@ fn model_entry_from_document(doc: ModelEntryDocument) -> Result<ModelEntry, Regi
 /// [`model_entries_from_toml`] error if it can be read but fails to parse or
 /// validate.
 pub fn load_overrides_from_path(path: &Path) -> Result<Vec<ModelEntry>, RegistryError> {
-    let text = fs::read_to_string(path).map_err(|source| RegistryError::Io {
+    let text = crate::fsio::read_bounded_utf8(path, MAX_REGISTRY_OVERRIDE_BYTES).map_err(|source| RegistryError::Io {
         path: path.to_path_buf(),
         source,
     })?;

@@ -386,12 +386,16 @@ fn missing_note_finding(index: usize) -> StaleFinding {
 
 /// Compares `vault_dir`'s exported notes against `store`'s LIVE capsules:
 /// for every capsule currently in `store`, the note at that index must
-/// exist, parse, and record a `source` matching the capsule's actual
-/// `content_hash` — anything else (a missing note, a malformed note, or a
-/// `source` mismatch) is a [`StaleFinding`]. A store with MORE capsules
-/// than the vault has notes for (the common case: capsules admitted after
-/// the last export) surfaces as one "missing" finding per un-exported
-/// capsule — this is what backs `graph audit --fail-on-stale`.
+/// exist, parse, record a `source` matching the capsule's actual
+/// `content_hash`, AND byte-match a fresh [`render_note`] of the capsule —
+/// anything else (a missing note, a malformed note, a `source` mismatch,
+/// or a rendered body/links drift under an intact frontmatter) is a
+/// [`StaleFinding`]. A store with MORE capsules than the vault has notes
+/// for (the common case: capsules admitted after the last export) surfaces
+/// as one "missing" finding per un-exported capsule; a vault with notes at
+/// indexes BEYOND the store's length (a store rolled back or replaced
+/// out-of-band) surfaces as one "orphan" finding per extra note — this is
+/// what backs `graph audit --fail-on-stale`.
 ///
 /// A GENUINELY MISSING `vault_dir` is not an error: every capsule simply
 /// reports "missing" (nothing has ever been exported yet). An
@@ -457,7 +461,29 @@ pub fn audit_staleness(store: &CapsuleStore, vault_dir: &Path) -> Result<StaleRe
             Ok(raw) => match parse_note_str(&raw, &path) {
                 Ok(parsed) => {
                     let matches = parsed.source_content_hash.as_deref() == Some(capsule.content_hash.as_str());
-                    if !matches {
+                    if matches {
+                        // A matching 'source' line proves only that the
+                        // FRONTMATTER still cites the right hash — it says
+                        // nothing about the rendered body beneath it, which
+                        // a hand edit can falsify while leaving the
+                        // frontmatter intact. `render_note` is a pure
+                        // function of the capsule and its chain neighbors,
+                        // so the strongest honest check is a byte-compare
+                        // against a fresh re-render: any drift (a tampered
+                        // `## Content` block, or link topology left behind
+                        // by capsules admitted after the last export) is
+                        // staleness, never GREEN.
+                        let prev_id = (index > 0).then(|| note_id(index - 1));
+                        let next_id = (index + 1 < capsules.len()).then(|| note_id(index + 1));
+                        let expected_render = render_note(capsule, index, prev_id.as_deref(), next_id.as_deref());
+                        if raw != expected_render {
+                            findings.push(StaleFinding {
+                                capsule_index: index,
+                                note_id: note_id(index),
+                                reason: "note bytes do not match a re-render of the live capsule (rendered body or links drifted under an intact 'source' frontmatter)".to_string(),
+                            });
+                        }
+                    } else {
                         findings.push(StaleFinding {
                             capsule_index: index,
                             note_id: note_id(index),
@@ -481,10 +507,49 @@ pub fn audit_staleness(store: &CapsuleStore, vault_dir: &Path) -> Result<StaleRe
             }),
         }
     }
+    // Orphan scan: the loop above walks only the LIVE capsules, so a vault
+    // holding `capsule-NNNNNN.md` notes at indexes the store no longer has
+    // (a store rolled back or replaced out-of-band with a valid shorter
+    // chain) would otherwise audit GREEN while exposing capsules the store
+    // no longer contains. Every such orphan is a staleness finding.
+    if let Some(dir_fd) = dir_fd.as_ref() {
+        let names = fdio::read_dir_names(dir_fd, vault_dir).map_err(graph_read_error)?;
+        let mut orphans: Vec<usize> = names
+            .iter()
+            .filter_map(|name| name.to_str())
+            .filter_map(|name| orphan_note_index(name, capsules.len()))
+            .collect();
+        orphans.sort_unstable();
+        for index in orphans {
+            findings.push(StaleFinding {
+                capsule_index: index,
+                note_id: note_id(index),
+                reason: format!(
+                    "orphan note: the vault holds a note at capsule index {index} but the live store has only {} capsule(s) (store rolled back or replaced out-of-band)",
+                    capsules.len()
+                ),
+            });
+        }
+    }
     Ok(StaleReport {
         capsules_checked: capsules.len(),
         findings,
     })
+}
+
+/// Returns `Some(index)` if `name` is a `capsule-NNNNNN.md` note filename
+/// whose index falls at or beyond `store_len` (an orphan: the live store
+/// has no capsule for it), `None` for live-range notes and for any file
+/// that does not follow [`note_id`]'s naming scheme (foreign files are not
+/// this audit's concern — [`audit_bidi`] covers structural link integrity
+/// for everything else).
+fn orphan_note_index(name: &str, store_len: usize) -> Option<usize> {
+    let digits = name.strip_prefix("capsule-")?.strip_suffix(".md")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let index = digits.parse::<usize>().ok()?;
+    (index >= store_len).then_some(index)
 }
 
 /// One broken bidirectional-link expectation [`audit_bidi`] found.
@@ -520,7 +585,11 @@ impl BidiReport {
 /// note B, B's `prev` must point back at A (and symmetrically for `prev`).
 /// This check is entirely disk-local — it never consults the live capsule
 /// store, so it catches a hand-edited/corrupted note even when
-/// [`audit_staleness`] would report the store side clean.
+/// [`audit_staleness`] would report the store side clean. Two notes
+/// declaring the same frontmatter `id` are always a [`BidiBreak`] (the
+/// collision makes that id's reciprocity ambiguous), and the directory
+/// listing is sorted before processing so the report is deterministic
+/// regardless of filesystem iteration order.
 ///
 /// A GENUINELY MISSING (never-exported) `vault_dir` (ENOENT) reports zero
 /// notes checked, not an error. An EXISTING-but-UNREADABLE `vault_dir` (a
@@ -565,8 +634,13 @@ pub fn audit_bidi(vault_dir: &Path) -> Result<BidiReport, GraphError> {
         // report.
         Err(err) => return Err(graph_read_error(err)),
     };
-    let names = fdio::read_dir_names(&dir_fd, vault_dir).map_err(graph_read_error)?;
+    let mut names = fdio::read_dir_names(&dir_fd, vault_dir).map_err(graph_read_error)?;
+    // Directory listing order is filesystem-dependent; sort so that every
+    // step below (including which note survives a duplicate-id collision)
+    // is deterministic across runs and machines on identical bytes.
+    names.sort_unstable();
     let mut notes: BTreeMap<String, ParsedNote> = BTreeMap::new();
+    let mut breaks = Vec::new();
     for name in names {
         if Path::new(&name).extension().and_then(OsStr::to_str) != Some("md") {
             continue;
@@ -586,9 +660,21 @@ pub fn audit_bidi(vault_dir: &Path) -> Result<BidiReport, GraphError> {
             reason: format!("not valid UTF-8: {err}"),
         })?;
         let parsed = parse_note_str(&raw, &display_path)?;
-        notes.insert(parsed.id.clone(), parsed);
+        if let Some(displaced) = notes.insert(parsed.id.clone(), parsed) {
+            // Two .md files declaring the same frontmatter id: whichever
+            // one the map keeps, reciprocity for that id is ambiguous, so
+            // the collision itself is always a break — silently letting
+            // the last file win would make the report depend on which
+            // note's links happened to survive.
+            breaks.push(BidiBreak {
+                note_id: displaced.id.clone(),
+                reason: format!(
+                    "duplicate note id '{}': more than one .md file under the vault declares it, so its link reciprocity is ambiguous",
+                    displaced.id
+                ),
+            });
+        }
     }
-    let mut breaks = Vec::new();
     for note in notes.values() {
         if let Some(next_id) = &note.next_id {
             match notes.get(next_id) {
@@ -986,7 +1072,15 @@ mod tests {
             .expect("admits");
         let report = audit_staleness(&store, &vault_dir).expect("audits");
         assert!(!report.is_fresh(), "a new capsule admitted after export must redden the audit");
-        assert_eq!(report.findings[0].capsule_index, 1);
+        // The un-exported capsule surfaces as missing…
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.capsule_index == 1 && f.reason.contains("no exported note")));
+        // …and the previously-exported tip is stale too: its rendered
+        // `next` link still claims chain-tip, which the re-render
+        // byte-compare reports as drift.
+        assert!(report.findings.iter().any(|f| f.capsule_index == 0 && f.reason.contains("re-render")));
         cleanup(&dir);
     }
 
@@ -1017,6 +1111,63 @@ mod tests {
         let report = audit_staleness(&store, &vault_dir).expect("audits");
         assert!(!report.is_fresh());
         assert!(report.findings[0].reason.contains("failed to parse"));
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn audit_staleness_reddens_on_a_body_tamper_under_an_intact_frontmatter() {
+        let dir = unique_test_dir("audit-body-tamper");
+        let store = store_with(&dir, &[json!({"finding": "green"})]);
+        let vault_dir = dir.join("vault");
+        export_vault(&store, &vault_dir).expect("exports");
+        let note_path = vault_dir.join(format!("{}.md", note_id(0)));
+        let raw = std::fs::read_to_string(&note_path).expect("reads back");
+        // Falsify the rendered `## Content` body while leaving the
+        // frontmatter (including its correct `source:` hash) untouched --
+        // the drift class a source-line-only audit waves through GREEN.
+        let tampered = raw.replace("\"finding\": \"green\"", "\"finding\": \"RED\"");
+        assert_ne!(tampered, raw, "the fixture must actually change the body");
+        std::fs::write(&note_path, tampered).expect("writes tampered note");
+        let report = audit_staleness(&store, &vault_dir).expect("audits");
+        assert!(!report.is_fresh(), "a falsified body under an intact frontmatter must redden the audit");
+        assert!(report.findings[0].reason.contains("re-render"));
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn audit_staleness_reddens_on_orphan_notes_beyond_the_store_length() {
+        let dir = unique_test_dir("audit-orphan-notes");
+        let big_store = store_with(&dir, &[json!("a"), json!("b"), json!("c")]);
+        let vault_dir = dir.join("vault");
+        export_vault(&big_store, &vault_dir).expect("exports all three");
+        // A store rolled back / replaced out-of-band with a valid shorter
+        // chain: audit against a 1-capsule store while the vault still
+        // holds notes for indexes 1 and 2.
+        let short_dir = dir.join("short");
+        std::fs::create_dir_all(&short_dir).expect("creates the short store's directory");
+        let short_store = store_with(&short_dir, &[json!("a")]);
+        let report = audit_staleness(&short_store, &vault_dir).expect("audits");
+        assert!(!report.is_fresh(), "orphan notes must redden the audit");
+        let orphan_indexes: Vec<usize> = report
+            .findings
+            .iter()
+            .filter(|f| f.reason.contains("orphan note"))
+            .map(|f| f.capsule_index)
+            .collect();
+        assert_eq!(orphan_indexes, vec![1, 2]);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn audit_staleness_ignores_foreign_files_when_scanning_for_orphans() {
+        let dir = unique_test_dir("audit-orphan-foreign");
+        let store = store_with(&dir, &[json!("a")]);
+        let vault_dir = dir.join("vault");
+        export_vault(&store, &vault_dir).expect("exports");
+        std::fs::write(vault_dir.join("README.md"), "not a capsule note").expect("writes foreign file");
+        std::fs::write(vault_dir.join("capsule-notanumber.md"), "также not a note").expect("writes near-miss name");
+        let report = audit_staleness(&store, &vault_dir).expect("audits");
+        assert!(report.is_fresh(), "foreign files are not orphans: {:?}", report.findings);
         cleanup(&dir);
     }
 
@@ -1063,6 +1214,30 @@ mod tests {
         let report = audit_bidi(&vault_dir).expect("audits");
         assert!(report.is_reciprocal());
         assert_eq!(report.notes_checked, 3);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn audit_bidi_always_breaks_on_a_duplicate_note_id() {
+        let dir = unique_test_dir("bidi-duplicate-id");
+        let store = store_with(&dir, &[json!("a"), json!("b")]);
+        let vault_dir = dir.join("vault");
+        export_vault(&store, &vault_dir).expect("exports");
+        // A second .md file declaring an id the vault already has: which
+        // note survives the map insert must never decide whether the audit
+        // reports a defect -- the collision itself is always a break,
+        // independent of filesystem iteration order.
+        std::fs::write(
+            vault_dir.join("dup.md"),
+            format!("---\nid: {}\n---\n\nimpostor\n", note_id(0)),
+        )
+        .expect("writes duplicate-id note");
+        let report = audit_bidi(&vault_dir).expect("audits");
+        assert!(!report.is_reciprocal(), "a duplicate id must always break the audit");
+        assert!(report
+            .breaks
+            .iter()
+            .any(|b| b.reason.contains("duplicate note id") && b.note_id == note_id(0)));
         cleanup(&dir);
     }
 

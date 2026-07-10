@@ -31,14 +31,15 @@
 //! leaf as `Ok(None)` rather than an error (the caller decides what
 //! "absent" means).
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustix::fs::{mkdirat, open, openat, renameat, statat, unlinkat, AtFlags, FileType, Mode, OFlags};
+use rustix::fs::{mkdirat, open, openat, renameat, statat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags};
 use rustix::io::Errno;
 
 /// Every fallible outcome this module's fd-relative primitives can produce.
@@ -193,6 +194,68 @@ pub(crate) fn read_no_follow(dir_fd: &OwnedFd, filename: &OsStr, display_path: &
         kind: err.kind(),
     })?;
     Ok(Some(buf))
+}
+
+/// Reads one regular file relative to a pinned directory without following
+/// the leaf and without allocating more than `max_bytes + 1`. FIFOs,
+/// devices, directories, symlinks, and files exceeding the bound are
+/// refused.
+pub(crate) fn read_bounded_no_follow(
+    dir_fd: &OwnedFd,
+    filename: &OsStr,
+    display_path: &Path,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, FdIoError> {
+    let open_flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let owned_fd = match openat(dir_fd, filename, open_flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(Errno::LOOP) => return Err(unsafe_target_at(display_path)),
+        Err(errno) => return Err(io_error_at(display_path, errno)),
+    };
+    let stat = rustix::fs::fstat(&owned_fd).map_err(|errno| io_error_at(display_path, errno))?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(unsafe_target_at(display_path));
+    }
+    if u64::try_from(stat.st_size).unwrap_or(u64::MAX) > max_bytes as u64 {
+        return Err(FdIoError::Io {
+            path: display_path.display().to_string(),
+            reason: format!("file exceeds the {max_bytes}-byte limit"),
+            kind: std::io::ErrorKind::InvalidData,
+        });
+    }
+    let file = File::from(owned_fd);
+    let mut limited = file.take(max_bytes as u64 + 1);
+    let mut buf = Vec::new();
+    limited.read_to_end(&mut buf).map_err(|err| FdIoError::Io {
+        path: display_path.display().to_string(),
+        reason: err.to_string(),
+        kind: err.kind(),
+    })?;
+    if buf.len() > max_bytes {
+        return Err(FdIoError::Io {
+            path: display_path.display().to_string(),
+            reason: format!("file exceeds the {max_bytes}-byte limit"),
+            kind: std::io::ErrorKind::InvalidData,
+        });
+    }
+    Ok(Some(buf))
+}
+
+/// Lists direct children of an already-pinned directory without resolving
+/// the caller's path string a second time.
+pub(crate) fn read_dir_names(dir_fd: &OwnedFd, display_path: &Path) -> Result<Vec<OsString>, FdIoError> {
+    let mut dir = Dir::read_from(dir_fd).map_err(|errno| io_error_at(display_path, errno))?;
+    let mut names = Vec::new();
+    while let Some(entry) = dir.read() {
+        let entry = entry.map_err(|errno| io_error_at(display_path, errno))?;
+        let bytes = entry.file_name().to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        names.push(OsStr::from_bytes(bytes).to_os_string());
+    }
+    Ok(names)
 }
 
 /// The process-local monotonic counter [`temp_name_for`] draws from, so

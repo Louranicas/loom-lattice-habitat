@@ -2,13 +2,11 @@
 //! `steps -> armed_pause -> [auto-continue]`). [`walk_default`] always halts
 //! at the first `armed` [`crate::schema::Step`] it reaches — there is no
 //! code path in this crate that lets a default walk cross an armed step.
-//! The only way past one is [`walk_with_arming`], which requires a typed
-//! [`ArmEvidence`] value naming that exact step — and [`ArmEvidence`] can
-//! only be constructed through [`ArmEvidence::new`], which rejects blank
-//! fields and a malformed `ts` (validated via the same
-//! [`ll_core::is_valid_lattice_timestamp`] `ll-core` uses for
-//! `lattice.receipt.v1` receipts, never re-derived here).
+//! Production code exposes no arming constructor or armed traversal at all;
+//! the evidence-bearing traversal model exists only under `cfg(test)` until
+//! an upstream consent authority can supply verified evidence.
 
+#[cfg(test)]
 use crate::error::RunbookError;
 use crate::schema::Runbook;
 
@@ -19,13 +17,15 @@ use crate::schema::Runbook;
 /// there is no way to build a partially-blank or malformed
 /// `ArmEvidence`, and no setter that could corrupt one after the fact.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ArmEvidence {
+#[cfg(test)]
+pub(crate) struct ArmEvidence {
     step_id: String,
     approver: String,
     arming_ref: String,
     ts: String,
 }
 
+#[cfg(test)]
 impl ArmEvidence {
     /// Builds arm evidence for `step_id`.
     ///
@@ -126,7 +126,8 @@ impl FsmRun {
 /// step with no matching evidence halts the walk immediately — the walk
 /// never "looks ahead" past an unauthorized armed step.
 #[must_use]
-pub fn walk_with_arming(runbook: &Runbook, evidence: &[ArmEvidence]) -> FsmRun {
+#[cfg(test)]
+pub(crate) fn walk_with_arming(runbook: &Runbook, evidence: &[ArmEvidence]) -> FsmRun {
     let mut completed = Vec::with_capacity(runbook.steps.len());
     for (index, step) in runbook.steps.iter().enumerate() {
         if step.armed {
@@ -149,14 +150,28 @@ pub fn walk_with_arming(runbook: &Runbook, evidence: &[ArmEvidence]) -> FsmRun {
     }
 }
 
-/// Walks `runbook`'s steps with no arm evidence at all — the "default
-/// recipe" path. Structurally identical to calling [`walk_with_arming`]
-/// with an empty evidence slice, so it is provable (not just documented)
-/// that a default walk halts at the first armed step it reaches: an empty
-/// slice can never satisfy `evidence.iter().any(...)`.
+/// Walks `runbook`'s steps with no arm evidence at all — the production
+/// "default recipe" path. The first armed step always halts the walk; no
+/// production API in this crate can cross it.
 #[must_use]
 pub fn walk_default(runbook: &Runbook) -> FsmRun {
-    walk_with_arming(runbook, &[])
+    let mut completed = Vec::with_capacity(runbook.steps.len());
+    for (index, step) in runbook.steps.iter().enumerate() {
+        if step.armed {
+            return FsmRun {
+                completed_steps: completed,
+                halted_at: Some(ArmedHalt {
+                    step_index: index,
+                    step_id: step.id.clone(),
+                }),
+            };
+        }
+        completed.push(step.id.clone());
+    }
+    FsmRun {
+        completed_steps: completed,
+        halted_at: None,
+    }
 }
 
 #[cfg(test)]

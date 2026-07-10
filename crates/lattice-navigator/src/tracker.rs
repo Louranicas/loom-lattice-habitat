@@ -72,14 +72,21 @@ impl NavigatorTracker {
         self.last.as_ref().map(|tracked| &tracked.frame)
     }
 
-    /// Records `frame` as having arrived at `now_tick`, **unless** a frame
-    /// with an equal or greater sequence number is already recorded (an
-    /// out-of-order or duplicate delivery never regresses the tracker's
-    /// state). Returns `true` if `frame` was accepted.
+    /// Records `frame` as having arrived at `now_tick`. A frame with an
+    /// equal or lower sequence number than the recorded one is rejected
+    /// while the tracker is inside its freshness window (an out-of-order
+    /// or duplicate delivery never regresses the tracker's state) — but is
+    /// **accepted** once the tracker is already stale at `now_tick`: the
+    /// daemon-restart signature. A restarted `lattice-daemon` rebuilds its
+    /// topic hub from scratch, so post-restart sequences begin again at 1;
+    /// without this staleness license every post-restart frame would be
+    /// rejected as "out-of-order" and the rail's staleness banner would
+    /// latch forever with no recovery path (`glass-spine` mirror fix).
+    /// Returns `true` if `frame` was accepted.
     pub fn record(&mut self, frame: ParsedNavigatorFrame, now_tick: u64) -> bool {
         let accept = match &self.last {
             None => true,
-            Some(tracked) => frame.sequence > tracked.frame.sequence,
+            Some(tracked) => frame.sequence > tracked.frame.sequence || self.is_stale(now_tick),
         };
         if accept {
             self.last = Some(TrackedFrame {
@@ -287,12 +294,24 @@ mod sidebar_tests {
     }
 
     #[test]
-    fn duplicate_record_does_not_replace_the_last_frame() {
+    fn duplicate_record_inside_the_fresh_window_does_not_replace_the_last_frame() {
         let mut tracker = NavigatorTracker::new(1000);
         tracker.record(frame(5), 0);
-        tracker.record(frame(5), 100);
-        // received_at_tick must stay at 0, not reset to 100.
-        assert_eq!(tracker.elapsed_ms(100), Some(100_000));
+        // Tick 3 is inside the 6000ms fresh window: the duplicate is
+        // rejected and received_at_tick must stay at 0, not reset to 3.
+        tracker.record(frame(5), 3);
+        assert_eq!(tracker.elapsed_ms(3), Some(3_000));
+    }
+
+    #[test]
+    fn duplicate_sequence_after_the_stale_window_is_accepted_as_a_restart() {
+        let mut tracker = NavigatorTracker::new(1000);
+        tracker.record(frame(5), 0);
+        // At tick 100 the tracker is long stale: a frame carrying the same
+        // sequence is indistinguishable from a restarted daemon that has
+        // climbed back to 5, and accepting it is the recovery path.
+        assert!(tracker.record(frame(5), 100));
+        assert_eq!(tracker.elapsed_ms(100), Some(0));
     }
 
     #[test]
@@ -336,5 +355,41 @@ mod sidebar_tests {
         tracker.record(frame(2), 1);
         // The earlier snapshot must not be affected by the later record.
         assert_eq!(snapshot, BaysSection::default());
+    }
+
+    // ── LLBUG-015/016: daemon-restart sequence reset must not latch ──
+
+    #[test]
+    fn record_accepts_a_sequence_reset_once_stale() {
+        let mut tracker = NavigatorTracker::new(1000);
+        tracker.record(frame(50), 0);
+        // Tick 100 is far past the 6000ms staleness window: the restarted
+        // daemon's counter began again at 1 and its frame must be accepted.
+        assert!(tracker.record(frame(1), 100));
+        assert_eq!(tracker.last_sequence(), Some(1));
+    }
+
+    #[test]
+    fn record_still_rejects_a_sequence_reset_inside_the_fresh_window() {
+        let mut tracker = NavigatorTracker::new(1000);
+        tracker.record(frame(50), 0);
+        // Tick 1 is well inside the fresh window: a lower sequence here is
+        // a genuine out-of-order delivery, not a restart.
+        assert!(!tracker.record(frame(1), 1));
+        assert_eq!(tracker.last_sequence(), Some(50));
+    }
+
+    #[test]
+    fn daemon_restart_recovers_the_rail_from_latched_staleness() {
+        let mut tracker = NavigatorTracker::new(1000);
+        tracker.record(frame(50), 0);
+        // The daemon dies; the rail ages out to its staleness banner.
+        assert!(tracker.is_stale(100));
+        // The daemon restarts and publishes sequence 1: the rail must
+        // recover to fresh, not stay latched behind the old high-water
+        // sequence forever.
+        assert!(tracker.record(frame(1), 100));
+        assert!(!tracker.is_stale(100));
+        assert_eq!(tracker.last_sequence(), Some(1));
     }
 }

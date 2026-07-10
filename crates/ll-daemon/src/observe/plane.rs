@@ -303,11 +303,21 @@ fn spawn_observer_loop(
         }
         match server.accept_pending() {
             Ok(Some(stream)) => {
-                let connection_server = Arc::clone(&server);
-                let connection_cell = Arc::clone(&cell);
-                std::thread::spawn(move || {
-                    let _outcome = connection_server.serve_accepted(stream, &connection_cell);
-                });
+                if server.try_reserve_client() {
+                    let connection_server = Arc::clone(&server);
+                    let failure_server = Arc::clone(&server);
+                    let connection_cell = Arc::clone(&cell);
+                    let result = std::thread::Builder::new()
+                        .name("lattice-observer-client".to_string())
+                        .spawn(move || {
+                            let _outcome = connection_server.serve_reserved(stream, &connection_cell);
+                        });
+                    if result.is_err() {
+                        failure_server.release_reserved_client();
+                    }
+                } else {
+                    let _outcome = server.refuse_over_capacity(stream);
+                }
             }
             Ok(None) | Err(_) => std::thread::sleep(poll_interval),
         }

@@ -567,11 +567,14 @@ impl TierwrightProbe for RecordedTierwrightProbe {
 /// returning the remainder (unTrimmed) if present.
 fn strip_degraded_prefix(raw: &str) -> Option<&str> {
     const PREFIX_LEN: usize = "degraded:".len();
-    if raw.len() >= PREFIX_LEN && raw[..PREFIX_LEN].eq_ignore_ascii_case("degraded:") {
-        Some(&raw[PREFIX_LEN..])
-    } else {
-        None
-    }
+    // `get` (not a bare byte-slice) so fixture content whose byte at
+    // PREFIX_LEN falls mid-codepoint (e.g. eight ASCII bytes followed by a
+    // multi-byte character) parses as "unrecognized" instead of panicking
+    // on a non-char-boundary slice — a vendored fixture file must never be
+    // able to crash the gate. A matching head is pure ASCII, so the
+    // remainder slice below is then always boundary-safe.
+    let head = raw.get(..PREFIX_LEN)?;
+    head.eq_ignore_ascii_case("degraded:").then_some(&raw[PREFIX_LEN..])
 }
 
 /// The honest, aggregated result of probing all three [`LoomSurface`]
@@ -1184,6 +1187,30 @@ mod tests {
     fn recorded_tierwright_probe_from_fixture_str_unrecognized_content_defaults_degraded_never_present() {
         let probe = RecordedTierwrightProbe::from_fixture_str("banana");
         assert!(probe.probe().is_degraded(), "garbled fixture content must never default to Present");
+    }
+
+    #[test]
+    fn recorded_tierwright_probe_never_panics_on_a_multibyte_char_at_the_prefix_boundary() {
+        // Eight ASCII bytes then a two-byte 'é': byte index 9 falls
+        // MID-codepoint, which the previous bare `raw[..9]` slice panicked
+        // on. Fail-closed parse (Degraded), never a crash.
+        let probe = RecordedTierwrightProbe::from_fixture_str("12345678é fixture");
+        assert!(probe.probe().is_degraded());
+    }
+
+    #[test]
+    fn recorded_tierwright_probe_parses_a_degraded_prefix_followed_by_multibyte_reason() {
+        let probe = RecordedTierwrightProbe::from_fixture_str("degraded: état dégradé");
+        match probe.probe() {
+            SurfaceStatus::Degraded { reason } => assert_eq!(reason, "état dégradé"),
+            other => panic!("expected Degraded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn recorded_tierwright_probe_short_multibyte_content_defaults_degraded_without_panic() {
+        let probe = RecordedTierwrightProbe::from_fixture_str("é");
+        assert!(probe.probe().is_degraded());
     }
 
     #[test]

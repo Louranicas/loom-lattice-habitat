@@ -75,14 +75,21 @@ impl SpineTracker {
         self.last.as_ref().map(|tracked| tracked.frame.topic_state)
     }
 
-    /// Records `frame` as having arrived at `now_tick`, **unless** a frame
-    /// with an equal or greater sequence number is already recorded (an
-    /// out-of-order or duplicate delivery never regresses the tracker's
-    /// state). Returns `true` if `frame` was accepted.
+    /// Records `frame` as having arrived at `now_tick`. A frame with an
+    /// equal or lower sequence number than the recorded one is rejected
+    /// while the tracker is inside its freshness window (an out-of-order
+    /// or duplicate delivery never regresses the tracker's state) — but is
+    /// **accepted** once the tracker is already stale at `now_tick`: the
+    /// daemon-restart signature. A restarted `lattice-daemon` rebuilds its
+    /// topic hub from scratch, so post-restart sequences begin again at 1;
+    /// without this staleness license every post-restart frame would be
+    /// rejected as "out-of-order" and the forced `DAEMON DOWN` would latch
+    /// forever with no recovery path. Returns `true` if `frame` was
+    /// accepted.
     pub fn record(&mut self, frame: ParsedSpineFrame, now_tick: u64) -> bool {
         let accept = match &self.last {
             None => true,
-            Some(tracked) => frame.sequence > tracked.frame.sequence,
+            Some(tracked) => frame.sequence > tracked.frame.sequence || self.is_stale(now_tick),
         };
         if accept {
             self.last = Some(TrackedFrame {
@@ -91,6 +98,31 @@ impl SpineTracker {
             });
         }
         accept
+    }
+
+    /// Returns the milliseconds elapsed since the last accepted frame (at
+    /// this tracker's `tick_interval_ms`), or `None` if no frame has ever
+    /// been accepted. Saturating in both steps: a `now_tick` behind the
+    /// recorded tick reads as zero elapsed rather than underflowing.
+    fn elapsed_ms(&self, now_tick: u64) -> Option<u64> {
+        self.last.as_ref().map(|tracked| {
+            now_tick
+                .saturating_sub(tracked.received_at_tick)
+                .saturating_mul(self.tick_interval_ms)
+        })
+    }
+
+    /// Returns `true` if the staleness override applies as of `now_tick`:
+    /// either no frame has ever been accepted (an honest "no signal yet"
+    /// is never treated as fresh), or the last accepted frame is older
+    /// than [`STALE_MULTIPLIER`]` * `[`SPINE_CADENCE_MS`].
+    #[must_use]
+    pub fn is_stale(&self, now_tick: u64) -> bool {
+        let threshold_ms = SPINE_CADENCE_MS.saturating_mul(STALE_MULTIPLIER);
+        match self.elapsed_ms(now_tick) {
+            None => true,
+            Some(elapsed) => elapsed > threshold_ms,
+        }
     }
 
     /// Computes the [`SpineInput`] that should be rendered as of
@@ -105,16 +137,24 @@ impl SpineTracker {
     /// tracker's own `tick_interval_ms`), the frame's `daemon` field is
     /// forced to [`DaemonState::Down`] and its `hint` is cleared, exactly
     /// mirroring a live `DAEMON DOWN` wire report.
+    ///
+    /// The receipt head's `age_ms` is always advanced by the elapsed time
+    /// since the frame arrived: the age was captured daemon-side when the
+    /// frame was *built*, so at render time the head is genuinely older.
+    /// Without this advance the receipt line keeps rendering the frozen
+    /// captured age — annotating "fresh" indefinitely on the same frame
+    /// whose status line says `DAEMON DOWN`.
     #[must_use]
     pub fn effective_input(&self, now_tick: u64) -> SpineInput {
         let Some(tracked) = &self.last else {
             return Self::no_signal_input();
         };
-        let elapsed_ticks = now_tick.saturating_sub(tracked.received_at_tick);
-        let elapsed_ms = elapsed_ticks.saturating_mul(self.tick_interval_ms);
-        let stale_threshold_ms = SPINE_CADENCE_MS.saturating_mul(STALE_MULTIPLIER);
+        let elapsed_ms = self.elapsed_ms(now_tick).unwrap_or(0);
         let mut input = tracked.frame.input.clone();
-        if elapsed_ms > stale_threshold_ms {
+        if let Some(head) = input.receipt_head.as_mut() {
+            head.age_ms = head.age_ms.saturating_add(elapsed_ms);
+        }
+        if self.is_stale(now_tick) {
             input.daemon = DaemonState::Down;
             input.hint = None;
         }
@@ -356,5 +396,104 @@ mod tests {
         tracker.record(live_frame(2), 1);
         assert_eq!(snapshot.last_sequence(), Some(1));
         assert_eq!(tracker.last_sequence(), Some(2));
+    }
+
+    // ── LLBUG-010: daemon-restart sequence reset must not latch DOWN ──
+
+    #[test]
+    fn record_accepts_a_sequence_reset_once_stale() {
+        let mut tracker = SpineTracker::new(1000);
+        tracker.record(live_frame(50), 0);
+        // Tick 100 is far past the 6000ms staleness window: the restarted
+        // daemon's counter began again at 1 and its frame must be accepted.
+        assert!(tracker.record(live_frame(1), 100));
+        assert_eq!(tracker.last_sequence(), Some(1));
+    }
+
+    #[test]
+    fn record_still_rejects_a_sequence_reset_inside_the_fresh_window() {
+        let mut tracker = SpineTracker::new(1000);
+        tracker.record(live_frame(50), 0);
+        // Tick 1 is well inside the fresh window: a lower sequence here is
+        // a genuine out-of-order delivery, not a restart.
+        assert!(!tracker.record(live_frame(1), 1));
+        assert_eq!(tracker.last_sequence(), Some(50));
+    }
+
+    #[test]
+    fn record_still_rejects_a_duplicate_inside_the_fresh_window() {
+        let mut tracker = SpineTracker::new(1000);
+        tracker.record(live_frame(5), 0);
+        assert!(!tracker.record(live_frame(5), 1));
+    }
+
+    #[test]
+    fn daemon_restart_recovers_the_spine_from_latched_down() {
+        let mut tracker = SpineTracker::new(1000);
+        tracker.record(live_frame(50), 0);
+        // The daemon dies; the staleness override forces DOWN.
+        assert_eq!(tracker.effective_input(100).daemon, DaemonState::Down);
+        // The daemon restarts and publishes sequence 1: the spine must
+        // recover to the frame's own reported state, not stay latched.
+        assert!(tracker.record(live_frame(1), 100));
+        assert_eq!(tracker.effective_input(100).daemon, DaemonState::Live);
+        assert_ne!(tracker.render(100).lines[3].text, "DAEMON DOWN");
+    }
+
+    #[test]
+    fn is_stale_is_true_before_any_frame_and_false_after_a_fresh_one() {
+        let mut tracker = SpineTracker::new(1000);
+        assert!(tracker.is_stale(0));
+        tracker.record(live_frame(1), 0);
+        assert!(!tracker.is_stale(6));
+        assert!(tracker.is_stale(7));
+    }
+
+    // ── LLBUG-011: receipt-head age must advance with elapsed ticks ──
+
+    fn frame_with_receipt(sequence: u64, age_ms: u64) -> ParsedSpineFrame {
+        let mut frame = live_frame(sequence);
+        frame.input.receipt_head = Some(ll_glass::renderkit::ReceiptHead {
+            id: ll_core::ReceiptId::new("receipt-0001").expect("valid receipt id fixture"),
+            age_ms,
+        });
+        frame
+    }
+
+    #[test]
+    fn receipt_head_age_advances_with_elapsed_ticks() {
+        let mut tracker = SpineTracker::new(1000);
+        tracker.record(frame_with_receipt(1, 100), 0);
+        let input = tracker.effective_input(2);
+        let head = input.receipt_head.expect("receipt head is present");
+        // 100ms captured age + 2 ticks * 1000ms elapsed.
+        assert_eq!(head.age_ms, 2100);
+    }
+
+    #[test]
+    fn receipt_head_age_is_unchanged_at_the_receiving_tick() {
+        let mut tracker = SpineTracker::new(1000);
+        tracker.record(frame_with_receipt(1, 100), 7);
+        let input = tracker.effective_input(7);
+        assert_eq!(input.receipt_head.expect("present").age_ms, 100);
+    }
+
+    #[test]
+    fn stale_forced_down_never_renders_a_frozen_fresh_receipt_age() {
+        let mut tracker = SpineTracker::new(1000);
+        tracker.record(frame_with_receipt(1, 0), 0);
+        let input = tracker.effective_input(100);
+        assert_eq!(input.daemon, DaemonState::Down);
+        // The head is 100 ticks * 1000ms old, not the frozen captured 0ms:
+        // the receipt line must age out alongside the DOWN status line.
+        assert_eq!(input.receipt_head.expect("present").age_ms, 100_000);
+    }
+
+    #[test]
+    fn receipt_head_age_saturates_instead_of_overflowing() {
+        let mut tracker = SpineTracker::new(1000);
+        tracker.record(frame_with_receipt(1, u64::MAX - 5), 0);
+        let input = tracker.effective_input(10);
+        assert_eq!(input.receipt_head.expect("present").age_ms, u64::MAX);
     }
 }
