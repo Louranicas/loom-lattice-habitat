@@ -213,11 +213,33 @@ impl P3Taps {
     }
 
     /// One agent classification decision with its duration (`OBS-P3-005`):
-    /// the decision state stays a bounded enum at the caller; no pane
-    /// content, prompt, or entity ID ever reaches this facade.
+    /// `state`/`source` are the caller's bounded-enum `as_str()` values
+    /// (`AgentState`/`AuthoritySource` — closed vocabularies, `&'static`),
+    /// carried as `state/source` in the detail slot; `outcome` is the final
+    /// actuation decision (`Ok` = permit granted, `Refused` = denied). No
+    /// pane content, prompt, or entity ID ever reaches this facade.
     #[must_use = "inspect or explicitly discard the emit outcome"]
-    pub fn agent_classify(&self, outcome: Outcome, duration_nanos: u64) -> TapEmit {
-        self.agent.emit(wall_now_ms(), Level::Debug, "agent.classify", outcome, Some(duration_nanos), None)
+    pub fn agent_classify(
+        &self,
+        state: &'static str,
+        source: &'static str,
+        outcome: Outcome,
+        duration_nanos: u64,
+    ) -> TapEmit {
+        // Branch BEFORE composing the detail string: a disabled hub must
+        // stay a true allocation-free no-op (`OBS-ARCH-002`).
+        if !self.agent.is_enabled() {
+            return TapEmit::Disabled;
+        }
+        let detail = format!("{state}/{source}");
+        self.agent.emit(
+            wall_now_ms(),
+            Level::Debug,
+            "agent.classify",
+            outcome,
+            Some(duration_nanos),
+            Some(&detail),
+        )
     }
 }
 
@@ -413,14 +435,25 @@ mod tests {
         assert_eq!(drained[1].operation.as_str(), "readback.evict");
     }
     #[test]
-    fn p3_agent_classify_carries_duration_only() {
-        // No pane content, prompt, or entity ID can even be passed in.
+    fn p3_agent_classify_carries_state_source_and_duration() {
+        // No pane content, prompt, or entity ID can even be passed in —
+        // only bounded-enum as_str() values and a duration (OBS-P3-005).
         let (hub, rx) = enabled();
         let p3 = P3Taps::new(&hub).unwrap();
-        let _ = p3.agent_classify(Outcome::Ok, 900);
+        let _ = p3.agent_classify("working", "manifest", Outcome::Ok, 900);
         let r = &rx.drain(1)[0];
         assert_eq!(r.operation.as_str(), "agent.classify");
-        assert_eq!(r.fields.len(), 1);
+        assert_eq!(r.fields.len(), 2, "duration + state/source detail");
+        assert!(r.fields.iter().any(|f| f.1
+            == ObservationField::Text(crate::schema::BoundedString::new("working/manifest").unwrap())));
+    }
+    #[test]
+    fn p3_agent_classify_refused_carries_the_actuation_denial() {
+        let (hub, rx) = enabled();
+        let p3 = P3Taps::new(&hub).unwrap();
+        let _ = p3.agent_classify("blocked", "hook", Outcome::Refused, 40);
+        let r = &rx.drain(1)[0];
+        assert_eq!(r.outcome, Outcome::Refused);
     }
     #[test]
     fn p3_on_disabled_hub_is_noop() {
@@ -428,7 +461,7 @@ mod tests {
         let p3 = P3Taps::new(&hub).unwrap();
         assert_eq!(p3.wait_event(p3_event::WAIT_REGISTERED, Outcome::Ok, None), TapEmit::Disabled);
         assert_eq!(p3.readback_event(p3_event::READBACK_APPEND, Outcome::Ok), TapEmit::Disabled);
-        assert_eq!(p3.agent_classify(Outcome::Ok, 1), TapEmit::Disabled);
+        assert_eq!(p3.agent_classify("idle", "manifest", Outcome::Ok, 1), TapEmit::Disabled);
     }
 
     // ── cross-band pipeline ────────────────────────────────────────────────

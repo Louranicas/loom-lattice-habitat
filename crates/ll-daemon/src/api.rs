@@ -768,6 +768,45 @@ fn handle_events_subscribe(hub: &TopicHub, params: &EventsSubscribeParams) -> Ev
     }
 }
 
+// ── OBS Wave 3: the observed dispatch wrapper (OBS-P2-002) ────────────────
+
+/// Routes one envelope exactly as [`dispatch`] does, additionally emitting
+/// one observation per call: the method (bucketed to `"unknown"` unless it
+/// is in [`ll_protocol::ALL_METHODS`] — the closed 19-method
+/// registry, so hostile method strings never enter telemetry), the outcome
+/// (success vs error response), and the wall-to-wall handler duration from
+/// a monotonic clock.
+///
+/// With `taps == None` this IS [`dispatch`] — same code path, no timing, no
+/// allocation (the Wave-1 production default). The sealed dispatch table
+/// above is not modified; observation wraps it (`OBS-ARCH-001`: the
+/// response is returned unchanged whatever observation does).
+#[must_use]
+pub fn dispatch_observed(
+    hub: &TopicHub,
+    state: &ApiState,
+    envelope: Envelope,
+    taps: Option<&ll_observe::P2Taps>,
+) -> Response {
+    let Some(taps) = taps else {
+        return dispatch(hub, state, envelope);
+    };
+    let method_op = if ll_protocol::is_known_method(&envelope.method) {
+        envelope.method.clone()
+    } else {
+        "unknown".to_string()
+    };
+    let started = std::time::Instant::now();
+    let response = dispatch(hub, state, envelope);
+    let duration = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let outcome = match response.outcome {
+        ll_protocol::ResponseOutcome::Success { .. } => ll_observe::Outcome::Ok,
+        ll_protocol::ResponseOutcome::Failure { .. } => ll_observe::Outcome::Error,
+    };
+    let _ = taps.api_dispatch(&method_op, outcome, duration);
+    response
+}
+
 // ── the dispatch table ────────────────────────────────────────────────────
 
 /// Routes one decoded [`Envelope`] to its handler and returns the wire
@@ -2038,5 +2077,91 @@ mod tests {
         let result = response.outcome.result().unwrap().clone();
         assert_eq!(result["substrates"]["ll_just"]["state"], "present");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── OBS Wave 3: dispatch_observed equivalence (SPEC §17.3, OBS-P2-002) ─
+    fn observed_taps() -> (ll_observe::P2Taps, ll_observe::BusReceiver, std::sync::Arc<ll_observe::ObservationHub>) {
+        let (tx, rx) = ll_observe::ObservationBus::bounded(64);
+        let obs_hub = ll_observe::ObservationHub::enabled(tx);
+        let taps = ll_observe::P2Taps::new(&obs_hub).expect("static component names");
+        (taps, rx, obs_hub)
+    }
+
+    fn envelope(method: &str) -> Envelope {
+        Envelope::new("obs-eq-1", method, json!(null)).expect("valid test envelope")
+    }
+
+    #[test]
+    fn observed_dispatch_none_taps_is_plain_dispatch() {
+        let h = hub();
+        let s = state();
+        let plain = super::dispatch(&h, &s, envelope(METHOD_LOOM_LIST));
+        let wrapped = super::dispatch_observed(&h, &s, envelope(METHOD_LOOM_LIST), None);
+        assert_eq!(plain, wrapped);
+    }
+
+    #[test]
+    fn observed_dispatch_returns_identical_response_and_emits_one_record() {
+        let h = hub();
+        let s = state();
+        let (taps, rx, _obs) = observed_taps();
+        let plain = super::dispatch(&h, &s, envelope(METHOD_LOOM_LIST));
+        let wrapped = super::dispatch_observed(&h, &s, envelope(METHOD_LOOM_LIST), Some(&taps));
+        assert_eq!(plain, wrapped, "response identical observer off/on");
+        let records = rx.drain(10);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].operation.as_str(), METHOD_LOOM_LIST);
+        assert_eq!(records[0].outcome, ll_observe::Outcome::Ok);
+        match records[0].fields[0].1 {
+            ll_observe::ObservationField::DurationNanos(n) => assert!(n > 0),
+            ref other => panic!("expected duration, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn observed_unknown_method_buckets_to_unknown_and_error_outcome() {
+        let h = hub();
+        let s = state();
+        let (taps, rx, _obs) = observed_taps();
+        let response =
+            super::dispatch_observed(&h, &s, envelope("agent.hijack"), Some(&taps));
+        assert!(
+            matches!(response.outcome, ll_protocol::ResponseOutcome::Failure { .. }),
+            "unknown method still refuses on the wire"
+        );
+        let records = rx.drain(10);
+        assert_eq!(records[0].operation.as_str(), "unknown", "hostile method never enters telemetry");
+        assert_eq!(records[0].outcome, ll_observe::Outcome::Error);
+    }
+
+    #[test]
+    fn observed_unwired_receipt_method_records_error_under_its_registry_name() {
+        let h = hub();
+        let s = state();
+        let (taps, rx, _obs) = observed_taps();
+        let response =
+            super::dispatch_observed(&h, &s, envelope(METHOD_RECEIPT_LIST), Some(&taps));
+        assert!(matches!(response.outcome, ll_protocol::ResponseOutcome::Failure { .. }));
+        let records = rx.drain(10);
+        assert_eq!(
+            records[0].operation.as_str(),
+            METHOD_RECEIPT_LIST,
+            "wire-declared-but-unwired methods stay honestly visible under their own name (OBS-P2-003)"
+        );
+    }
+
+    #[test]
+    fn observed_full_method_matrix_emits_one_record_per_method() {
+        let h = hub();
+        let s = state();
+        let (taps, rx, _obs) = observed_taps();
+        for method in ll_protocol::ALL_METHODS {
+            let _ = super::dispatch_observed(&h, &s, envelope(method), Some(&taps));
+        }
+        let records = rx.drain(64);
+        assert_eq!(records.len(), ll_protocol::ALL_METHODS.len(), "19 methods, 19 records");
+        for r in &records {
+            assert_ne!(r.operation.as_str(), "unknown", "every registry method keeps its name");
+        }
     }
 }

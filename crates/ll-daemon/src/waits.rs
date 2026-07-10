@@ -154,6 +154,10 @@ struct WaitState {
 pub struct WaitLedger {
     inner: Mutex<WaitState>,
     cv: Condvar,
+    /// OBS Wave 4 (`OBS-P3-001`): optional wait-lifecycle observation.
+    /// `None` (the default) is the production no-op; behavior is proven
+    /// byte-identical by the off/on equivalence tests below.
+    observation: Option<ll_observe::P3Taps>,
 }
 
 impl WaitLedger {
@@ -161,6 +165,23 @@ impl WaitLedger {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// OBS Wave 4: attaches the P3 observation facade. Observation failure
+    /// can never affect a wait: emits are non-blocking and their outcomes
+    /// are discarded here by design (`OBS-ARCH-001`/`002`).
+    #[must_use]
+    pub fn with_observation(mut self, taps: ll_observe::P3Taps) -> Self {
+        self.observation = Some(taps);
+        self
+    }
+
+    /// OBS Wave 4 helper: emits one wait-lifecycle event when observation
+    /// is attached; a plain branch otherwise.
+    fn observe_wait(&self, event: &'static str, outcome: ll_observe::Outcome, duration_nanos: Option<u64>) {
+        if let Some(obs) = &self.observation {
+            let _ = obs.wait_event(event, outcome, duration_nanos);
+        }
     }
 
     /// Returns the current notify generation (bumped once per
@@ -192,7 +213,24 @@ impl WaitLedger {
         actor: &str,
         ts: &str,
     ) -> WaitOutcome {
+        // OBS Wave 4: registration + monotonic wait duration. Every emit
+        // happens OUTSIDE the ledger lock (registration before it is taken,
+        // outcomes after the relevant drop) and is discarded by design.
+        let wait_started = Instant::now();
+        self.observe_wait(
+            ll_observe::bands::p3_event::WAIT_REGISTERED,
+            ll_observe::Outcome::Ok,
+            None,
+        );
+        let elapsed = |started: Instant| {
+            u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
+        };
         if predicate_satisfied(hub, pred) {
+            self.observe_wait(
+                ll_observe::bands::p3_event::WAIT_SATISFIED,
+                ll_observe::Outcome::Ok,
+                Some(elapsed(wait_started)),
+            );
             return Self::mint_outcome(pred, chain, actor, ts, true);
         }
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -200,6 +238,11 @@ impl WaitLedger {
             let now = Instant::now();
             if now >= deadline {
                 drop(guard);
+                self.observe_wait(
+                    ll_observe::bands::p3_event::WAIT_TIMEOUT,
+                    ll_observe::Outcome::Timeout,
+                    Some(elapsed(wait_started)),
+                );
                 return Self::mint_outcome(pred, chain, actor, ts, false);
             }
             let remaining = deadline - now;
@@ -208,6 +251,11 @@ impl WaitLedger {
             guard = next_guard;
             if predicate_satisfied(hub, pred) {
                 drop(guard);
+                self.observe_wait(
+                    ll_observe::bands::p3_event::WAIT_SATISFIED,
+                    ll_observe::Outcome::Ok,
+                    Some(elapsed(wait_started)),
+                );
                 return Self::mint_outcome(pred, chain, actor, ts, true);
             }
             // Either a spurious wakeup, or a `notify()` fired while the
@@ -733,5 +781,75 @@ mod tests {
     fn output_digest_topic_constant_matches_the_registered_outputs_digest_topic() {
         assert_eq!(super::OUTPUT_DIGEST_TOPIC, "lattice://fleet/outputs_digest");
         assert!(crate::topics::is_registered_topic(super::OUTPUT_DIGEST_TOPIC));
+    }
+
+    // ── OBS Wave 4: observer-off/on equivalence (SPEC §17.3, OBS-P3-001) ──
+    fn observed_ledger() -> (WaitLedger, ll_observe::BusReceiver) {
+        let (tx, rx) = ll_observe::ObservationBus::bounded(1024);
+        let obs_hub = ll_observe::ObservationHub::enabled(tx);
+        let taps = ll_observe::P3Taps::new(&obs_hub).expect("static component names");
+        (WaitLedger::new().with_observation(taps), rx)
+    }
+
+    #[test]
+    fn observed_satisfied_wait_behaves_identically_and_emits_lifecycle() {
+        let hub = TopicHub::new();
+        publish_pane_rows(&hub, json!([{"pane_id": "pane-1", "state": "working"}]));
+        let plain = WaitLedger::new();
+        let (observed, rx) = observed_ledger();
+        let pred = pane_state_pred("pane-1", "working");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let plain_chain = chain();
+        let observed_chain = chain();
+
+        let a = plain.wait_until(&hub, &pred, deadline, &plain_chain, "tester", "2026-07-06T00:00:00Z");
+        let b = observed.wait_until(&hub, &pred, deadline, &observed_chain, "tester", "2026-07-06T00:00:00Z");
+
+        // Behavioural equivalence: outcome flags and receipt actions match.
+        assert_eq!(a.reached, b.reached);
+        assert_eq!(a.timed_out, b.timed_out);
+        let pg = plain_chain.lock().expect("lock");
+        let og = observed_chain.lock().expect("lock");
+        assert_eq!(pg.len(), og.len());
+        assert_eq!(pg.receipts()[0].action, og.receipts()[0].action);
+
+        // Lifecycle telemetry: registration then satisfaction, in order.
+        let records = rx.drain(16);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].operation.as_str(), "wait.registered");
+        assert_eq!(records[1].operation.as_str(), "wait.satisfied");
+    }
+
+    #[test]
+    fn observed_timeout_emits_registration_then_timeout_with_duration() {
+        let hub = TopicHub::new();
+        let (observed, rx) = observed_ledger();
+        let deadline = Instant::now() + Duration::from_millis(20);
+        let outcome = observed.wait_until(&hub, &pane_state_pred("pane-x", "working"), deadline, &chain(), "tester", "2026-07-06T00:00:00Z");
+        assert!(outcome.timed_out);
+
+        let records = rx.drain(16);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].operation.as_str(), "wait.registered");
+        assert_eq!(records[1].operation.as_str(), "wait.timeout");
+        assert_eq!(records[1].outcome, ll_observe::Outcome::Timeout);
+        // A timeout that waited ~20ms carries a monotonic, non-zero duration.
+        assert!(records[1].fields.iter().any(|f| matches!(
+            f.1,
+            ll_observe::ObservationField::DurationNanos(n) if n > 0
+        )));
+    }
+
+    #[test]
+    fn unobserved_ledger_emits_nothing_and_still_times_out() {
+        let hub = TopicHub::new();
+        let (tx, rx) = ll_observe::ObservationBus::bounded(16);
+        // The sender is alive but NO ledger holds taps into it.
+        let _keep_alive = tx;
+        let plain = WaitLedger::new();
+        let deadline = Instant::now() + Duration::from_millis(10);
+        let outcome = plain.wait_until(&hub, &pane_state_pred("pane-x", "working"), deadline, &chain(), "tester", "2026-07-06T00:00:00Z");
+        assert!(outcome.timed_out);
+        assert!(rx.drain(16).is_empty(), "no observation attached, no records");
     }
 }

@@ -88,6 +88,9 @@ pub struct ReadbackDump {
 #[derive(Debug, Default)]
 pub struct ReadbackLedger {
     captures: Mutex<BTreeMap<String, CaptureBuffer>>,
+    /// OBS Wave 4 (`OBS-P3-003`): optional readback-ring observation.
+    /// `None` (the default) is the production no-op.
+    observation: Option<ll_observe::P3Taps>,
 }
 
 impl ReadbackLedger {
@@ -95,6 +98,14 @@ impl ReadbackLedger {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// OBS Wave 4: attaches the P3 observation facade (`OBS-ARCH-001`/`002`:
+    /// non-blocking, outcome discarded, never inside the captures lock).
+    #[must_use]
+    pub fn with_observation(mut self, taps: ll_observe::P3Taps) -> Self {
+        self.observation = Some(taps);
+        self
     }
 
     /// Starts (or restarts) `capture_id` capturing frames published to
@@ -130,13 +141,35 @@ impl ReadbackLedger {
     /// [`MAX_CAPTURED_FRAMES`]). A no-op if no capture is subscribed to
     /// `topic`.
     pub fn on_publish(&self, topic: &str, frame: &TopicFrame) {
-        let mut captures = self.captures.lock().unwrap_or_else(PoisonError::into_inner);
-        for buffer in captures.values_mut() {
-            if buffer.topic == topic {
-                buffer.frames.push_back(frame.clone());
-                if buffer.frames.len() > MAX_CAPTURED_FRAMES {
-                    buffer.frames.pop_front();
+        let mut appended = 0u32;
+        let mut evicted = 0u32;
+        {
+            let mut captures = self.captures.lock().unwrap_or_else(PoisonError::into_inner);
+            for buffer in captures.values_mut() {
+                if buffer.topic == topic {
+                    buffer.frames.push_back(frame.clone());
+                    appended += 1;
+                    if buffer.frames.len() > MAX_CAPTURED_FRAMES {
+                        buffer.frames.pop_front();
+                        evicted += 1;
+                    }
                 }
+            }
+        }
+        // OBS Wave 4: emitted strictly AFTER the captures lock is released;
+        // one event per affected buffer, outcomes discarded by design.
+        if let Some(obs) = &self.observation {
+            for _ in 0..appended {
+                let _ = obs.readback_event(
+                    ll_observe::bands::p3_event::READBACK_APPEND,
+                    ll_observe::Outcome::Ok,
+                );
+            }
+            for _ in 0..evicted {
+                let _ = obs.readback_event(
+                    ll_observe::bands::p3_event::READBACK_EVICT,
+                    ll_observe::Outcome::Ok,
+                );
             }
         }
     }
@@ -185,6 +218,14 @@ impl ReadbackLedger {
         let receipt_id = mint_seal_receipt(&mut chain_guard, actor, ts, evidence).map_err(ReadbackError::Receipt)?;
         drop(chain_guard);
 
+        // OBS Wave 4: one dump event per successful bounded dump (the
+        // receipt above stays the audit authority; this is diagnosis only).
+        if let Some(obs) = &self.observation {
+            let _ = obs.readback_event(
+                ll_observe::bands::p3_event::READBACK_DUMP,
+                ll_observe::Outcome::Ok,
+            );
+        }
         Ok(ReadbackDump {
             capture_id: capture_id.to_string(),
             topic,
@@ -222,7 +263,7 @@ mod tests {
 
     use super::{ReadbackError, ReadbackLedger};
     use crate::hub::TopicHub;
-    use crate::topics::FrameState;
+    use crate::topics::{FrameState, TopicFrame};
 
     const CHECKPOINT_INTERVAL: usize = 1_000;
 
@@ -499,5 +540,63 @@ mod tests {
             .dump("cap-1", &chain(), "tester", "2026-07-06T00:00:00Z")
             .expect_err("no captures yet");
         assert_eq!(err, ReadbackError::UnknownCapture("cap-1".to_string()));
+    }
+
+    // ── OBS Wave 4: observer-off/on equivalence (SPEC §17.3, OBS-P3-003) ──
+    fn observed_ledger() -> (ReadbackLedger, ll_observe::BusReceiver) {
+        let (tx, rx) = ll_observe::ObservationBus::bounded(1024);
+        let obs_hub = ll_observe::ObservationHub::enabled(tx);
+        let taps = ll_observe::P3Taps::new(&obs_hub).expect("static component names");
+        (ReadbackLedger::new().with_observation(taps), rx)
+    }
+
+    fn spine_frame() -> TopicFrame {
+        let hub = TopicHub::new();
+        hub.publish("lattice://spine", FrameState::Live, json!(1)).expect("publishes");
+        hub.latest("lattice://spine").expect("published")
+    }
+
+    #[test]
+    fn observed_capture_behaves_identically_and_emits_appends() {
+        let plain = ReadbackLedger::new();
+        let (observed, rx) = observed_ledger();
+        let frame = spine_frame();
+        for ledger in [&plain, &observed] {
+            ledger.subscribe("cap", "lattice://spine").expect("subscribes");
+            for _ in 0..3 {
+                ledger.on_publish("lattice://spine", &frame);
+            }
+        }
+        // Drain BEFORE any dump() — dump itself emits a readback.dump event.
+        let records = rx.drain(100);
+        assert_eq!(records.len(), 3, "one append event per captured frame");
+        assert!(records.iter().all(|r| r.operation.as_str() == "readback.append"));
+        // Ring behaviour is identical whether or not observation is attached.
+        let plain_dump = plain.dump("cap", &chain(), "tester", "2026-07-06T00:00:00Z").expect("dumps");
+        let observed_dump =
+            observed.dump("cap", &chain(), "tester", "2026-07-06T00:00:00Z").expect("dumps");
+        assert_eq!(plain_dump.frames.len(), observed_dump.frames.len());
+    }
+
+    #[test]
+    fn observed_eviction_is_visible_without_changing_ring_behavior() {
+        let plain = ReadbackLedger::new();
+        let (observed, rx) = observed_ledger();
+        let frame = spine_frame();
+        for ledger in [&plain, &observed] {
+            ledger.subscribe("cap", "lattice://spine").expect("subscribes");
+            for _ in 0..super::MAX_CAPTURED_FRAMES + 2 {
+                ledger.on_publish("lattice://spine", &frame);
+            }
+        }
+        // The ring caps at MAX_CAPTURED_FRAMES regardless of observation.
+        let plain_dump = plain.dump("cap", &chain(), "tester", "2026-07-06T00:00:00Z").expect("dumps");
+        assert_eq!(plain_dump.frames.len(), super::MAX_CAPTURED_FRAMES);
+        let evictions = rx
+            .drain(4096)
+            .iter()
+            .filter(|r| r.operation.as_str() == "readback.evict")
+            .count();
+        assert_eq!(evictions, 2, "exactly the two over-capacity frames evicted");
     }
 }

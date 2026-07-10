@@ -57,6 +57,7 @@
 
 use std::fmt;
 use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
 
 use ll_agent::authority::precedence::{resolve, HookEvent};
 use ll_agent::manifests::snapshot::AgentState;
@@ -555,8 +556,9 @@ pub fn drill_and_record<R: CommandRunner>(
 /// fields, never how they were produced.
 ///
 /// **This is a paved road, not a guardrail.** It closes the mistake for
-/// every caller that routes through it — this function is the ONLY place
-/// in this crate that builds a `Decision` from raw inputs — but it cannot
+/// every caller that routes through it — this function (via its delegate
+/// [`acquire_send_permit_observed`], the single `resolve` call site) is the
+/// ONLY place in this crate that builds a `Decision` from raw inputs — but it cannot
 /// stop a different call site elsewhere in the dependency graph from still
 /// hand-building a `Decision` and calling `SendPermit::acquire` directly:
 /// `Decision` construction itself is not sealed at the type level. The
@@ -574,8 +576,51 @@ pub fn acquire_send_permit_from_authority(
     freshness_window: u64,
     manifest_state: AgentState,
 ) -> Option<SendPermit> {
+    acquire_send_permit_observed(hook, now, freshness_window, manifest_state, None)
+}
+
+/// The observed form of [`acquire_send_permit_from_authority`] — and, via
+/// delegation, the SINGLE place in this crate that builds a
+/// [`Decision`](ll_agent::authority::precedence::Decision) from raw inputs
+/// (the plain function forwards here with `taps: None`, so the paved-road
+/// property above is preserved, not duplicated).
+///
+/// OBS Wave 4 (`OBS-P3-005`): when `taps` is present, emits ONE
+/// `agent.classify` observation per call carrying the resolved decision's
+/// bounded-enum `state`/`source` (`AgentState::as_str` /
+/// `AuthoritySource::as_str` — closed vocabularies) and the final actuation
+/// decision as the outcome (`Ok` = permit granted, `Refused` = denied),
+/// with the monotonic resolve+acquire duration. The emit happens strictly
+/// AFTER the permit outcome is fixed and its result is discarded by design
+/// (`OBS-ARCH-001`/`002`): observation can never change whether actuation
+/// is permitted.
+#[must_use]
+pub fn acquire_send_permit_observed(
+    hook: Option<&HookEvent>,
+    now: Option<u64>,
+    freshness_window: u64,
+    manifest_state: AgentState,
+    taps: Option<&ll_observe::P3Taps>,
+) -> Option<SendPermit> {
+    let started = Instant::now();
     let decision = resolve(hook, now, freshness_window, manifest_state);
-    SendPermit::acquire(&decision)
+    let permit = SendPermit::acquire(&decision);
+    if let Some(obs) = taps {
+        let outcome = if permit.is_some() {
+            ll_observe::Outcome::Ok
+        } else {
+            ll_observe::Outcome::Refused
+        };
+        let duration = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        // Discarded by design (OBS-ARCH-001): telemetry can never gate actuation.
+        let _discarded_by_design = obs.agent_classify(
+            decision.state.as_str(),
+            decision.source.as_str(),
+            outcome,
+            duration,
+        );
+    }
+    permit
 }
 
 #[cfg(test)]
@@ -588,7 +633,8 @@ mod tests {
     use ll_core::{ReceiptChain, Verdict};
 
     use super::{
-        acquire_send_permit_from_authority, drill_and_record, mint_breadcrumb_receipt, zellij_action_argv,
+        acquire_send_permit_from_authority, acquire_send_permit_observed, drill_and_record,
+        mint_breadcrumb_receipt, zellij_action_argv,
         BayPosition, CommandRunner, Direction, EmittableNavAction, NavAction, NavError, NavRequest, PublishError,
         Slot, ZellijActionSubstrate, NAV_BREADCRUMB_ACTION,
     };
@@ -1391,5 +1437,59 @@ mod tests {
         let hook = HookEvent::new(blocked.state, 10, "Notification");
         let via_helper = acquire_send_permit_from_authority(Some(&hook), Some(10), 5, AgentState::Idle);
         assert!(via_helper.is_none());
+    }
+
+    // ── OBS Wave 4: observer-off/on equivalence (SPEC §17.3, OBS-P3-005) ──
+
+    fn observed_taps() -> (ll_observe::P3Taps, ll_observe::BusReceiver) {
+        let (tx, rx) = ll_observe::ObservationBus::bounded(64);
+        let hub = ll_observe::ObservationHub::enabled(tx);
+        (ll_observe::P3Taps::new(&hub).expect("static component names"), rx)
+    }
+
+    #[test]
+    fn observed_permit_grant_matches_plain_and_emits_state_source_ok() {
+        let hook = HookEvent::new(AgentState::Working, 10, "Stop");
+        let plain = acquire_send_permit_from_authority(Some(&hook), Some(10), 5, AgentState::Idle);
+        let (taps, rx) = observed_taps();
+        let observed =
+            acquire_send_permit_observed(Some(&hook), Some(10), 5, AgentState::Idle, Some(&taps));
+        // Behavioural equivalence: observation never changes the verdict.
+        assert_eq!(plain.is_some(), observed.is_some());
+        assert!(observed.is_some());
+        let records = rx.drain(4);
+        assert_eq!(records.len(), 1, "exactly one classify record per call");
+        assert_eq!(records[0].operation.as_str(), "agent.classify");
+        assert_eq!(records[0].outcome, ll_observe::Outcome::Ok);
+        assert!(records[0].fields.iter().any(|f| matches!(
+            &f.1,
+            ll_observe::ObservationField::Text(t) if t.as_str() == "working/hook"
+        )));
+    }
+
+    #[test]
+    fn observed_permit_refusal_matches_plain_and_emits_refused() {
+        // Manifest-only snapshot: the actuation gate refuses even Working.
+        let plain = acquire_send_permit_from_authority(None, Some(10), 5, AgentState::Working);
+        let (taps, rx) = observed_taps();
+        let observed = acquire_send_permit_observed(None, Some(10), 5, AgentState::Working, Some(&taps));
+        assert_eq!(plain.is_some(), observed.is_some());
+        assert!(observed.is_none());
+        let records = rx.drain(4);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].outcome, ll_observe::Outcome::Refused);
+        assert!(records[0].fields.iter().any(|f| matches!(
+            &f.1,
+            ll_observe::ObservationField::Text(t) if t.as_str() == "working/manifest"
+        )));
+    }
+
+    #[test]
+    fn unobserved_call_emits_nothing_and_still_refuses() {
+        let (tx, rx) = ll_observe::ObservationBus::bounded(4);
+        let _keep_alive = tx;
+        let permit = acquire_send_permit_observed(None, Some(10), 5, AgentState::Blocked, None);
+        assert!(permit.is_none());
+        assert!(rx.drain(4).is_empty(), "no taps attached, no records");
     }
 }

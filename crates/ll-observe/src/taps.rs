@@ -139,6 +139,14 @@ impl Tap {
         self.phase
     }
 
+    /// Whether the backing hub is enabled. Facades that must compose a
+    /// detail string branch on this FIRST so the disabled path stays a true
+    /// allocation-free no-op (`OBS-ARCH-002`).
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.hub.is_enabled()
+    }
+
     /// Emits one observation. On a disabled hub this returns before
     /// constructing the record (`OBS-ARCH-002`). Free-text detail is privacy-
     /// validated; a violation counts a rejection and emits nothing
