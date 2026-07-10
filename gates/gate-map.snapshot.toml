@@ -122,7 +122,7 @@ hermetic_criteria = [
   "vendored contracts present in loom-lattice/schemas/ (R-8: fable.receipt.v1 base, bay-manifest, autolock schemas)",
 ]
 live_criteria = []
-required_receipts = ["GATE-LL-0 gate receipt (lattice.receipt.v1, chain-linked) + WFE2 milestone mirror (framework §11.2 step 5)"]
+required_receipts = ["GATE-LL-0 gate receipt (fable.receipt.v1, chain-linked) + WFE2 milestone mirror (framework §11.2 step 5)"]
 
 [[gates]]
 id = "GATE-LL-SPIKE"
@@ -397,7 +397,7 @@ live_criteria = [
   "WFE rows per phase + LCM loop finalize attempt (honest rc) + nm-converge (T8.4 — habitat-profile substrates honest-degraded off-habitat)",
   "four-surface persistence of the seal (T8.4)",
 ]
-required_receipts = ["SEAL receipt (lattice.receipt.v1) + WFE2 milestone mirror; a phase is NOT sealed if pulse COLLAPSEs, security lane reports Crit/High, or any judge is unseated/stale (fail-closed per R-16; framework §11.2)"]
+required_receipts = ["SEAL receipt (fable.receipt.v1) + WFE2 milestone mirror; a phase is NOT sealed if pulse COLLAPSEs, security lane reports Crit/High, or any judge is unseated/stale (fail-closed per R-16; framework §11.2)"]
 
 [[gates]]
 id = "GATE-LL-10"
@@ -430,7 +430,7 @@ hermetic_criteria = [
   "armed-apply path structurally absent when unarmed: apply-unarmed = refused (T0.8)",
 ]
 live_criteria = []
-required_receipts = ["GATE-LL-10-STUB receipt (lattice.receipt.v1, chain-linked), rolled into the GATE-LL-0 phase receipt + WFE2 milestone mirror"]
+required_receipts = ["GATE-LL-10-STUB receipt (fable.receipt.v1, chain-linked), rolled into the GATE-LL-0 phase receipt + WFE2 milestone mirror"]
 parent = "GATE-LL-10"
 notes = "Stub-only: rides [mvp] through the GATE-LL-0/P0 hermetic lane (its tests run in every `just gate-stack`), NOT as a separate [mvp].hermetic_gates entry — the full GATE-LL-10 EVOLUTION gate remains excluded per [mvp].excluded (post-MVP, armed-only). Mirrors GATE-LL-10.hermetic_criteria's stub clause; carries none of its live criteria."
 

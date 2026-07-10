@@ -497,9 +497,23 @@ if [ -z "$at_seal_test_count" ]; then
   at_seal_test_count="unavailable"
 fi
 
+# The A2 honesty fields are DERIVED from the live tree state, never hardcoded
+# (the pre-push shape hardcoded "fresh_clone=false … uncommitted P5-P8", which
+# became FALSE the moment the tree was committed — S1009370 door-1 follow-up).
+# A copy of a CLEAN committed tree is byte-identical to a fresh clone of that
+# commit, and the receipt says exactly that; any dirt reverts to the honest
+# pre-push wording with the live entry count.
+dirty_entries="$(git -C "$ROOT_DIR" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+if [ "$base_head" != "unknown" ] && [ "$dirty_entries" = "0" ]; then
+  fresh_clone_evidence="true-equivalent (clean committed tree: the sealed copy is byte-identical to a fresh clone of $base_head)"
+  mechanism_evidence="working-tree-copy of a CLEAN committed tree (HEAD $base_head, 0 uncommitted entries)"
+else
+  fresh_clone_evidence="false"
+  mechanism_evidence="working-tree-copy (HEAD-pinned $base_head, $dirty_entries uncommitted entries)"
+fi
 evidence=(
-  "--evidence" "fresh_clone=false"
-  "--evidence" "mechanism=working-tree-copy (HEAD-pinned $base_head, uncommitted P5-P8)"
+  "--evidence" "fresh_clone=$fresh_clone_evidence"
+  "--evidence" "mechanism=$mechanism_evidence"
   "--evidence" "base_head=$base_head"
   "--evidence" "tree_digest=$tree_digest"
   "--evidence" "at_seal_test_count=$at_seal_test_count"

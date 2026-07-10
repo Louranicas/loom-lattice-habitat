@@ -95,7 +95,7 @@ pub const GATE_MAP_REQUIRED_RECEIPTS_FIXTURE: &str = r#"
 
 [[gates]]
 id = "GATE-LL-0"
-required_receipts = ["GATE-LL-0 gate receipt (lattice.receipt.v1, chain-linked) + WFE2 milestone mirror (framework §11.2 step 5)"]
+required_receipts = ["GATE-LL-0 gate receipt (fable.receipt.v1, chain-linked) + WFE2 milestone mirror (framework §11.2 step 5)"]
 
 [[gates]]
 id = "GATE-LL-SPIKE"
@@ -154,7 +154,7 @@ required_receipts = [
 
 [[gates]]
 id = "GATE-LL-SEAL"
-required_receipts = ["SEAL receipt (lattice.receipt.v1) + WFE2 milestone mirror; a phase is NOT sealed if pulse COLLAPSEs, security lane reports Crit/High, or any judge is unseated/stale (fail-closed per R-16; framework §11.2)"]
+required_receipts = ["SEAL receipt (fable.receipt.v1) + WFE2 milestone mirror; a phase is NOT sealed if pulse COLLAPSEs, security lane reports Crit/High, or any judge is unseated/stale (fail-closed per R-16; framework §11.2)"]
 
 [[gates]]
 id = "GATE-LL-10"
@@ -162,7 +162,7 @@ required_receipts = ["GATE-LL-10 gate receipt + WFE2 milestone mirror (when the 
 
 [[gates]]
 id = "GATE-LL-10-STUB"
-required_receipts = ["GATE-LL-10-STUB receipt (lattice.receipt.v1, chain-linked), rolled into the GATE-LL-0 phase receipt + WFE2 milestone mirror"]
+required_receipts = ["GATE-LL-10-STUB receipt (fable.receipt.v1, chain-linked), rolled into the GATE-LL-0 phase receipt + WFE2 milestone mirror"]
 "#;
 
 /// The total number of `[[gates]]` tables [`GATE_MAP_REQUIRED_RECEIPTS_FIXTURE`]

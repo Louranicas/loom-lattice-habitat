@@ -183,3 +183,14 @@ mirror without amending all three together, and the third is Rust (full re-gate)
 mid-judging-window would also move audit-surface bytes under the judge. The amendment is a
 single, mechanical three-mirror pass to run post-seal (or at Luke's door), recorded here so
 it is conscious debt, never silent drift.
+
+### RISK-004 — CLOSED (2026-07-10, S1009370 door 4a)
+All three mirrors amended TOGETHER (`lattice.receipt.v1` → `fable.receipt.v1` in the three
+`required_receipts` prose rows: GATE-LL-0 / GATE-LL-SEAL / GATE-LL-10-STUB): corpus SSOT
+`../loom-lattice/gates/gate-map.toml` + vendored `gates/gate-map.snapshot.toml` + the Rust
+fixture `crates/ll-comms/src/receipt_coverage/expected.rs`. Verified: `just seal-reconcile`
+**PASS both legs** (snapshot == expected.rs, 17 gates; snapshot body == corpus SSOT) ·
+receipt_coverage tests 82 passed · full 4-stage gate GREEN (check=0 clippy(--all-targets)=0
+pedantic=0; **7732 passed / 0 failed / 3 ignored**). The :118 `hermetic_criteria` mention of
+`lattice.receipt.v1` is NOT drift and was deliberately left (it describes the runtime
+schema's own T0.3 validation tests, which remain lattice and green).
