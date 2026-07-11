@@ -1,8 +1,8 @@
 # Graph Report
 
-- Nodes: 10635
-- Edges: 11604
-- Communities: 9483
+- Nodes: 10636
+- Edges: 11606
+- Communities: 9484
 
 ## Top Hubs
 
@@ -9502,6 +9502,7 @@
 - community 9480: 1 members
 - community 9481: 1 members
 - community 9482: 1 members
+- community 9483: 1 members
 
 ## Suggested Queries
 

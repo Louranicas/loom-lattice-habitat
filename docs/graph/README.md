@@ -5,28 +5,46 @@ by the external `habitat-graph` extractor. The files here are generated
 outputs — do not hand-edit them; their counts and hashes are expected to
 reproduce against a fresh extraction of the committed tree.
 
+Rust source revision: `17570d548a45fb61a19e0f957028f66df139c10b`.
+
 - `graph.json` — full node/edge/community data (node-link format)
 - `GRAPH_REPORT.md` — node/edge/community counts, top hubs, community sizes
 - `graph.html` — interactive viewer with the graph data embedded
 - `graph.svg` — static render
 
+Reproduce from the repository root with the same committed scan boundary:
+
+```bash
+habitat-graph extract crates --out /tmp/loom-lattice-graph --svg
+```
+
+| Artifact | SHA-256 |
+|---|---|
+| `graph.json` | `8c8afefb87e2f57062d3e6469bad24deb30bfd1fb5be036468dc55236caf1c77` |
+| `GRAPH_REPORT.md` | `10066a901d03f62b60c614aa9d86dcae51f6c826f04167707681c7bd57cd768f` |
+| `graph.html` | `20099cc6e0378973dfa15574861836e0f3c0b7f91705869f5ad3bc1bab9d88d6` |
+| `graph.svg` | `52b38c42cc364129bf60f91927d8c7607305d73a90f199e20e2101596f6bfc80` |
+
 ## Coverage scope
 
-The current extraction covers 328 source files (10,635 nodes, 11,604
+The current extraction covers 329 source files (10,636 nodes, 11,606
 edges), including all direct monitoring and benchmark modules and the
-observer end-to-end relationships. It is **not** a complete map of every
-callable surface in the workspace; known limits of the extractor:
+observer end-to-end relationships. All workspace binary targets now own at
+least one file-qualified operational node, including `ll-gate-scan`'s
+`run_scan_cli → scan_paths` and `run_scan_cli → render_text` edges. Known
+limits of the extractor remain:
 
-- `fn main` in binary targets is generally not emitted as a node (only 1
-  of the workspace's 6 `fn main`s appears). Bin targets are represented
-  only through their non-`main` helper functions. In particular,
-  `crates/ll-gate/src/bin/scan.rs` — the `ll-gate-scan` anti-pattern
-  scanner CLI — contains only `fn main`, so that binary has zero nodes and
-  its `main → scan_paths` / `render_text` edges are absent.
+- Generic `fn main` labels are globally deduplicated (only 1 of the
+  workspace's 6 `fn main`s owns that label). Binary behavior is therefore
+  represented through file-qualified, non-`main` operational helpers. The
+  scanner CLI was refactored to provide such a seam; the graph contains
+  `main → run_scan_cli → {scan_paths, render_text}`, although the shared
+  `main` label itself remains owned by `glass-spine`.
 - Declaration-only `mod`/`lib` files and non-workspace scripts or spike
-  crates contribute no nodes.
+  crates contribute no nodes. The reproducible scan root is `crates/`, not
+  the repository root.
 
 Read any "full-stack coverage" description of these artifacts with those
-limits in mind: the graph is comprehensive at the library-function level,
-not at the binary-entrypoint level. Closing the `fn main` gap requires a
-change to the external extractor, not to this repository.
+limits in mind: the committed Rust manifest and every workspace package /
+binary operational surface are represented, while per-file ownership of
+the generic `main` label requires a future change to the external extractor.
