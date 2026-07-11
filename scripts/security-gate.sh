@@ -54,7 +54,10 @@
 #       NOT the separate `lattice.receipt.v1` runtime system), it verifies
 #       under `scripts/fable_chain.py` (hash_self recomputes over the
 #       documented canonical bytes AND every hash_prev in the receipts tree
-#       resolves — tamper-evidence + linkage closure), AND its own
+#       resolves — tamper-evidence + linkage closure), its id matches the
+#       production `GATE-LL-9-NNNN` shape and its action is exactly
+#       `GATE-LL-9:security-seal` (self-test fixtures are never release
+#       evidence), AND its own
 #       `hash_prev` equals the REAL on-disk GATE-LL-7 receipt's `hash_self`
 #       (the lineage pin: a genesis-rooted or off-lineage receipt can never
 #       satisfy this gate, so P8's security seal provably CONTINUES the
@@ -262,6 +265,26 @@ else
       json_reasons+=("jq not on PATH")
       refuse=1
     else
+      receipt_action="$(jq -r '.action // empty' "$receipt_file" 2>/dev/null)"
+      receipt_action_log="$(ll_sanitize_for_log "$receipt_action")"
+      if [ "$receipt_action" != "GATE-LL-9:security-seal" ]; then
+        ll_log "security-gate" "SealRefused (b.0) GATE-LL-9 receipt — action is '${receipt_action_log:-<missing>}', not 'GATE-LL-9:security-seal' (self-test receipts are never release evidence)"
+        json_reasons+=("action is '${receipt_action:-<missing>}', not GATE-LL-9:security-seal")
+        refuse=1
+      else
+        ll_log "security-gate" "PASS (b.0) GATE-LL-9 receipt action is GATE-LL-9:security-seal"
+      fi
+
+      receipt_id="$(jq -r '.id // empty' "$receipt_file" 2>/dev/null)"
+      receipt_id_log="$(ll_sanitize_for_log "$receipt_id")"
+      if [[ ! "$receipt_id" =~ ^GATE-LL-9-[0-9]{4}$ ]]; then
+        ll_log "security-gate" "SealRefused (b.0) GATE-LL-9 receipt — id is '${receipt_id_log:-<missing>}', not the production GATE-LL-9-NNNN shape"
+        json_reasons+=("id is '${receipt_id:-<missing>}', not the production GATE-LL-9-NNNN shape")
+        refuse=1
+      else
+        ll_log "security-gate" "PASS (b.0) GATE-LL-9 receipt id has the production GATE-LL-9-NNNN shape"
+      fi
+
       verdict="$(jq -r '.verdict // empty' "$receipt_file" 2>/dev/null)"
       if [ "$verdict" != "pass" ]; then
         ll_log "security-gate" "SealRefused (b) GATE-LL-9 receipt — verdict is '${verdict:-<missing>}', not 'pass'"

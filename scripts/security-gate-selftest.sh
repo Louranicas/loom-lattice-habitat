@@ -15,20 +15,17 @@
 # r3/r4-era anchored-prefix checks below are RETIRED, not extended — the
 # checks that named an r4 rule the current classifier no longer implements
 # are removed, and new checks assert the r5 exact-match + separate-detail-
-# kind contract instead. SAFETY-CLASS: observe+build — reads the real repo,
-# writes only under `gates/receipts/gate-ll-9/` and `state/loomlattice/`
-# using filenames prefixed `*-selftest-*` (never touching a real,
-# non-selftest artifact), plus (checks 12/13 r3, 14/15 r4, and the two new
+# kind contract instead. SAFETY-CLASS: observe+build — re-execs from a
+# disposable repository copy before any fixture write. Receipts and state
+# artifacts exist only in that copy and use `*-selftest-*` names, plus
+# (checks 12/13 r3, 14/15 r4, and the two new
 # r5 `ll_read_file_once_b64` checks) a handful of fully isolated
 # `mktemp -d` sandbox directories OUTSIDE this repo entirely (tracked in
 # `SELFTEST_TEMP_DIRS`, `rm -rf` on EXIT) used to unit-test a helper
 # function without ever restructuring this repo's own real `state/`
-# directory into a symlink — see check 12's own comment for why that risk
-# is deliberately avoided. Every selftest-owned artifact is removed on EXIT
-# (trap), by exact name — never a blanket `rm -rf`/empty of either real
-# repo directory. If `gates/receipts/gate-ll-9/` did not exist before this
-# script ran, it is removed again at the end (this script never leaves the
-# tree looking like a real GATE-LL-9 receipt has been minted).
+# directory into a symlink. The outer isolation runner removes the entire
+# private copy on EXIT; an ungraceful termination can leave only a private
+# `/tmp` copy, never a gate-acceptable artifact in the production tree.
 #
 # WHY THIS SCRIPT EXISTS (the Goodhart problem, mirroring
 # `scripts/deny-selftest.sh`'s own rationale): `security-gate.sh` always
@@ -55,6 +52,13 @@
 # so nothing here could be proven either way).
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+isolation_marker="$ROOT_DIR/state/.ll-selftest-isolated-root"
+if [ "${LL_SELFTEST_ISOLATED_ROOT:-}" != "$ROOT_DIR" ] \
+  || [ ! -f "$isolation_marker" ] \
+  || [ -L "$isolation_marker" ] \
+  || [ "$(cat "$isolation_marker" 2>/dev/null)" != "$ROOT_DIR" ]; then
+  exec "$ROOT_DIR/scripts/selftest-isolated-copy.sh" "scripts/security-gate-selftest.sh" "$@"
+fi
 cd "$ROOT_DIR" || exit 2
 # shellcheck source=./gate-common.sh
 source "$ROOT_DIR/scripts/gate-common.sh"
@@ -133,7 +137,7 @@ mint_receipt() {
   if [ -z "$gate7_receipt" ]; then
     return 1
   fi
-  receipt_id="$(basename "$out_file" .json)"
+  receipt_id="${SELFTEST_RECEIPT_ID:-GATE-LL-9-9999}"
   reviewed_tree_sha256="$(python3 "$ROOT_DIR/scripts/security_tree_digest.py" "$ROOT_DIR" 2>/dev/null)"
   if [ -z "$reviewed_tree_sha256" ]; then
     return 1
@@ -146,7 +150,7 @@ mint_receipt() {
     --id "$receipt_id" \
     --ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --actor "security-gate-selftest.sh (adversarial fixture, never a real judgment)" \
-    --action selftest --permission-class read --verdict "$verdict" \
+    --action "${SELFTEST_RECEIPT_ACTION:-GATE-LL-9:security-seal}" --permission-class read --verdict "$verdict" \
     --gate GATE-LL-9 --phase P8 \
     --hash-method "sha256(hex) of json.dumps(this object minus hash_self, indent=2, insertion-order, ensure_ascii=False, no trailing newline); hash_prev = predecessor hash_self (GATE-LL-7) — selftest fixture" \
     --hash-prev-from "$gate7_receipt" \
@@ -578,6 +582,68 @@ VERDICT: PASS / 95 / SEAL-OK"
   fi
 }
 
+# A fixture explicitly labelled as a self-test must never authorize release,
+# even when every digest, verdict, provenance, and lineage field is coherent.
+chk_selftest_action_is_never_release_evidence() {
+  clear_selftest_fixtures
+  local artifact="$SHO_STATE_DIR/sho-p8-selftest-action.md"
+  write_artifact "$artifact" "SHO SELFTEST FIXTURE — action must be refused.
+
+VERDICT: PASS / 95 / SEAL-OK"
+  local sha256 receipt out rc
+  sha256="$(sha256sum "$artifact" | awk '{print $1}')"
+  mkdir -p "$GATE9_DIR"
+  receipt="$GATE9_DIR/GATE-LL-9-selftest-action.json"
+  if ! SELFTEST_RECEIPT_ACTION=selftest mint_receipt "$receipt" pass \
+    --evidence "critical_high_count=critical=0, high=0" \
+    --evidence "live_cross_family_sho=cross-family" \
+    --evidence "live_cross_family_sho_detail=selftest headless judge" \
+    --evidence "live_cross_family_sho_source=sho-p8-selftest-action.md" \
+    --evidence "live_cross_family_sho_sha256=$sha256"; then
+    report "selftest_action_is_never_release_evidence" 2 "mint_receipt failed"
+    return
+  fi
+  out="$(run_security_gate)"
+  rc=$?
+  if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -qF "self-test receipts are never release evidence"; then
+    report "selftest_action_is_never_release_evidence" 0 \
+      "exit=$rc — an otherwise valid action=selftest receipt was explicitly refused"
+  else
+    report "selftest_action_is_never_release_evidence" 1 \
+      "expected an action-specific refusal, got exit=$rc: $out"
+  fi
+}
+
+chk_selftest_id_is_never_release_evidence() {
+  clear_selftest_fixtures
+  local artifact="$SHO_STATE_DIR/sho-p8-selftest-id.md"
+  write_artifact "$artifact" "SHO SELFTEST FIXTURE — id must be refused.
+
+VERDICT: PASS / 95 / SEAL-OK"
+  local sha256 receipt out rc
+  sha256="$(sha256sum "$artifact" | awk '{print $1}')"
+  mkdir -p "$GATE9_DIR"
+  receipt="$GATE9_DIR/GATE-LL-9-selftest-id.json"
+  if ! SELFTEST_RECEIPT_ID=GATE-LL-9-selftest-id mint_receipt "$receipt" pass \
+    --evidence "critical_high_count=critical=0, high=0" \
+    --evidence "live_cross_family_sho=cross-family" \
+    --evidence "live_cross_family_sho_detail=selftest headless judge" \
+    --evidence "live_cross_family_sho_source=sho-p8-selftest-id.md" \
+    --evidence "live_cross_family_sho_sha256=$sha256"; then
+    report "selftest_id_is_never_release_evidence" 2 "mint_receipt failed"
+    return
+  fi
+  out="$(run_security_gate)"
+  rc=$?
+  if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -qF "not the production GATE-LL-9-NNNN shape"; then
+    report "selftest_id_is_never_release_evidence" 0 \
+      "exit=$rc — an otherwise valid selftest-shaped id was explicitly refused"
+  else
+    report "selftest_id_is_never_release_evidence" 1 \
+      "expected an id-specific refusal, got exit=$rc: $out"
+  fi
+}
+
 # ── check 10: hash mismatch (TOCTOU-style tamper) is still refused ───────
 chk_hash_mismatch_is_refused() {
   clear_selftest_fixtures
@@ -984,6 +1050,8 @@ chk_real_fail_verdict_cannot_be_laundered_to_pass
 chk_same_family_disclosure_is_honest_degraded_never_pass
 chk_symlink_source_is_refused
 chk_fully_legitimate_receipt_reaches_real_pass
+chk_selftest_action_is_never_release_evidence
+chk_selftest_id_is_never_release_evidence
 chk_hash_mismatch_is_refused
 chk_duplicate_evidence_entry_both_families_is_refused
 chk_symlinked_state_loomlattice_ancestor_is_refused
@@ -1071,7 +1139,7 @@ chk_no_raw_receipt_values_in_log_sinks() {
   # and WITHOUT the `_log`-suffixed pre-sanitized variant is an offender.
   offenders="$(printf '%s\n' "$code" |
     grep -E 'll_log ' |
-    grep -E '\$(provenance_value|provenance_detail|claimed_sha256_norm|verdict_artifact|verdict_line)([^_a-zA-Z]|$)' |
+    grep -E '\$(provenance_value|provenance_detail|claimed_sha256_norm|verdict_artifact|verdict_line|receipt_action|receipt_id)([^_a-zA-Z]|$)' |
     grep -v 'll_sanitize_for_log')"
 
   if [ -n "$offenders" ]; then

@@ -2,7 +2,8 @@
 
 Date: 2026-07-10
 
-Status: implemented and verified in the working tree; not deployed, restarted, pushed, or sealed.
+Status: implemented, deployed, restarted, and live-verified. Release authorization is determined
+by the live GATE-LL-9 receipt and `scripts/security-gate.sh`, not this narrative status line.
 
 ## Scope and trust model
 
@@ -30,7 +31,10 @@ anchors. Remote or multi-user transport is not enabled by this pass.
 | Durable memory | Writers serialize with an exclusive sibling lock, compare the on-disk tip before admission, refuse stale-handle lost updates, and roll back in-memory state after failed persistence. Graph audit detects body drift, duplicate IDs, missing notes, orphan notes, and broken bidirectional links. |
 | Justfiles/runbooks | Static proof refuses unresolved `{{...}}` interpolation, write redirection hidden behind control clauses, and curl file-output flags. Armed runbook traversal remains test-only; production halts for external authorization. |
 | Observability | Hub publication returns the exact frame inserted, avoiding a concurrent re-read race. Privacy filtering rejects secrets, long digests, and embedded paths under standard filesystem roots. Runtime logs and PID files are owner-only and atomically published. |
-| Security gate | The GATE-LL-9 receipt must contain exactly one lowercase SHA-256 digest of the reviewed source tree. The digest traversal is no-follow, regular-only, byte/file/entry/depth bounded, and detects file or directory mutation while hashing. Receipt artifacts are excluded to avoid self-reference; the independently hashed judge artifact remains separately verified. |
+| Reasoning Memory HTTP | Host systemd exposes only `127.0.0.1:8130`; backend `18130` exists only inside a private service network namespace. A bounded allowlist gateway rejects browser origins, cross-site fetches, DNS-rebinding hosts, backend wildcard CORS, stalled client bodies, response-header injection, and backend responses that exceed one total deadline. |
+| Runtime secrets | HMAC, Telegram, and Anthropic values were removed from the supervisor TOML and persisted as no-follow, owner-only secret files. Named launchers validate absolute owner-only executable targets before reading only each service's required values at exec time; target binaries are mode `0700`. |
+| Service compartment | Reasoning Memory was removed from the broad habitat supervisor. Its dedicated service has an empty home view with three explicit bind paths, a private network, no capabilities, no-new-privileges, a seccomp allowlist, an owner-only backend executable, and systemd exposure score `1.4 OK`. |
+| Security gate | The GATE-LL-9 receipt must use a production `GATE-LL-9-NNNN` id, contain exactly one lowercase SHA-256 digest of the reviewed source tree, and use action `GATE-LL-9:security-seal`; self-test ids/actions are refused. The digest traversal is no-follow, regular-only, byte/file/entry/depth bounded, and detects file or directory mutation while hashing. Receipt artifacts are excluded to avoid self-reference; the independently hashed judge artifact remains separately verified. Receipt-writing self-tests run only inside mode-0700 disposable repository copies. |
 | Supply chain | `cargo-deny` evaluates the shipped Linux/WASI graph, denies unknown registries/git sources and wildcard registry dependencies, and passes advisories, bans, licenses, and sources. Frozen Zellij maintenance exceptions remain documented. |
 
 ## Defensive limits
@@ -61,25 +65,47 @@ Executed against the final hardened working tree unless noted:
 | Aggregate `gate-stack` | DEGRADED: every executable check passed; only the pre-existing `schemas/*autolock*` P0 artifact is pending |
 | `python3 scripts/security_tree_digest_test.py -v` | PASS: 9/9 adversarial tests |
 | `python3 scripts/security_tree_digest.py .` | PASS on the real tree |
-| `scripts/security-gate-selftest.sh` in an isolated pre-GATE-LL-9 chain copy | PASS: 26/26, zero failed or blocked |
+| `scripts/security-gate-selftest.sh` through its isolation runner | PASS: 28/28, including explicit self-test id/action refusal |
+| `scripts/sho-verdict-import-selftest.sh` through its isolation runner | PASS: 7/7, zero failed or blocked |
+| `scripts/seal-hermetic-selftest.sh` through its isolation runner | PASS: 9/9, zero failed or blocked |
 | Focused `ll-memory` suite | PASS: 307/307 |
 | Focused legacy daemon snapshot suite | PASS: 22/22 |
 | Focused daemon lifecycle suite | PASS: 50 passed, 1 ignored |
 | Focused router suite | PASS: 560+ tests |
 | Focused STRIDE integration suite | PASS: 32/32 |
+| Runtime hardening Python suite | PASS: 40/40 with `ResourceWarning` promoted to error |
+| Focused `ll-daemon` socket suite | PASS: 67/67; zero test directories before and after |
+| Live Reasoning Memory policy probes | PASS: loopback health 200; cross-origin 403; rebinding Host 421; no CORS header |
+| Live network isolation | PASS: host shows only `127.0.0.1:8130`; host/LAN `18130` and LAN `8130` refuse connections |
+| Live filesystem isolation | PASS: service cannot see habitat secrets or workspace; only backend binary and memory state are visible |
+| Live supervisor census | PASS: 19 configured services running/healthy; 4 stopped services are explicitly `auto_start=false`; 0 failed |
 
-The in-place security-gate self-test intentionally blocks receipt-mint fixtures when a real
-GATE-LL-9 receipt exists. The full 26-check run was therefore executed in an isolated `/tmp` copy
-containing the valid receipt lineage only through GATE-LL-7. No live receipt was moved or replaced.
+`scripts/selftest-isolated-copy.sh` makes an owner-private repository copy, restores mode `0700`
+after `rsync`, excludes release-phase
+receipts and state artifacts, retains the valid lineage through GATE-LL-7, and re-execs each
+receipt/state-mutating self-test there. An ungraceful termination can therefore leave only a
+private `/tmp` copy. No production receipt or verdict artifact is created, moved, or replaced.
 
-## Receipt and release state
+## Runtime remediation deployment
 
-`GATE-LL-9-0001-pass.json` predates source-tree binding. The current gate correctly returns
-`SealRefused` with `tree_digest_status=missing`; its remaining verdict, artifact hash, cross-family
-classification, and fable-chain checks still pass. This is the required state after changing a
-previously reviewed tree, not a regression to work around.
+The July 10 live review found Reasoning Memory bound to `0.0.0.0:8130`, inline supervisor secrets,
+insufficient service compartmentalization, two deleted test binaries still running, and 7,180
+stale socket-test directories. The deployed remediation is operated through
+[`runbooks/reasoning-memory-hardening.md`](runbooks/reasoning-memory-hardening.md).
 
-Before deployment or a new seal:
+The two stale July 6 test processes exited on `SIGTERM`; all six associated Unix listeners closed.
+The cleanup removed only UID-1000 real directories matching the exact
+`ll-daemon-socket-test-*` basename. `TestDir` wraps a randomized, atomically created
+`tempfile::TempDir`, and the 67-test regression suite left the post-test count at zero.
+
+## Receipt and release workflow
+
+Historical receipt `GATE-LL-9-0001-pass.json` predates source-tree binding and cannot authorize a
+changed tree. A current successor is valid only when `scripts/security-gate.sh --json` reports
+`tree_digest_status=match`, independently verifies its verdict artifact, pins its `hash_prev` to
+the real GATE-LL-7 tip, and exits zero. This live gate result is authoritative.
+
+For every changed tree:
 
 1. Freeze the intended source tree and compute `scripts/security_tree_digest.py`.
 2. Obtain a fresh independent cross-family security review of that exact digest.
@@ -97,6 +123,7 @@ finding is open. The material remaining items are:
 - a breaking memory-chain format migration is required to include authority/confidence/TTL metadata
   in each capsule hash;
 - same-owner processes share the UDS trust boundary;
+- native same-host processes share the loopback Reasoning Memory client boundary;
 - local receipt hashes are integrity links, not signatures rooted outside the repository;
 - two historical test-isolation races remain low-severity harness debt;
 - frozen Zellij dependencies retain documented unmaintained transitive crates and duplicate versions;

@@ -1,0 +1,74 @@
+{
+  "schema": "fable.receipt.v1",
+  "id": "GATE-LL-9-0002",
+  "ts": "2026-07-10T16:02:24Z",
+  "actor": "Codex (OpenAI), minting only from the independent Anthropic Opus verdict artifact",
+  "action": "GATE-LL-9:security-seal",
+  "permission_class": "read",
+  "verdict": "pass",
+  "gate": "GATE-LL-9",
+  "phase": "P8",
+  "hash_method": "sha256(hex) of json.dumps(this object minus hash_self, indent=2, insertion-order, ensure_ascii=False, no trailing newline); hash_prev = predecessor hash_self (GATE-LL-7)",
+  "evidence": [
+    {
+      "kind": "critical_high_count",
+      "value": "critical=0, high=0"
+    },
+    {
+      "kind": "reviewed_tree_sha256",
+      "value": "3fc3179f038f415e109ddd93e0994d20b5395e27d40e09ce4bf5df090e757fd7"
+    },
+    {
+      "kind": "live_cross_family_sho",
+      "value": "cross-family"
+    },
+    {
+      "kind": "live_cross_family_sho_detail",
+      "value": "Anthropic Claude Opus independent read-only review; 480-second decision bound; exact digest verified; PASS/91/SEAL-OK"
+    },
+    {
+      "kind": "live_cross_family_sho_source",
+      "value": "sho-p8-r10-verdict-claude.md"
+    },
+    {
+      "kind": "live_cross_family_sho_sha256",
+      "value": "ff0b4467e7c5deedbfcb38f034b218cf24bc90a5816f67361dbfd753f97ad37c"
+    },
+    {
+      "kind": "verdict_line",
+      "value": "VERDICT: PASS / 91 / SEAL-OK"
+    },
+    {
+      "kind": "runtime_isolation",
+      "value": "loopback socket gateway; private backend network; no-new-privileges; empty capabilities; seccomp; protected home and filesystem"
+    },
+    {
+      "kind": "runtime_secrets",
+      "value": "inline credentials absent; no-follow owner-only files; validated owner-only executable targets"
+    },
+    {
+      "kind": "verification",
+      "value": "gate-stack exit 0; Python 40/40; gate selftest 28/28; import 7/7; seal 9/9; socket 67/67; digest 9/9"
+    }
+  ],
+  "links": [
+    {
+      "kind": "verdict_artifact",
+      "value": "state/loomlattice/sho-p8-r10-verdict-claude.md"
+    },
+    {
+      "kind": "risk_register",
+      "value": "docs/risk-register.md"
+    },
+    {
+      "kind": "runbook",
+      "value": "docs/runbooks/reasoning-memory-hardening.md"
+    },
+    {
+      "kind": "predecessor",
+      "value": "gates/receipts/gate-ll-7/GATE-LL-7-0001-pass.json"
+    }
+  ],
+  "hash_prev": "c42a598b46ce54cfeb1eec22aa8b18de5a774f7dbc70cd4411b928fc2a6e289c",
+  "hash_self": "536fae4f9c63b0036afbf79eb9a5119003a587312d07856cd76c944bc77d69a3"
+}

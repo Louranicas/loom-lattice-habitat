@@ -8,22 +8,23 @@
 # either — see `scripts/seal.sh`'s own header for exactly what "hermetic"
 # now mechanically guarantees).
 #
-# SAFETY-CLASS: observe+build — makes its OWN working-tree copy (the exact
+# SAFETY-CLASS: observe+build — re-execs from a disposable repository copy,
+# then makes its OWN nested working-tree copy (the exact
 # `rsync -a --exclude=/target --exclude=/.git` command `scripts/seal.sh`
 # step (a) uses) into a private `mktemp -d` scratch dir, mutates ONLY
-# selftest-prefixed fixtures under the SOURCE repo's own
+# selftest-prefixed fixtures under the DISPOSABLE source copy's own
 # `gates/receipts/gate-ll-9/` + `state/loomlattice/` (removed on EXIT by
 # exact name, mirroring `scripts/security-gate-selftest.sh`'s own
 # discipline — never a blanket `rm -rf` of either directory), removes its
-# own copy on EXIT, and (checks 3/4, r3) additionally uses its own
+# own copies on EXIT, and (checks 3/4, r3) additionally uses its own
 # throwaway `mktemp -d` copies/dirs OUTSIDE the shared `copy_dir` (tracked
 # in `MUTATION_COPY_DIRS`, `rm -rf` on EXIT) to inject a symlink WITHOUT
-# ever risking the real `gates/receipts/` tree's real P0-P7 seal receipts —
-# the ONE exception (check 3) is a REAL, end-to-end `scripts/seal.sh` run
-# against a briefly-symlinked REAL `state/loomlattice/`, safe only because
-# that directory is confirmed empty and non-symlinked first, and is always
-# restored byte-for-byte (both immediately after the check's own assertion
-# AND, as a fail-safe, unconditionally by the shared `cleanup` trap). Still
+# ever risking the production `gates/receipts/` tree's P0-P7 seal receipts.
+# Check 3 is an end-to-end `scripts/seal.sh` run against a briefly-symlinked
+# `state/loomlattice/` inside the disposable source copy, safe because
+# that directory is confirmed empty and non-symlinked first and is restored
+# byte-for-byte. An ungraceful termination can leave only private `/tmp`
+# copies. Still
 # targets the EXACT leaks Finding 2/3 name, not a full, slow end-to-end
 # `scripts/seal.sh` run through all 14 hermetic gates for every check.
 #
@@ -52,7 +53,7 @@
 # shared `ll_find_symlinks_under` scan (`scripts/gate-common.sh`)
 # `scripts/seal.sh` step (a.1) calls detects a symlinked `gates/receipts`
 # subtree planted into a throwaway copy; (5) that same scan does NOT flag
-# the real, clean copy — the mechanism is not merely broken-closed.
+# the clean disposable copy — the mechanism is not merely broken-closed.
 #
 # Exit codes (matches this repo's established `*-selftest.sh` convention):
 # 0 = PASS; 1 = FAIL (a Finding 2/3 leak is still present); 2 = BLOCKED (a
@@ -60,6 +61,13 @@
 # GATE-LL-9 receipt this selftest must not disturb — was unavailable).
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+isolation_marker="$ROOT_DIR/state/.ll-selftest-isolated-root"
+if [ "${LL_SELFTEST_ISOLATED_ROOT:-}" != "$ROOT_DIR" ] \
+  || [ ! -f "$isolation_marker" ] \
+  || [ -L "$isolation_marker" ] \
+  || [ "$(cat "$isolation_marker" 2>/dev/null)" != "$ROOT_DIR" ]; then
+  exec "$ROOT_DIR/scripts/selftest-isolated-copy.sh" "scripts/seal-hermetic-selftest.sh" "$@"
+fi
 cd "$ROOT_DIR" || exit 2
 # shellcheck source=./gate-common.sh
 source "$ROOT_DIR/scripts/gate-common.sh"
@@ -90,8 +98,8 @@ SELFTEST_FIXTURES=()
 # above, so they can never disturb checks 1/2's own assumptions about it),
 # always `rm -rf` on EXIT.
 MUTATION_COPY_DIRS=()
-# P8 remediation r3 (Finding 4 item (b)): tracks whether the REAL
-# `state/loomlattice/` directory has been temporarily swapped for a symlink
+# P8 remediation r3 (Finding 4 item (b)): tracks whether the disposable
+# source copy's `state/loomlattice/` has been temporarily swapped for a symlink
 # by one specific new check below (which only ever does this to a
 # directory it has first confirmed is real, empty, and non-symlinked), and
 # where the original (empty) directory was moved to, so `cleanup` below can
@@ -208,18 +216,23 @@ chk_security_gate_delegated_to_copy_is_immune_to_source_mutation() {
   # off the REAL GATE-LL-7 receipt — the exact shape the production gate's
   # (b.4) fable-verify + lineage-pin accepts, so the direct-against-source
   # positive control below genuinely flips to PASS.
-  local gate7_receipt
+  local gate7_receipt reviewed_tree_sha256
   gate7_receipt="$(find "$ROOT_DIR/gates/receipts/gate-ll-7" -maxdepth 1 -name '*-pass.json' 2>/dev/null | sort | tail -1)"
   if [ -z "$gate7_receipt" ]; then
     report "security_gate_delegated_to_copy_is_immune_to_source_mutation" 2 "no GATE-LL-7 pass receipt found to chain the fixture off"
     return
   fi
+  reviewed_tree_sha256="$(python3 "$ROOT_DIR/scripts/security_tree_digest.py" "$ROOT_DIR" 2>/dev/null)"
+  if [ -z "$reviewed_tree_sha256" ]; then
+    report "security_gate_delegated_to_copy_is_immune_to_source_mutation" 2 "security tree digest could not be computed"
+    return
+  fi
   rm -f "$receipt"
   if ! python3 "$ROOT_DIR/scripts/fable_chain.py" mint \
-    --id "GATE-LL-9-selftest-hermetic-mutation" \
+    --id "GATE-LL-9-9998" \
     --ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --actor "seal-hermetic-selftest.sh (adversarial fixture, never a real judgment)" \
-    --action selftest --permission-class read --verdict pass \
+    --action "GATE-LL-9:security-seal" --permission-class read --verdict pass \
     --gate GATE-LL-9 --phase P8 \
     --hash-method "sha256(hex) of json.dumps(this object minus hash_self, indent=2, insertion-order, ensure_ascii=False, no trailing newline); hash_prev = predecessor hash_self (GATE-LL-7) — selftest fixture" \
     --hash-prev-from "$gate7_receipt" \
@@ -228,6 +241,7 @@ chk_security_gate_delegated_to_copy_is_immune_to_source_mutation() {
     --evidence "live_cross_family_sho_detail=selftest headless judge" \
     --evidence "live_cross_family_sho_source=sho-p8-selftest-hermetic-mutation.md" \
     --evidence "live_cross_family_sho_sha256=$sha256" \
+    --evidence "reviewed_tree_sha256=$reviewed_tree_sha256" \
     --out "$receipt" >/dev/null 2>&1; then
     report "security_gate_delegated_to_copy_is_immune_to_source_mutation" 2 "fable_chain.py mint failed"
     return
@@ -269,8 +283,8 @@ chk_security_gate_delegated_to_copy_is_immune_to_source_mutation() {
 #      and the exact shape confirmed live against this repo before this
 #      fix (the rsync'd copy silently preserved the symlink, still pointing
 #      outside; `security-gate.sh` delegated to that copy then reached a
-#      real PASS on a forged, outside artifact). Runs against the REAL
-#      `$ROOT_DIR/state/loomlattice/` — safe only because that directory is
+#      real PASS on a forged, outside artifact). Runs against the disposable
+#      `$ROOT_DIR/state/loomlattice/` — safe because that directory is
 #      required to be a real, EMPTY, non-symlink directory before this
 #      check ever swaps it (checked below, BLOCKED rather than assumed),
 #      and is restored byte-for-byte immediately after this check's own
@@ -329,7 +343,7 @@ chk_seal_refuses_when_source_state_loomlattice_is_a_symlinked_subtree() {
 
 # ── check 4 (P8 remediation r3, Finding 4 item (a)): a symlinked
 #      `gates/receipts` subtree PLANTED INTO A THROWAWAY COPY (never the
-#      real repo's own `gates/receipts/`, which holds every real P0-P7 seal
+#      disposable source copy's `gates/receipts/`, which mirrors the P0-P7 seal
 #      receipt — swapping that live directory the way check 3 safely swaps
 #      the EMPTY `state/loomlattice/` would risk far more for no additional
 #      proof) is detected by `ll_find_symlinks_under`
@@ -376,7 +390,7 @@ chk_clean_copy_has_no_load_bearing_symlinks() {
   hits="$(ll_find_symlinks_under "$copy_dir")"
   if [ -z "$hits" ]; then
     report "clean_copy_has_no_load_bearing_symlinks" 0 \
-      "no symlink found anywhere in the real, clean rsync'd copy — scripts/seal.sh's own step (a.1) would pass this same copy through to step (b)"
+      "no symlink found anywhere in the clean disposable rsync copy — scripts/seal.sh's own step (a.1) would pass this same copy through to step (b)"
   else
     report "clean_copy_has_no_load_bearing_symlinks" 1 "expected no hits in the clean copy, got: '$hits'"
   fi
@@ -448,7 +462,7 @@ chk_hermetic_copy_symlinked_dot_cargo_is_detected() {
   fi
 }
 
-# NOTE ON ORDER: check 3 below swaps the REAL `state/loomlattice/` for a
+# NOTE ON ORDER: check 3 below swaps the disposable `state/loomlattice/` for a
 # symlink and requires it EMPTY first — it MUST run before check 2, which
 # leaves its own fixture inside `state/loomlattice/` until this script's
 # EXIT trap (by design: check 2 is testing that a source mutation PERSISTS

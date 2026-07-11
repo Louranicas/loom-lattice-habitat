@@ -22,13 +22,13 @@ files you don't own); Medium/Low -> append to docs/risk-register.md."
 The end-to-end hardening pass is recorded in
 [`security-hardening-2026-07-10.md`](security-hardening-2026-07-10.md). The live STRIDE and
 secrets scanners report zero findings, and the workspace compiles, passes strict Clippy, and
-passes its full test suite. The existing `GATE-LL-9-0001` receipt is nevertheless **stale by
-construction**: it predates the new `reviewed_tree_sha256` evidence requirement and therefore
-cannot authorize this changed tree. `scripts/security-gate.sh --json` now refuses it with
-`tree_digest_status=missing`; a new independent review and receipt mint are required.
+passes its full test suite. Historical receipt `GATE-LL-9-0001` is **stale by construction**: it
+predates the `reviewed_tree_sha256` evidence requirement and cannot authorize a changed tree. Only
+a successor whose reviewed digest and independently hashed cross-family verdict pass the live
+`scripts/security-gate.sh --json` checks can authorize the current tree.
 
 No Critical or High residual is open. Current accepted/deferred residuals are RISK-002,
-RISK-003, and RISK-005 through RISK-008 below. Closed historical findings are retained for audit
+RISK-003, and RISK-005 through RISK-009 below. Closed historical findings are retained for audit
 provenance under `HIST-*` identifiers so they cannot be confused with the open register.
 
 As of this writing, **zero STRIDE/secrets findings exist** on the real tree (the sole prior Medium
@@ -38,6 +38,64 @@ rule (Critical/High = 0) is satisfied with room to spare. See `real_tree_stride_
 in `crates/ll-gate/tests/stride.rs` for the live, regression-pinned proof. The Socket-surface entry
 below is now CLOSED; the remaining entries are pre-existing Low residuals carried forward from earlier
 phases (outside this gate's five named surfaces).
+
+## Live runtime findings closed on 2026-07-10
+
+### HIST-004 -- Reasoning Memory remotely exposed without authentication (HIGH, CLOSED)
+
+The binary service was reachable at `0.0.0.0:8130`; unauthenticated memory reads returned data and
+the backend emitted `Access-Control-Allow-Origin: *`. The deployment now has a host-namespace
+systemd socket bound only to `127.0.0.1:8130`. The policy gateway and managed backend share a
+private network namespace, so backend port `18130` does not exist in the host namespace. Live
+negative probes refused the host LAN address on both ports and refused host loopback on `18130`.
+The gateway strips CORS and rejects every `Origin`, cross-site fetch metadata, and non-local Host
+value before proxying. Native same-host client trust remains explicitly tracked as RISK-009.
+
+### HIST-005 -- Inline secrets and broad Reasoning Memory authority (MEDIUM, CLOSED)
+
+The active supervisor TOML held long-lived HMAC, bot, and API values inline. They now reside in
+no-follow owner-only files under `~/.config/habitat`; named launchers load only the values required
+by ORAC and Telegram immediately before exec. Reasoning Memory no longer runs under the umbrella
+supervisor. Its dedicated systemd service has no-new-privileges, no capabilities, a private
+network, seccomp syscall allowlisting, strict system protection, and an empty home view containing
+only the gateway, backend, and memory state. Live namespace inspection confirmed that the habitat
+HMAC secret and workspace are not visible. The backend executable is owner-only mode `0700`, and
+the gateway refuses a group/other-writable replacement. Systemd reports exposure level `1.4 OK`.
+
+### HIST-006 -- Deleted socket-test processes and `/tmp` residue (LOW, CLOSED)
+
+Two July 6 `ll_daemon` test processes running a deleted binary retained six owner-only test
+listeners, and 7,180 owner-owned socket-test directories remained under `/tmp`. Both exact PIDs
+exited on `SIGTERM`, their listeners disappeared, and exact-name/owner/type constrained cleanup
+reduced the directory count to zero. The test helper now uses `tempfile::TempDir` for atomically
+created, randomized, owner-private directories and RAII cleanup; all 67 socket tests pass and leave
+the count at zero.
+
+### HIST-007 -- Self-test receipts shared the production release tree (HIGH, CLOSED)
+
+Three security self-tests previously wrote chain-valid fixture receipts into the repository's real
+`gates/receipts/gate-ll-9` directory and relied on an `EXIT` trap for removal. A kill, OOM event,
+or host crash could leave a fixture behind; the production gate also did not distinguish an
+`action=selftest` receipt from release evidence. Every receipt/state-mutating self-test now
+re-execs through `scripts/selftest-isolated-copy.sh`, which copies the required source and receipt
+lineage into a disposable root, restores that root to mode `0700` after `rsync`, and only then
+executes copied code. The production gate also requires the numeric `GATE-LL-9-NNNN` id shape and
+action `GATE-LL-9:security-seal`. The 28-check gate,
+7-check verdict-import, and 9-check seal-hermetic suites pass; post-run inspection confirmed that
+no fixture appeared in production state or receipts.
+
+### HIST-008 -- Runtime migration and gateway boundedness gaps (MEDIUM/LOW, CLOSED)
+
+The hardening installer could copy a secret from a TOML inline table without removing the original
+assignment, and it replaced existing service arguments. It now refuses an unremovable parsed
+secret, verifies that no sensitive key survives, preserves validated target arguments, checks the
+full secure-launcher prefix, and runs all deployment postconditions before reporting success.
+Secret-loading launchers validate an absolute, owner-controlled, owner-executable target before
+reading a secret; deployment tightens both target binaries to mode `0700`. Hash-only deployment
+manifests are explicitly audit records, not mislabeled backups. The gateway now bounds stalled
+client bodies, enforces one total backend-response deadline, refuses unsafe request Content-Type
+values, and maps unsafe backend Content-Type values to `application/octet-stream`. Regression
+coverage is included in the 40-test Python suite.
 
 ## Earlier phase entries
 
@@ -275,3 +333,14 @@ unmaintained (not vulnerability) advisories: `async-std`, `atty`, and `proc-macr
 accepted in `deny.toml` because moving them requires moving the patched Zellij substrate. Re-triage
 immediately if any advisory is upgraded to a vulnerability, a supported target changes, or the
 Zellij pin is legitimately replaced.
+
+## RISK-009 -- loopback Reasoning Memory client trust boundary (LOW, ACCEPTED)
+
+The hardened gateway removes remote and browser-origin access, but its TCP listener authenticates
+the host boundary rather than an individual native process. A process able to connect to the
+host's `127.0.0.1:8130` can use the allowlisted read and write API. This is accepted for the current
+single-owner host architecture and mirrors the owner-account trust decision in RISK-006. Before a
+multi-user deployment, container port forwarding, or remote transport is permitted, replace the
+TCP client boundary with an owner-only Unix socket and `SO_PEERCRED`, or introduce a managed client
+credential with rotation and update every caller. Loopback binding alone must not be presented as
+per-process authentication.

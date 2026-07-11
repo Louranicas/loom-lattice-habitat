@@ -86,6 +86,9 @@ ll-agent = { path = "../ll-agent" }
 # anchor, never removed). Same minimal, no-fork/no-regex feature pin this
 # workspace already establishes in `ll-loom`/`ll-agent`/`ll-comms`.
 proptest = { version = "1.11.0", default-features = false, features = ["std"] }
+# Socket tests need atomic, randomized owner-private directories under the
+# shared temp root; `TempDir` also supplies the cleanup guard on every exit.
+tempfile = "3.27.0"
 
 [[bin]]
 name = "lattice-daemon"

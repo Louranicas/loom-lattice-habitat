@@ -6,12 +6,12 @@
 # destination ANCESTRY symlink bypass a live cross-family judge caught in
 # r4's own tree — see `state/loomlattice/sho-p8-reverdict3.md`).
 #
-# SAFETY-CLASS: observe+build — every fixture this script creates lives
-# under a private `mktemp -d` sandbox OUTSIDE this repo (source artifacts)
-# plus this repo's own `state/loomlattice/`, using ONLY the
+# SAFETY-CLASS: observe+build — re-execs from a disposable repository copy.
+# Every fixture then lives in a private `mktemp -d` sandbox or that copy's
+# own `state/loomlattice/`, using ONLY the
 # `sho-selftest-import-*.md` basename family (never a real, non-selftest
 # artifact) — removed on EXIT by exact name, never a blanket empty of
-# `state/loomlattice/`. Never touches `gates/receipts/`, never invokes
+# `state/loomlattice/`. Never touches the production `gates/receipts/`, never invokes
 # `lattice receipt seal` — this selftest proves the IMPORT mechanism only.
 # The r5 Finding-A3 check below additionally runs a byte-identical COPY of
 # `scripts/{gate-common,sho-verdict-import}.sh` inside its own private
@@ -24,7 +24,7 @@
 #
 # WHAT THIS PROVES END-TO-END (Finding 3's own remediation requirement:
 # "prove it end-to-end with a synthetic-but-clearly-labelled fixture in a
-# sandbox, never in the real gates/receipts/"):
+# sandbox, never in the production gates/receipts/"):
 #   1. importing a synthetic "workspace-style" source artifact lands it
 #      inside THIS repo's `state/loomlattice/` at the expected path.
 #   2. the printed sha256 matches the imported content.
@@ -47,6 +47,13 @@
 # selftest must not disturb — was unavailable).
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+isolation_marker="$ROOT_DIR/state/.ll-selftest-isolated-root"
+if [ "${LL_SELFTEST_ISOLATED_ROOT:-}" != "$ROOT_DIR" ] \
+  || [ ! -f "$isolation_marker" ] \
+  || [ -L "$isolation_marker" ] \
+  || [ "$(cat "$isolation_marker" 2>/dev/null)" != "$ROOT_DIR" ]; then
+  exec "$ROOT_DIR/scripts/selftest-isolated-copy.sh" "scripts/sho-verdict-import-selftest.sh" "$@"
+fi
 cd "$ROOT_DIR" || exit 2
 # shellcheck source=./gate-common.sh
 source "$ROOT_DIR/scripts/gate-common.sh"
@@ -175,18 +182,23 @@ chk_imported_artifact_reaches_real_gate_pass() {
   # Minted via the ONE fable gate-lineage writer (S1009370 Path C), chained
   # off the REAL GATE-LL-7 receipt — the exact shape the production gate's
   # (b.4) fable-verify + lineage-pin accepts.
-  local gate7_receipt
+  local gate7_receipt reviewed_tree_sha256
   gate7_receipt="$(find "$ROOT_DIR/gates/receipts/gate-ll-7" -maxdepth 1 -name '*-pass.json' 2>/dev/null | sort | tail -1)"
   if [ -z "$gate7_receipt" ]; then
     report "imported_artifact_reaches_real_gate_pass" 2 "no GATE-LL-7 pass receipt found to chain the fixture off"
     return
   fi
+  reviewed_tree_sha256="$(python3 "$ROOT_DIR/scripts/security_tree_digest.py" "$ROOT_DIR" 2>/dev/null)"
+  if [ -z "$reviewed_tree_sha256" ]; then
+    report "imported_artifact_reaches_real_gate_pass" 2 "security tree digest could not be computed"
+    return
+  fi
   rm -f "$receipt"
   if ! python3 "$ROOT_DIR/scripts/fable_chain.py" mint \
-    --id "GATE-LL-9-selftest-import-e2e" \
+    --id "GATE-LL-9-9997" \
     --ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --actor "sho-verdict-import-selftest.sh (adversarial fixture, never a real judgment)" \
-    --action selftest --permission-class read --verdict pass \
+    --action "GATE-LL-9:security-seal" --permission-class read --verdict pass \
     --gate GATE-LL-9 --phase P8 \
     --hash-method "sha256(hex) of json.dumps(this object minus hash_self, indent=2, insertion-order, ensure_ascii=False, no trailing newline); hash_prev = predecessor hash_self (GATE-LL-7) — selftest fixture" \
     --hash-prev-from "$gate7_receipt" \
@@ -195,6 +207,7 @@ chk_imported_artifact_reaches_real_gate_pass() {
     --evidence "live_cross_family_sho_detail=selftest headless judge" \
     --evidence "live_cross_family_sho_source=sho-p8-selftest-import-e2e.md" \
     --evidence "live_cross_family_sho_sha256=$sha256" \
+    --evidence "reviewed_tree_sha256=$reviewed_tree_sha256" \
     --out "$receipt" >/dev/null 2>&1; then
     report "imported_artifact_reaches_real_gate_pass" 2 "fable_chain.py mint failed"
     return
@@ -205,7 +218,7 @@ chk_imported_artifact_reaches_real_gate_pass() {
   gate_rc=$?
   if [ "$gate_rc" -eq 0 ] && printf '%s' "$out" | grep -qF "security-gate: PASS"; then
     report "imported_artifact_reaches_real_gate_pass" 0 \
-      "exit=0 — security-gate.sh's own containment/hash/verdict-line chain resolved the artifact sho-verdict-import.sh placed inside state/loomlattice/, end-to-end, without ever touching the real gates/receipts/ tree with anything but a *-selftest-* fixture"
+      "exit=0 — security-gate.sh's own containment/hash/verdict-line chain resolved the artifact inside the disposable copy, end-to-end, without touching production state or receipts"
   else
     report "imported_artifact_reaches_real_gate_pass" 1 \
       "expected exit=0 PASS after importing the artifact, got exit=$gate_rc: $out"

@@ -1,0 +1,12 @@
+[Unit]
+Description=LoomLattice Reasoning Memory loopback listener
+Documentation=file:%h/claude-code-workspace/loom-lattice-habitat/docs/runbooks/reasoning-memory-hardening.md
+
+[Socket]
+ListenStream=127.0.0.1:8130
+NoDelay=yes
+Service=reasoning-memory-gateway.service
+FileDescriptorName=reasoning-memory-gateway
+
+[Install]
+WantedBy=sockets.target

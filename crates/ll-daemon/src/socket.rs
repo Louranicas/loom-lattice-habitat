@@ -513,26 +513,40 @@ mod tests {
     };
     use ll_protocol::{Envelope, MessageId, ProtocolError, Response};
     use std::io::{BufRead, BufReader, Write};
+    use std::ops::Deref;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixStream;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::path::{Path, PathBuf};
     use std::thread;
 
-    static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+    #[derive(Debug)]
+    struct TestDir(tempfile::TempDir);
+
+    impl AsRef<Path> for TestDir {
+        fn as_ref(&self) -> &Path {
+            self.0.path()
+        }
+    }
+
+    impl Deref for TestDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Self::Target {
+            self.0.path()
+        }
+    }
 
     /// The `unique_test_dir` idiom (`ARCHITECTURE_CRATES.md` §6): every
     /// socket test gets its own directory so parallel `cargo test` runs
     /// never collide on the same socket path.
-    fn unique_test_dir() -> PathBuf {
-        let counter = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "ll-daemon-socket-test-{}-{}",
-            std::process::id(),
-            counter
-        ));
-        std::fs::create_dir_all(&dir).expect("create unique test dir");
-        dir
+    fn unique_test_dir() -> TestDir {
+        let prefix = format!("ll-daemon-socket-test-{}-", std::process::id());
+        TestDir(
+            tempfile::Builder::new()
+                .prefix(&prefix)
+                .tempdir()
+                .expect("create randomized socket test dir"),
+        )
     }
 
     fn echo_dispatch(envelope: Envelope) -> Response {
@@ -655,6 +669,21 @@ mod tests {
     #[test]
     fn socket_file_name_constant_is_lattice_sock() {
         assert_eq!(SOCKET_FILE_NAME, "lattice.sock");
+    }
+
+    #[test]
+    fn unique_test_dir_removes_its_tree_on_drop() {
+        let path = {
+            let dir = unique_test_dir();
+            let path = dir.to_path_buf();
+            std::fs::write(dir.join("fixture"), b"temporary").expect("write fixture");
+            assert!(path.exists());
+            path
+        };
+        assert!(
+            !path.exists(),
+            "test directory must be removed when its guard drops"
+        );
     }
 
     // ── clear_stale_socket ──────────────────────────────────────────────
@@ -885,7 +914,8 @@ mod tests {
 
     #[test]
     fn ensure_secure_parent_dir_is_idempotent() {
-        let dir = unique_test_dir().join("idempotent-check");
+        let base = unique_test_dir();
+        let dir = base.join("idempotent-check");
         ensure_secure_parent_dir(&dir).expect("first call creates+secures");
         ensure_secure_parent_dir(&dir).expect("second call is a no-op success");
         let mode = std::fs::metadata(&dir).expect("stat").permissions().mode();
