@@ -26,7 +26,8 @@ fn run_scan_cli(args: &[String]) -> ExitCode {
 
     match scan_paths(&roots) {
         Ok(report) => {
-            print!("{}", render_text(&report));
+            let rendered = render_text(&report);
+            print!("{rendered}");
             if report.is_clean() {
                 ExitCode::SUCCESS
             } else {
