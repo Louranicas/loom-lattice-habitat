@@ -188,7 +188,7 @@ plumbing and session-restore, plus the final seal assembler.
 | Dimension | Measure |
 | --- | --- |
 | Workspace packages | **19** (14 library crates · 3 ops crates · 2 WASM plugins) |
-| Tests | **8,105 passed / 0 failed** (8,085 host/all-target + 20 doctests) |
+| Tests | **8,105 enumerated / 0 final failures** (8,085 host/all-target entries, including ignored cases, + 20 doctests) |
 | Rust source | ~156,000 lines |
 | Unsafe code | **zero** — `#![forbid(unsafe_code)]` in every crate |
 | Lint wall | `clippy::all` + selected pedantic set, `-D warnings`; `unwrap`/`expect` denied outside tests |
