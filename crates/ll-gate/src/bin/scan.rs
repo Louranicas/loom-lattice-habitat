@@ -12,8 +12,12 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+/// Execute the scanner for already-decoded CLI arguments.
+///
+/// Keeping the operational entrypoint separate from the process adapter makes the binary
+/// callable surface independently visible to source-graph tooling (which globally deduplicates
+/// generic `main` labels) while preserving the exact command-line behavior.
+fn run_scan_cli(args: &[String]) -> ExitCode {
     let roots: Vec<PathBuf> = if args.is_empty() {
         vec![PathBuf::from(".")]
     } else {
@@ -34,4 +38,9 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    run_scan_cli(&args)
 }
