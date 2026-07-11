@@ -291,7 +291,10 @@ zero tolerance at every stage, and sealed by a **hermetic gate chain**: each
 predecessor, and `scripts/fable_chain.py` re-verifies the whole chain
 byte-exactly from disk. The chain, the per-gate status files, and the as-built
 design records (`DESIGN_P0.md` … `DESIGN_P8.md`) live in-repo, so the build's
-history is auditable without trusting anyone's summary of it.
+history is auditable without trusting anyone's summary of it. A
+machine-extracted symbol graph of the workspace's Rust source lives in
+[`docs/graph/`](docs/graph/README.md), with its coverage scope and known
+extractor limits documented alongside the generated artifacts.
 
 Independent adversarial review is part of the ritual, not an afterthought:
 every phase was judged by a reviewer from a *different model family* than the
