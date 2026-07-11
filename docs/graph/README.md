@@ -5,14 +5,17 @@ by the external `habitat-graph` extractor. The files here are generated
 outputs — do not hand-edit them; their counts and hashes are expected to
 reproduce against a fresh extraction of the committed tree.
 
-Rust source revision: `17570d548a45fb61a19e0f957028f66df139c10b`.
+Rust source revision: `17570d5c3c1f6f867cdd3e81e3a17143565067cc`.
 
 - `graph.json` — full node/edge/community data (node-link format)
 - `GRAPH_REPORT.md` — node/edge/community counts, top hubs, community sizes
 - `graph.html` — interactive viewer with the graph data embedded
 - `graph.svg` — static render
 
-Reproduce from the repository root with the same committed scan boundary:
+Reproduce from the repository root with the same committed scan boundary,
+using `habitat-graph` built at extractor repository commit
+`25d58443a2b913941cb2ed1fc4ecf169dad616ce` (reports `habitat-graph 0.0.0`
+and emits graph schema `habitat-graph.graph.v0`, recorded in `graph.json`):
 
 ```bash
 habitat-graph extract crates --out /tmp/loom-lattice-graph --svg
@@ -35,7 +38,8 @@ least one file-qualified operational node, including `ll-gate-scan`'s
 limits of the extractor remain:
 
 - Generic `fn main` labels are globally deduplicated (only 1 of the
-  workspace's 6 `fn main`s owns that label). Binary behavior is therefore
+  workspace's 7 `fn main`s — 6 binary targets plus the harness-free
+  `render_budget` bench — owns that label). Binary behavior is therefore
   represented through file-qualified, non-`main` operational helpers. The
   scanner CLI was refactored to provide such a seam; the graph contains
   `main → run_scan_cli → {scan_paths, render_text}`, although the shared
