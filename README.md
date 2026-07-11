@@ -19,7 +19,7 @@ permission-classed and every mutating action minting a hash-chain receipt.
 > implemented and individually gated; the full gate chain
 > (`GATE-LL-0 … GATE-LL-9 → GATE-LL-SEAL`) is minted and independently
 > re-verifiable from the receipts in `gates/receipts/`. **19 workspace
-> packages · 8,105 tests / 0 failures · ~156k lines of Rust ·
+> packages · 8,105 enumerated tests / 0 final failures · ~156k lines of Rust ·
 > `#![forbid(unsafe_code)]` everywhere · zero clippy warnings at pedantic.**
 > Toolchain pinned (Rust 1.95.0, edition 2021). MIT licensed.
 
