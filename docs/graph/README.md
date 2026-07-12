@@ -13,7 +13,7 @@ The revisions have distinct roles and must not be conflated:
 |---|---|---|
 | Scanned `crates/` source | `Louranicas/loom-lattice-habitat` | `17570d5c3c1f6f867cdd3e81e3a17143565067cc` |
 | Extractor and redaction policy | `Louranicas/habitat-graph` | `07e6e63f753de47de38c447018d3f0893148569a` |
-| Reproduction harness + generated artifacts | `Louranicas/loom-lattice-habitat` | `3bc843fda0ae7f9b9424ffcfb3861bacb8d83a64` |
+| Reproduction harness + generated artifacts | `Louranicas/loom-lattice-habitat` | `75bb016e241486700f046a5e6b9dc5266be225c5` |
 | Machine receipt | this directory | `reproduction-receipt.json` |
 
 The reproduction revision is later than the source revision, but its `crates/` tree is byte-identical
@@ -26,7 +26,7 @@ Start from clean clones or clean worktrees at the pinned revisions:
 
 ```bash
 git -C /path/to/loom-lattice-habitat checkout \
-  3bc843fda0ae7f9b9424ffcfb3861bacb8d83a64
+  75bb016e241486700f046a5e6b9dc5266be225c5
 git -C /path/to/habitat-graph checkout \
   07e6e63f753de47de38c447018d3f0893148569a
 
