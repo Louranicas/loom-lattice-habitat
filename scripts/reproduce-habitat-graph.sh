@@ -5,7 +5,7 @@
 # explicitly so a valid no-match from rg cannot terminate the run or be mistaken for success.
 
 SOURCE_SHA="17570d5c3c1f6f867cdd3e81e3a17143565067cc"
-EXTRACTOR_SHA="07e6e63f753de47de38c447018d3f0893148569a"
+EXTRACTOR_SHA="c559024ef636c09876e8913ec7319b00194a2884"
 EXPECTED_NODES=10636
 EXPECTED_EDGES=11606
 EXPECTED_COMMUNITIES=9484
@@ -174,7 +174,7 @@ for raw_label in "${raw_labels[@]}"; do
 done
 
 svg_redactions=$(rg -o -F '[REDACTED:api_key]' "$full_dir/docs/graph.svg" | wc -l)
-vault_redaction_files=$(/usr/bin/find "$full_dir/vault" -maxdepth 1 -type f -printf '%f\n' | rg -F '[REDACTED:api_key]' | wc -l)
+vault_redaction_files=$(/usr/bin/find "$full_dir/vault" -maxdepth 1 -type f -printf '%f\n' | rg -c '^REDACTED_api_key_n[0-9]+\.md$')
 if test "$svg_redactions" -ne "$EXPECTED_REDACTIONS"; then
     fail "SVG redaction count $svg_redactions != $EXPECTED_REDACTIONS"
 fi
@@ -190,8 +190,8 @@ if test "$?" -ne 0; then
     fail "vault tree hash generation failed"
 fi
 vault_files=$(wc -l < "$full_dir/vault.sha256")
-if test "$vault_files" -ne 10637; then
-    fail "vault file count $vault_files != 10637"
+if test "$vault_files" -ne 10638; then
+    fail "vault file count $vault_files != 10638"
 fi
 
 (

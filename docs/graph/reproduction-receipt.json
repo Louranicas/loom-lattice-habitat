@@ -1,7 +1,7 @@
 {
   "schema": "loom-lattice.graph-reproduction.v1",
   "source_sha": "17570d5c3c1f6f867cdd3e81e3a17143565067cc",
-  "extractor_sha": "07e6e63f753de47de38c447018d3f0893148569a",
+  "extractor_sha": "c559024ef636c09876e8913ec7319b00194a2884",
   "counts": {
     "nodes": 10636,
     "edges": 11606,
@@ -13,7 +13,7 @@
     "raw_labels": 0
   },
   "manifest_fingerprint": "0265de1441d6b9923ab9edc92458890870301b724708ea39af31486f222b0aa1",
-  "vault_tree_sha256": "7519f5d5e009594733f598848fcc03782d27934e45001f482a81c44de07aa07e",
+  "vault_tree_sha256": "8e8cb768f598ac67223c6e86c4ad77a51eef7185cf16b533f9c78b033549e08b",
   "artifacts": {
     "graph.json": "8c8afefb87e2f57062d3e6469bad24deb30bfd1fb5be036468dc55236caf1c77",
     "GRAPH_REPORT.md": "10066a901d03f62b60c614aa9d86dcae51f6c826f04167707681c7bd57cd768f",
