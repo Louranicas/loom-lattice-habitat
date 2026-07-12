@@ -12,8 +12,8 @@ The revisions have distinct roles and must not be conflated:
 | Role | Repository | Revision |
 |---|---|---|
 | Scanned `crates/` source | `Louranicas/loom-lattice-habitat` | `17570d5c3c1f6f867cdd3e81e3a17143565067cc` |
-| Extractor and redaction policy | `Louranicas/habitat-graph` | `07e6e63f753de47de38c447018d3f0893148569a` |
-| Reproduction harness + generated artifacts | `Louranicas/loom-lattice-habitat` | `75bb016e241486700f046a5e6b9dc5266be225c5` |
+| Extractor and redaction policy | `Louranicas/habitat-graph` | `c559024ef636c09876e8913ec7319b00194a2884` |
+| Reproduction harness + generated artifacts | `Louranicas/loom-lattice-habitat` | `f4741a16d9e006f051af081aeffc4b90445649cb` |
 | Machine receipt | this directory | `reproduction-receipt.json` |
 
 The reproduction revision is later than the source revision, but its `crates/` tree is byte-identical
@@ -26,9 +26,9 @@ Start from clean clones or clean worktrees at the pinned revisions:
 
 ```bash
 git -C /path/to/loom-lattice-habitat checkout \
-  75bb016e241486700f046a5e6b9dc5266be225c5
+  f4741a16d9e006f051af081aeffc4b90445649cb
 git -C /path/to/habitat-graph checkout \
-  07e6e63f753de47de38c447018d3f0893148569a
+  c559024ef636c09876e8913ec7319b00194a2884
 
 cd /path/to/loom-lattice-habitat
 ./scripts/reproduce-habitat-graph.sh \
@@ -47,8 +47,9 @@ tracked branch is a separate reviewed operation.
 - **334/334** Rust inputs in the incremental content-hash manifest.
 - Manifest fingerprint: `0265de1441d6b9923ab9edc92458890870301b724708ea39af31486f222b0aa1`,
   defined reproducibly as `jq -cS '.manifest' .habitat-graph-state.json | sha256sum`.
-- Obsidian projection: **10,636 node notes + `_MOC.md`**; sorted tree-manifest SHA-256
-  `7519f5d5e009594733f598848fcc03782d27934e45001f482a81c44de07aa07e`.
+- Obsidian projection: **10,636 node notes + `_MOC.md` + ownership manifest** (10,638 files);
+  sorted tree-manifest SHA-256
+  `8e8cb768f598ac67223c6e86c4ad77a51eef7185cf16b533f9c78b033549e08b`.
 - Full and incremental `graph.json`, `GRAPH_REPORT.md`, and `graph.html` are byte-identical.
 - `run_scan_cli` is owned by `crates/ll-gate/src/bin/scan.rs` and has `calls` edges to both
   `scan_paths` and `render_text`.
@@ -65,13 +66,15 @@ tracked branch is a separate reviewed operation.
 Six distinct `api_key`-pattern symbol labels retain their original content-addressed node IDs and
 all topology, but every public projection renders their label as `[REDACTED:api_key]`. The shared
 export guard is downstream of graph assembly and analysis, so redaction cannot collapse nodes,
-renumber IDs, alter edges, or change communities.
+renumber IDs, alter edges, or change communities. Retaining original content-addressed IDs is an
+explicit topology requirement: this redaction removes raw public text but is not a cryptographic
+anonymization boundary for low-entropy labels.
 
 The harness requires:
 
 - exactly six marker labels in `graph.json`;
 - exactly six marker labels in `graph.svg`;
-- exactly six redacted node filenames in the generated vault;
+- exactly six ID-stable, filesystem-portable redacted node filenames in the generated vault;
 - zero occurrences of the six raw labels in JSON, HTML, SVG, vault filenames, or vault content;
 - an idempotent canonical marker transform, including multi-tag markers.
 
