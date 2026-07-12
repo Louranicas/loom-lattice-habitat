@@ -1,0 +1,26 @@
+{
+  "schema": "loom-lattice.graph-reproduction.v1",
+  "source_sha": "17570d5c3c1f6f867cdd3e81e3a17143565067cc",
+  "extractor_sha": "0f2bb3649849b2c7f80f6550c9072a0935e244c8",
+  "counts": {
+    "nodes": 10636,
+    "edges": 11606,
+    "communities": 9484,
+    "inputs": 334
+  },
+  "redactions": {
+    "api_key_labels": 6,
+    "raw_labels": 0
+  },
+  "manifest_fingerprint": "0265de1441d6b9923ab9edc92458890870301b724708ea39af31486f222b0aa1",
+  "vault_tree_sha256": "7519f5d5e009594733f598848fcc03782d27934e45001f482a81c44de07aa07e",
+  "artifacts": {
+    "graph.json": "8c8afefb87e2f57062d3e6469bad24deb30bfd1fb5be036468dc55236caf1c77",
+    "GRAPH_REPORT.md": "10066a901d03f62b60c614aa9d86dcae51f6c826f04167707681c7bd57cd768f",
+    "graph.html": "20099cc6e0378973dfa15574861836e0f3c0b7f91705869f5ad3bc1bab9d88d6",
+    "graph.svg": "ae15c8f4b33f0b93f87bc63bd5b770f4a206af7c1fc9371aae5fbca9add3c1e5"
+  },
+  "full_equals_update": true,
+  "sidecar_mode": "0600",
+  "verdict": "PASS"
+}
