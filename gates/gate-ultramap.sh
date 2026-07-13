@@ -99,7 +99,7 @@ mint_receipt() {
             phase: "P0",
             evidence: [
                 {kind: "validation_cmd", value: "lattice ultramap audit --json"},
-                {kind: "gate_path", value: "snapshot (U-07 hybrid; state/ultramap/)"},
+                {kind: "gate_path", value: "snapshot (U-07 hybrid; HEAD-pinned committed objects via committed-only extraction)"},
                 {kind: "assert_1_zero_dangling", value: "evaluated"},
                 {kind: "assert_2_reciprocity", value: "evaluated"},
                 {kind: "assert_6_churn_break", value: "evaluated"},
