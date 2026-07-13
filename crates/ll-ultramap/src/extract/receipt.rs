@@ -2385,7 +2385,7 @@ fn verify_supersession_participant(
     let receipt = receipts.get(index).ok_or(HashVerificationDefect::OriginBytesUnavailable)?;
     let origin = origins.get(index).ok_or(HashVerificationDefect::OriginBytesUnavailable)?;
     let sole_contributor = origin_counts.get(origin.as_path()).copied() == Some(1);
-    verify_receipt_hash_self(receipt, origin, file_bytes, sole_contributor)
+    verify_authority_receipt_hash_self(receipt, origin, file_bytes, sole_contributor)
 }
 
 fn collect_committed_supersession_declarations(
@@ -2856,7 +2856,8 @@ fn recover_unsealed_receipt_bytes(text: &str, hash_self: &str) -> Option<Vec<u8>
 /// 2. **Method C** — order-preserving compact JSON over the exact raw receipt
 ///    object with `hash_self` removed. This verifies external extension
 ///    receipts in chain arrays (for example GATE-LL-SPIKE) without dropping
-///    unknown fields. `serde_json`'s `preserve_order` feature is load-bearing.
+///    unknown fields. A module-local ordered value avoids changing unrelated
+///    workspace serialization through `serde_json/preserve_order`.
 /// 3. **Method A** — the real, on-disk indented minting recipe
 ///    ([`recover_unsealed_receipt_bytes`] + [`sha256_hex`]) — attempted for a
 ///    sole-contributor document after the two structured methods.
@@ -2892,6 +2893,45 @@ fn verify_receipt_hash_self(
     let Some(bytes) = file_bytes.get(origin) else {
         return Err(HashVerificationDefect::OriginBytesUnavailable);
     };
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Err(HashVerificationDefect::OriginBytesUnavailable);
+    };
+    let Some(unsealed) = recover_unsealed_receipt_bytes(text, hash_self) else {
+        return Err(HashVerificationDefect::CanonicalFormMismatch);
+    };
+    if sha256_hex(&unsealed) == hash_self {
+        Ok(())
+    } else {
+        Err(HashVerificationDefect::Mismatch)
+    }
+}
+
+/// Verifies an authority-bearing receipt against a raw-byte hash domain only.
+/// Normalized Method B is intentionally forbidden here: its fallback parser
+/// maps a typed `{kind,value}` link and a plain `"kind:value"` string to the
+/// same [`LatticeReceipt`] value, so accepting Method B would let an un-hashed
+/// representation swap acquire committed supersession authority.
+fn verify_authority_receipt_hash_self(
+    receipt: &LatticeReceipt,
+    origin: &Path,
+    file_bytes: &BTreeMap<PathBuf, Vec<u8>>,
+    origin_is_sole_contributor: bool,
+) -> Result<(), HashVerificationDefect> {
+    let Some(hash_self) = receipt.hash_self.as_deref() else {
+        return Err(HashVerificationDefect::Missing);
+    };
+    if !is_plausible_sha256_hex(hash_self) {
+        return Err(HashVerificationDefect::Malformed);
+    }
+    let Some(bytes) = file_bytes.get(origin) else {
+        return Err(HashVerificationDefect::OriginBytesUnavailable);
+    };
+    if verify_order_preserving_compact_hash(receipt, bytes, hash_self) {
+        return Ok(());
+    }
+    if !origin_is_sole_contributor {
+        return Err(HashVerificationDefect::MultiReceiptOrigin);
+    }
     let Ok(text) = std::str::from_utf8(bytes) else {
         return Err(HashVerificationDefect::OriginBytesUnavailable);
     };
@@ -3461,14 +3501,16 @@ mod tests {
     use super::{
         admit_committed_receipt_size, attestation_corpus, bare_item_name, build_code_vocabulary, chain_fork_anchor, chain_fork_content_digest,
         chain_fork_normalized_name, chain_integrity_violation_anchor, chain_integrity_violation_content_digest,
-        chain_integrity_violation_normalized_name, check_chain_integrity, committed_eligibility,
-        extract_identifier_tokens, file_stem_of,
-        find_chain_head, is_accepted_schema, is_json_file, is_plausible_sha256_hex, looks_like_a_receipt_document,
+        chain_integrity_violation_normalized_name, check_chain_integrity, collect_committed_supersession_declarations,
+        committed_eligibility, extract_identifier_tokens, file_stem_of, find_chain_head,
+        is_accepted_schema, is_json_file, is_plausible_sha256_hex, looks_like_a_receipt_document,
         parse_committed_receipt_file, parse_receipt_file, parse_supersedes_value,
         reconcile_committed_supersessions,
-        recover_unsealed_receipt_bytes, resolve_chain_head, resolve_chain_head_committed_first,
-        resolve_chain_head_excluding, resolve_identifier_edge_targets, sha256_hex,
-        verify_head_committed_at_head, verify_local_chain_from_head, verify_receipt_hash_self,
+        receipt_head_candidate_indexes, recover_unsealed_receipt_bytes, resolve_chain_head,
+        resolve_chain_head_committed_first, resolve_chain_head_excluding,
+        resolve_identifier_edge_targets, sha256_hex, verify_authority_receipt_hash_self,
+        verify_head_committed_at_head, verify_local_chain_from_head,
+        verify_order_preserving_compact_hash, verify_receipt_hash_self,
         word_boundary_contains, ChainIntegrityDefect, CodeVocabulary, CommitVerificationDefect,
         CommittedRawLink, CommittedReceiptMetadata, CommittedSupersessionDefect,
         HashVerificationDefect, HeadResolution, LatticeReceipt, ReceiptExtractor, CHAIN_FORK_MARKER,
@@ -3696,15 +3738,76 @@ mod tests {
         }
     }
 
+    fn raw_link_value(link: &CommittedRawLink) -> serde_json::Value {
+        match link {
+            CommittedRawLink::Plain(value) => serde_json::Value::String(value.clone()),
+            CommittedRawLink::KindValue {
+                kind,
+                value,
+                extra_members,
+            } => {
+                let mut object = serde_json::Map::new();
+                object.insert("kind".to_string(), serde_json::Value::String(kind.clone()));
+                object.insert("value".to_string(), serde_json::Value::String(value.clone()));
+                for member in extra_members {
+                    object.insert(member.clone(), serde_json::Value::Null);
+                }
+                serde_json::Value::Object(object)
+            }
+        }
+    }
+
+    /// Re-seals one synthetic supersession source over the exact typed raw
+    /// object used by Policy A. Topology unit fixtures begin with Method-B
+    /// receipts for convenience; production authority must not.
+    fn raw_bind_fixture_source(
+        receipt: &mut LatticeReceipt,
+        metadata: &CommittedReceiptMetadata,
+    ) -> Vec<u8> {
+        receipt.hash_self = None;
+        let mut document = serde_json::to_value(&*receipt).expect("serialize fixture source");
+        let object = document.as_object_mut().expect("fixture source object");
+        if let Some(gate) = &metadata.gate {
+            object.insert("gate".to_string(), serde_json::Value::String(gate.clone()));
+        }
+        object.insert(
+            "links".to_string(),
+            serde_json::Value::Array(metadata.links.iter().map(raw_link_value).collect()),
+        );
+        let preimage = serde_json::to_vec(&document).expect("serialize authority preimage");
+        let hash_self = sha256_hex(&preimage);
+        receipt.hash_self = Some(hash_self.clone());
+        document
+            .as_object_mut()
+            .expect("fixture source object")
+            .insert("hash_self".to_string(), serde_json::Value::String(hash_self));
+        serde_json::to_vec(&document).expect("serialize sealed authority source")
+    }
+
     fn reconcile_fixture(
         gate: &str,
         receipts: &[LatticeReceipt],
         metadata: &[CommittedReceiptMetadata],
     ) -> Result<BTreeSet<usize>, CommittedSupersessionDefect> {
+        let mut receipts = receipts.to_vec();
         let origins: Vec<PathBuf> = (0..receipts.len())
             .map(|index| PathBuf::from(format!("gates/receipts/{gate}/{index}.json")))
             .collect();
-        reconcile_committed_supersessions(gate, receipts, metadata, &origins, &BTreeMap::new())
+        let original_heads = receipt_head_candidate_indexes(&receipts);
+        let declarations = collect_committed_supersession_declarations(metadata).unwrap_or_default();
+        let mut file_bytes = BTreeMap::new();
+        for (source_index, _) in declarations {
+            let source_is_method_b_valid = receipts[source_index]
+                .hash_self
+                .as_deref()
+                .zip(receipts[source_index].compute_hash_self().ok().as_deref())
+                .is_some_and(|(stored, computed)| stored == computed);
+            if original_heads.contains(&source_index) && source_is_method_b_valid {
+                let bytes = raw_bind_fixture_source(&mut receipts[source_index], &metadata[source_index]);
+                file_bytes.insert(origins[source_index].clone(), bytes);
+            }
+        }
+        reconcile_committed_supersessions(gate, &receipts, metadata, &origins, &file_bytes)
     }
 
     fn fixtures_receipts_dir() -> PathBuf {
@@ -4111,9 +4214,46 @@ mod tests {
     #[test]
     fn committed_object_link_array_round_trips_through_parser_and_reconciliation() {
         let target = sealed_receipt("GATE-TEST-0001", vec![]);
-        let source = sealed_receipt_with_links(
+        let mut source = sealed_receipt_with_links(
             "GATE-TEST-0002",
             vec!["supersedes:GATE-TEST-0001 (authority: exact (nested))".to_string()],
+        );
+        let source_metadata = committed_metadata(
+            "GATE-TEST-0002",
+            "GATE-TEST",
+            vec![supersedes_link("GATE-TEST-0001 (authority: exact (nested))")],
+        );
+        let mut target_value = serde_json::to_value(&target).expect("serialize target value");
+        target_value
+            .as_object_mut()
+            .expect("target object")
+            .insert("gate".to_string(), serde_json::json!("GATE-TEST"));
+        let source_bytes = raw_bind_fixture_source(&mut source, &source_metadata);
+        let source_value = serde_json::from_slice::<serde_json::Value>(&source_bytes)
+            .expect("parse raw-bound source value");
+        let text = serde_json::to_string(&vec![target_value, source_value]).expect("serialize object-link array");
+        let parsed = parse_committed_receipt_file(&text).expect("parse committed object-link array");
+        let (receipts, metadata): (Vec<_>, Vec<_>) = parsed.into_iter().unzip();
+        let origin = PathBuf::from("gate/chain.json");
+        let origins = vec![origin.clone(); receipts.len()];
+        let file_bytes = BTreeMap::from([(origin, text.into_bytes())]);
+        let suppressed = reconcile_committed_supersessions(
+            "gate-test",
+            &receipts,
+            &metadata,
+            &origins,
+            &file_bytes,
+        )
+        .expect("raw-bound object-link bytes reconcile");
+        assert_eq!(suppressed, BTreeSet::from([0]));
+    }
+
+    #[test]
+    fn committed_supersession_rejects_plain_to_typed_object_hash_collision() {
+        let target = sealed_receipt("GATE-TEST-0001", vec![]);
+        let source = sealed_receipt_with_links(
+            "GATE-TEST-0002",
+            vec!["supersedes:GATE-TEST-0001".to_string()],
         );
         let mut target_value = serde_json::to_value(&target).expect("serialize target value");
         target_value
@@ -4125,24 +4265,19 @@ mod tests {
         source_object.insert("gate".to_string(), serde_json::json!("GATE-TEST"));
         source_object.insert(
             "links".to_string(),
-            serde_json::json!([{
-                "kind": "supersedes",
-                "value": "GATE-TEST-0001 (authority: exact (nested))"
-            }]),
+            serde_json::json!([{"kind":"supersedes","value":"GATE-TEST-0001"}]),
         );
-        let text = serde_json::to_string(&vec![target_value, source_value]).expect("serialize object-link array");
-        let parsed = parse_committed_receipt_file(&text).expect("parse committed object-link array");
+        let text = serde_json::to_string(&vec![target_value, source_value])
+            .expect("serialize representation-swapped array");
+        let parsed = parse_committed_receipt_file(&text).expect("parse representation-swapped array");
         let (receipts, metadata): (Vec<_>, Vec<_>) = parsed.into_iter().unzip();
-        let origins = vec![PathBuf::from("gate/chain.json"); receipts.len()];
-        let suppressed = reconcile_committed_supersessions(
-            "gate-test",
-            &receipts,
-            &metadata,
-            &origins,
-            &BTreeMap::new(),
-        )
-        .expect("real object-link bytes reconcile");
-        assert_eq!(suppressed, BTreeSet::from([0]));
+        let origin = PathBuf::from("gate/collision.json");
+        let origins = vec![origin.clone(); receipts.len()];
+        let file_bytes = BTreeMap::from([(origin, text.into_bytes())]);
+        assert_eq!(
+            reconcile_committed_supersessions("gate-test", &receipts, &metadata, &origins, &file_bytes),
+            Err(CommittedSupersessionDefect::SupersederHashInvalid)
+        );
     }
 
     #[test]
@@ -4598,6 +4733,84 @@ mod tests {
         let mut file_bytes = BTreeMap::new();
         file_bytes.insert(origin.clone(), json.into_bytes());
         assert_eq!(verify_receipt_hash_self(&receipt, &origin, &file_bytes, true), Ok(()));
+    }
+
+    #[test]
+    fn authority_hash_rejects_normalized_method_b_without_raw_binding() {
+        let receipt = sealed_receipt_with_links(
+            "GATE-TEST-0002",
+            vec!["supersedes:GATE-TEST-0001".to_string()],
+        );
+        assert_eq!(
+            verify_authority_receipt_hash_self(
+                &receipt,
+                Path::new("gates/receipts/gate-test/source.json"),
+                &BTreeMap::new(),
+                true,
+            ),
+            Err(HashVerificationDefect::OriginBytesUnavailable)
+        );
+    }
+
+    #[test]
+    fn authority_hash_accepts_exact_typed_object_and_rejects_ambiguity_and_tampering() {
+        let metadata = committed_metadata(
+            "GATE-TEST-0002",
+            "GATE-TEST",
+            vec![supersedes_link("GATE-TEST-0001")],
+        );
+        let mut receipt = sealed_receipt_with_links(
+            "GATE-TEST-0002",
+            vec!["supersedes:GATE-TEST-0001".to_string()],
+        );
+        let bytes = raw_bind_fixture_source(&mut receipt, &metadata);
+        let hash_self = receipt.hash_self.as_deref().expect("raw-bound hash");
+        assert!(verify_order_preserving_compact_hash(&receipt, &bytes, hash_self));
+
+        let mut duplicate_documents = Vec::new();
+        duplicate_documents.push(b'[');
+        duplicate_documents.extend_from_slice(&bytes);
+        duplicate_documents.push(b',');
+        duplicate_documents.extend_from_slice(&bytes);
+        duplicate_documents.push(b']');
+        assert!(!verify_order_preserving_compact_hash(
+            &receipt,
+            &duplicate_documents,
+            hash_self
+        ));
+
+        let text = String::from_utf8(bytes).expect("raw-bound utf8");
+        let duplicate_member = text.replacen(
+            r#""kind":"supersedes""#,
+            r#""kind":"supersedes","kind":"supersedes""#,
+            1,
+        );
+        assert!(!verify_order_preserving_compact_hash(
+            &receipt,
+            duplicate_member.as_bytes(),
+            hash_self
+        ));
+        let reordered = text.replacen(
+            r#"{"kind":"supersedes","value":"GATE-TEST-0001"}"#,
+            r#"{"value":"GATE-TEST-0001","kind":"supersedes"}"#,
+            1,
+        );
+        assert!(!verify_order_preserving_compact_hash(
+            &receipt,
+            reordered.as_bytes(),
+            hash_self
+        ));
+        let forged = text.replacen(hash_self, &"a".repeat(64), 1);
+        assert!(!verify_order_preserving_compact_hash(
+            &receipt,
+            forged.as_bytes(),
+            hash_self
+        ));
+        assert_eq!(
+            serde_json::to_string(&serde_json::json!({"z":1,"a":2})).expect("serialize ordinary value"),
+            r#"{"a":2,"z":1}"#,
+            "the local ordered parser must not alter global serde_json map ordering"
+        );
     }
 
     #[test]
