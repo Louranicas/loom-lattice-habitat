@@ -129,8 +129,11 @@
 //! parameter of its own. Every ll-ultramap directory enumeration over an
 //! attacker-influenced path instead reaches [`read_dir_names_capped`]
 //! DIRECTLY as its real security gate, in one of two shapes depending on
-//! the caller: `crate::extract::code`'s own fd-threaded tree walk uses
-//! [`read_dir_names_capped`] as its ONLY listing (a full bypass of
+//! the caller: `crate::extract::code`'s and `crate::extract::runbook`'s own
+//! fd-threaded listings use [`read_dir_names_capped`] as their ONLY listing
+//! (the A4 F1 fix folded `runbook`'s two live-branch listings onto the capped
+//! primitive; previously they were the ONE attacker-influenced ll-ultramap
+//! enumeration that still reached the uncapped [`read_dir_names`]) (a full bypass of
 //! `ReadCapability::read_dir`, mirroring that module's own pre-existing
 //! fd-relative-only design — see that module's own top-of-file doc);
 //! `crate::extract::receipt` instead runs [`read_dir_names_capped`] as a
@@ -406,6 +409,20 @@ pub(crate) fn read_file_no_follow(dir_fd: &OwnedFd, filename: &OsStr, display_pa
 ///
 /// Returns [`FdIoError::Io`] if the directory cannot be re-opened for
 /// listing, or if reading any single entry fails.
+///
+/// # No production caller by design (A4 F1)
+///
+/// This uncapped enumerator has NO production caller: every ll-ultramap path
+/// that lists an attacker-influenced directory uses [`read_dir_names_capped`]
+/// instead (the last one, `crate::extract::runbook`'s live branches, was folded
+/// over in the A4 F1 fix). It is retained only as the bounded variant's
+/// unbounded reference implementation — exercised by this module's own tests,
+/// including the equivalence test that pins
+/// [`read_dir_names_capped`]'s content to this function's when comfortably under
+/// the cap. `#[cfg_attr(not(test), allow(dead_code))]` records exactly that: it
+/// is dead in the production build (by design, so no NEW caller can reintroduce
+/// the unbounded-alloc class) and live in the test build.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn read_dir_names(dir_fd: &OwnedFd, display_path: &Path) -> Result<Vec<OsString>, FdIoError> {
     let io_err = |errno: Errno| FdIoError::Io {
         path: display_path.display().to_string(),

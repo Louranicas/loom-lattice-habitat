@@ -499,6 +499,23 @@ const MAX_CODE_DIR_DEPTH: usize = 256;
 /// far above that. Exceeding it is a typed refusal, never a truncated walk.
 const MAX_CODE_DIRS: usize = 1_000_000;
 
+/// Ceiling on the number of workspace MEMBERS a single `Cargo.toml`'s
+/// `[workspace].members` may declare (A4 F2 fix). The member list is
+/// attacker-authored, and every tracked path in the whole tree
+/// (up to `MAX_TREE_ENTRIES = 1_000_000`) is matched against EVERY member by
+/// [`is_committed_member_rust_path`]'s `members.iter().any(..)` — so an
+/// uncapped member list turns member-matching into an O(members × tracked)
+/// scan (~10^11 iterations for a 100k-member manifest against a 1M-path tree),
+/// a hang reachable through the COMMITTED audit path (`lattice ultramap audit`)
+/// itself, not merely a live query. The existing file-count/byte budgets bound
+/// the extractor's OUTPUT, never this matching COST. Real workspaces hold at
+/// most a few hundred members; 4096 (matching [`MAX_TREE_ENTRIES`]'s sibling
+/// receipt/runbook ceilings) is far above any legitimate manifest. Exceeding it
+/// is a typed [`crate::error::UltramapError::Parse`] refusal, never a silently
+/// truncated member set (a smaller member set would silently shrink the graph —
+/// the same false-"clean" hazard the file-count cap guards against).
+const MAX_WORKSPACE_MEMBERS: usize = 4096;
+
 /// The maximum number of `#` characters [`try_raw_string_open`]'s own raw
 /// string/byte-string/C-string prefix lookahead will count before giving up
 /// on treating a `[b|c]?r#+` run as a raw-string OPENER (H6 — see this
@@ -2140,6 +2157,21 @@ fn parse_workspace_member_specs(manifest_text: &str, manifest_path: &Path) -> Re
             });
         }
     };
+    // A4 F2: refuse an attacker-flooded member list BEFORE it is matched against
+    // every tracked path (`is_committed_member_rust_path` is O(members) per
+    // path). Checked here, before the per-member validation walk below, so a
+    // hostile manifest costs O(1) rather than O(members) even to reject.
+    if members.len() > MAX_WORKSPACE_MEMBERS {
+        return Err(UltramapError::Parse {
+            surface: "workspace-manifest".to_string(),
+            path: manifest_path.display().to_string(),
+            reason: format!(
+                "workspace declares {} members, exceeding the maximum supported {MAX_WORKSPACE_MEMBERS} \
+                 (member-count DoS guard: every tracked path is matched against every member)",
+                members.len()
+            ),
+        });
+    }
     for member in &members {
         let member_path = Path::new(member);
         if member.is_empty()
@@ -2467,8 +2499,9 @@ mod tests {
     use super::{
         collect_rs_file_bytes, collect_rs_file_bytes_capped, collect_rs_files_via_fd, discover_member_roots, extract_file_structural, map_fd_err, open_dir_at,
         open_existing_dir_chain, parse_char_escape, prescan_bracket_depth, qualify, repo_relative, run_on_bounded_stack, should_skip_dir_name,
-        skip_char_or_lifetime, try_raw_string_open, type_base_name, validate_member_root, CodeExtractor, MAX_CODE_FILE_BYTES, MAX_MOD_NESTING_DEPTH,
-        MAX_CODE_DIR_DEPTH, MAX_RAW_NESTING_DEPTH, MAX_RAW_STRING_HASHES, MAX_TOTAL_CODE_BYTES, MAX_TOTAL_CODE_FILES,
+        parse_workspace_member_specs, skip_char_or_lifetime, try_raw_string_open, type_base_name, validate_member_root, CodeExtractor,
+        MAX_CODE_FILE_BYTES, MAX_MOD_NESTING_DEPTH,
+        MAX_CODE_DIR_DEPTH, MAX_RAW_NESTING_DEPTH, MAX_RAW_STRING_HASHES, MAX_TOTAL_CODE_BYTES, MAX_TOTAL_CODE_FILES, MAX_WORKSPACE_MEMBERS,
     };
     use crate::anchor::{AnchorKind, Confidence, Surface, VersionedSurface};
     use crate::edge::Relation;
@@ -3337,6 +3370,46 @@ pub fn build_payload(name: &str) -> String {
         let live = CodeExtractor::new().extract(&handle).expect("live extraction");
         assert!(committed.anchors().iter().any(|anchor| anchor.locator().normalized_name == "committed_only"));
         assert!(live.anchors().is_empty(), "characterization: the mutable manifest really does shrink the live graph");
+    }
+
+    // A4 F2 — the workspace-member list is COUNT-capped.
+    //
+    // `is_committed_member_rust_path` matches every tracked path (up to
+    // `MAX_TREE_ENTRIES = 1_000_000`) against EVERY declared member. Before this
+    // cap an attacker-authored `Cargo.toml` could declare an unbounded member
+    // list, turning committed Code extraction — the `lattice ultramap audit`
+    // authority path — into an O(members × tracked) hang. The existing
+    // file-count/byte budgets bound the extractor's OUTPUT, never this matching
+    // COST, so this class is invisible to them.
+
+    fn workspace_manifest_with_member_count(count: usize) -> String {
+        let members: Vec<String> = (0..count).map(|i| format!("\"m{i}\"")).collect();
+        format!("[workspace]\nmembers = [{}]\n", members.join(", "))
+    }
+
+    #[test]
+    fn parse_workspace_member_specs_refuses_a_member_list_over_the_cap() {
+        let over = MAX_WORKSPACE_MEMBERS + 1;
+        let manifest = workspace_manifest_with_member_count(over);
+        let err = parse_workspace_member_specs(&manifest, Path::new("Cargo.toml"))
+            .expect_err("a member list over the cap must be refused, never matched unbounded against every path");
+        match err {
+            UltramapError::Parse { reason, .. } => assert!(
+                reason.contains("member-count DoS guard") || reason.contains(&over.to_string()),
+                "expected the member-count refusal reason, got {reason:?}"
+            ),
+            other => panic!("expected a Parse refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_workspace_member_specs_admits_a_member_list_exactly_at_the_cap() {
+        // The cap must reject hostile floods WITHOUT rejecting a large-but-legit
+        // monorepo: exactly `MAX_WORKSPACE_MEMBERS` valid members are admitted.
+        let manifest = workspace_manifest_with_member_count(MAX_WORKSPACE_MEMBERS);
+        let specs = parse_workspace_member_specs(&manifest, Path::new("Cargo.toml"))
+            .expect("a member list exactly at the cap must still be admitted");
+        assert_eq!(specs.len(), MAX_WORKSPACE_MEMBERS);
     }
 
     #[test]

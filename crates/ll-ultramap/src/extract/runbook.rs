@@ -99,13 +99,27 @@ use crate::error::UltramapError;
 use crate::extract::census::repo_relative_string;
 use crate::extract::private::Sealed;
 use crate::extract::{map_fdio_err, Extraction, SurfaceExtractor};
-use crate::fdio::{self, read_dir_names, read_file_no_follow};
+use crate::fdio::{self, read_dir_names_capped, read_file_no_follow};
 use crate::repo::{CommitId, DerivationToken, RepoAt};
 
 /// Surface-wide committed Runbook work ceilings. These supplement the Git
 /// tree/blob bounds with limits appropriate to parser and anchor allocation.
 const MAX_COMMITTED_RUNBOOK_FILES: usize = 4096;
 const MAX_COMMITTED_RUNBOOK_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Cardinality ceiling on the LIVE runbook branches' raw directory
+/// enumeration (A4 F1 fix). The live `toml_dir`/`doc_dir` are
+/// attacker-influenceable exactly like any other surface this crate reads;
+/// before this cap, both live branches called the uncapped
+/// [`fdio::read_dir_names`] and materialized the ENTIRE directory listing
+/// into a `Vec<OsString>` before any extension filter or per-file cap ever
+/// ran — so a directory carrying millions of entries exhausted memory
+/// building that one `Vec`. The listing is now refused during enumeration at
+/// the `(max + 1)`th real entry. Matches `extract::snapshot_source`'s own
+/// `MAX_ENUMERATE_ENTRIES_PER_DIR`; far above any legitimate runbook
+/// directory (the committed branch admits at most
+/// [`MAX_COMMITTED_RUNBOOK_FILES`] `= 4096` post-filter files).
+const MAX_LIVE_RUNBOOK_DIR_ENTRIES: usize = 100_000;
 
 // ============================================================================
 // RunbookExtractor.
@@ -244,11 +258,28 @@ impl SurfaceExtractor for RunbookExtractor {
 // crate-wide idiom, not a performance-sensitive path.
 #[allow(clippy::trivially_copy_pass_by_ref)]
 fn extract_toml_branch(toml_dir: &Path, repo_root: &Path, as_of: &CommitId, token: &DerivationToken) -> Result<Vec<Anchor>, UltramapError> {
+    extract_toml_branch_capped(toml_dir, repo_root, as_of, token, MAX_LIVE_RUNBOOK_DIR_ENTRIES)
+}
+
+// The `max_dir_entries` cardinality cap (A4 F1) is threaded as a parameter so a
+// regression can drive the exact production refusal path through the whole
+// branch body — filter, per-file read, parse and all — against a tiny cap,
+// without having to materialize `MAX_LIVE_RUNBOOK_DIR_ENTRIES` real files. The
+// public wrapper above always passes the real constant; only this inner fn's
+// callers can vary it, and the only caller that does is the reachability test.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn extract_toml_branch_capped(
+    toml_dir: &Path,
+    repo_root: &Path,
+    as_of: &CommitId,
+    token: &DerivationToken,
+    max_dir_entries: usize,
+) -> Result<Vec<Anchor>, UltramapError> {
     let mut anchors = Vec::new();
     let Some(dir_fd) = open_dir_or_empty(toml_dir)? else {
         return Ok(anchors);
     };
-    let names = read_dir_names(&dir_fd, toml_dir).map_err(map_fdio_err)?;
+    let names = read_dir_names_capped(&dir_fd, toml_dir, max_dir_entries).map_err(map_fdio_err)?;
     let mut toml_names: Vec<OsString> = names.into_iter().filter(|name| has_extension(name, "toml")).collect();
     toml_names.sort();
 
@@ -429,11 +460,24 @@ fn describe_missing_fields(findings: &[MissingFieldFinding]) -> String {
 // `extract_toml_branch`'s own `#[allow]` comment above.
 #[allow(clippy::trivially_copy_pass_by_ref)]
 fn extract_doc_branch(doc_dir: &Path, repo_root: &Path, as_of: &CommitId, token: &DerivationToken) -> Result<Vec<Anchor>, UltramapError> {
+    extract_doc_branch_capped(doc_dir, repo_root, as_of, token, MAX_LIVE_RUNBOOK_DIR_ENTRIES)
+}
+
+// See `extract_toml_branch_capped` — the same A4 F1 cardinality cap, threaded
+// as a parameter for the same reachability-regression reason.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn extract_doc_branch_capped(
+    doc_dir: &Path,
+    repo_root: &Path,
+    as_of: &CommitId,
+    token: &DerivationToken,
+    max_dir_entries: usize,
+) -> Result<Vec<Anchor>, UltramapError> {
     let mut anchors = Vec::new();
     let Some(dir_fd) = open_dir_or_empty(doc_dir)? else {
         return Ok(anchors);
     };
-    let names = read_dir_names(&dir_fd, doc_dir).map_err(map_fdio_err)?;
+    let names = read_dir_names_capped(&dir_fd, doc_dir, max_dir_entries).map_err(map_fdio_err)?;
     let mut doc_names: Vec<OsString> = names.into_iter().filter(|name| has_extension(name, "md")).collect();
     doc_names.sort();
 
@@ -525,8 +569,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        admit_committed_runbook_size, describe_missing_fields, extract_doc_branch, extract_toml_branch, file_stem_string,
-        has_extension, open_dir_or_empty, repo_relative_display, RunbookExtractor,
+        admit_committed_runbook_size, describe_missing_fields, extract_doc_branch, extract_doc_branch_capped, extract_toml_branch,
+        extract_toml_branch_capped, file_stem_string, has_extension, open_dir_or_empty, repo_relative_display, RunbookExtractor,
         MAX_COMMITTED_RUNBOOK_BYTES, MAX_COMMITTED_RUNBOOK_FILES,
     };
     use crate::anchor::{content_digest_of_region, Anchor, AnchorKind, Confidence, Locator, Surface, VersionedSurface};
@@ -747,6 +791,74 @@ mod tests {
         let (repo_fixture, handle) = seeded_repo("doc-branch-missing");
         let anchors = extract_doc_branch(&repo_fixture.path().join("absent"), repo_fixture.path(), handle.head(), &DerivationToken::for_test()).expect("extract");
         assert!(anchors.is_empty());
+    }
+
+    // ======================================================================
+    // A4 F1 — the LIVE runbook branches enforce a directory-cardinality cap.
+    //
+    // Before this fix both live branches called the UNCAPPED
+    // `fdio::read_dir_names`, fully materializing a hostile directory's entire
+    // listing into a `Vec<OsString>` before any extension filter ran — an
+    // unbounded-alloc DoS reachable through `lattice ultramap resolve`. These
+    // regressions drive the *production* branch bodies (`*_capped`, which the
+    // public `extract_*_branch` wrappers call with `MAX_LIVE_RUNBOOK_DIR_ENTRIES`)
+    // against a tiny injected cap, so a future refactor that silently reverted
+    // either branch to the uncapped primitive fails here — even though every
+    // `fdio` cap test would still pass. The cap value is injected only to avoid
+    // materializing 100_000 real files; the code path under test is identical.
+    // ======================================================================
+
+    #[test]
+    fn extract_toml_branch_refuses_a_directory_that_exceeds_the_cardinality_cap() {
+        let (repo_fixture, handle) = seeded_repo("toml-branch-cardinality-cap");
+        // Four entries against a cap of two: refused during enumeration, before
+        // the whole listing is materialized (the DoS guard), not silently
+        // truncated to a smaller-looking listing.
+        for i in 0..4 {
+            repo_fixture.write_file(&format!("runbooks/r{i}.toml"), SAMPLE_TOML);
+        }
+        let toml_dir = repo_fixture.path().join("runbooks");
+        let err = extract_toml_branch_capped(&toml_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test(), 2)
+            .expect_err("a directory over the cardinality cap must be refused, never listed unbounded");
+        match err {
+            UltramapError::Io { reason, .. } => assert!(
+                reason.contains("cardinality") || reason.contains('2'),
+                "expected the cardinality-cap refusal reason, got {reason:?}"
+            ),
+            other => panic!("expected an Io cardinality refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extract_doc_branch_refuses_a_directory_that_exceeds_the_cardinality_cap() {
+        let (repo_fixture, handle) = seeded_repo("doc-branch-cardinality-cap");
+        for i in 0..4 {
+            repo_fixture.write_file(&format!("docs/d{i}.md"), SAMPLE_DOC);
+        }
+        let doc_dir = repo_fixture.path().join("docs");
+        let err = extract_doc_branch_capped(&doc_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test(), 2)
+            .expect_err("a directory over the cardinality cap must be refused, never listed unbounded");
+        match err {
+            UltramapError::Io { reason, .. } => assert!(
+                reason.contains("cardinality") || reason.contains('2'),
+                "expected the cardinality-cap refusal reason, got {reason:?}"
+            ),
+            other => panic!("expected an Io cardinality refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extract_toml_branch_admits_a_directory_exactly_at_the_cardinality_cap() {
+        // The cap must refuse hostile floods WITHOUT rejecting a legitimate,
+        // bounded directory: three `.toml` files under a cap of three succeed.
+        let (repo_fixture, handle) = seeded_repo("toml-branch-cardinality-at-cap");
+        for i in 0..3 {
+            repo_fixture.write_file(&format!("runbooks/r{i}.toml"), SAMPLE_TOML);
+        }
+        let toml_dir = repo_fixture.path().join("runbooks");
+        let anchors = extract_toml_branch_capped(&toml_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test(), 3)
+            .expect("a directory exactly at the cardinality cap must still be admitted");
+        assert_eq!(anchors.len(), 3, "each of the three valid runbooks must produce one anchor");
     }
 
     // ======================================================================
