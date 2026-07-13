@@ -33,10 +33,7 @@ ll-core    = { path = "../ll-core" }       # ReceiptChain (receipt.rs, fiber F12
 ll-just    = { path = "../ll-just" }       # classifier (just.rs, fiber F10)
 ll-runbook = { path = "../ll-runbook" }    # FSM (runbook.rs, fiber F11)
 serde      = { version = "1.0.228", default-features = false, features = ["derive", "std"] }
-# `preserve_order` is required for generic verification of compact, externally
-# sealed extension receipts inside chain arrays (for example GATE-LL-SPIKE):
-# their hash covers insertion-ordered unknown fields that LatticeReceipt drops.
-serde_json = { version = "1.0.150", default-features = false, features = ["std", "preserve_order"] }
+serde_json = { version = "1.0.150", default-features = false, features = ["std"] }
 thiserror  = { version = "2.0.18", default-features = false }
 rustix     = { version = "0.38", features = ["fs"] }            # fdio (locked 0.38.44)
 syn        = { version = "2.0.118", features = ["full", "visit", "extra-traits", "parsing"] }  # already in lock

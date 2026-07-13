@@ -576,7 +576,8 @@ use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
 use ll_core::{Evidence, LatticeReceipt, PermissionClass, ReceiptId, Verdict};
-use serde::Deserialize;
+use serde::ser::{SerializeMap as _, SerializeSeq as _};
+use serde::{Deserialize, Serialize};
 
 use crate::anchor::{
     blake3_len_framed, content_digest_of_region, Anchor, AnchorId, AnchorKind, Confidence, Locator,
@@ -2904,6 +2905,152 @@ fn verify_receipt_hash_self(
     }
 }
 
+/// Minimal JSON value that preserves object member order locally without
+/// enabling `serde_json/preserve_order` process-wide (that feature changes
+/// unrelated schema and hash serialization throughout the workspace).
+#[derive(Debug, Clone)]
+enum OrderedJsonValue {
+    Null,
+    Bool(bool),
+    Number(serde_json::Number),
+    String(String),
+    Array(Vec<Self>),
+    Object(Vec<(String, Self)>),
+}
+
+impl OrderedJsonValue {
+    fn object_field(&self, name: &str) -> Option<&Self> {
+        match self {
+            Self::Object(fields) => fields.iter().find_map(|(key, value)| (key == name).then_some(value)),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn remove_object_field(&mut self, name: &str) -> bool {
+        let Self::Object(fields) = self else { return false };
+        let Some(index) = fields.iter().position(|(key, _)| key == name) else { return false };
+        fields.remove(index);
+        true
+    }
+}
+
+impl<'de> Deserialize<'de> for OrderedJsonValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct OrderedJsonVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for OrderedJsonVisitor {
+            type Value = OrderedJsonValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON value with unique object members")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OrderedJsonValue::Null)
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(OrderedJsonValue::Null)
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(OrderedJsonValue::Bool(value))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(OrderedJsonValue::Number(value.into()))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(OrderedJsonValue::Number(value.into()))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                serde_json::Number::from_f64(value)
+                    .map(OrderedJsonValue::Number)
+                    .ok_or_else(|| serde::de::Error::custom("non-finite JSON number"))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(OrderedJsonValue::String(value.to_string()))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                Ok(OrderedJsonValue::String(value))
+            }
+
+            fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut values = Vec::new();
+                while let Some(value) = sequence.next_element::<OrderedJsonValue>()? {
+                    values.push(value);
+                }
+                Ok(OrderedJsonValue::Array(values))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut fields = Vec::new();
+                let mut seen = BTreeSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(serde::de::Error::custom(format!("duplicate JSON member '{key}'")));
+                    }
+                    fields.push((key, map.next_value::<OrderedJsonValue>()?));
+                }
+                Ok(OrderedJsonValue::Object(fields))
+            }
+        }
+
+        deserializer.deserialize_any(OrderedJsonVisitor)
+    }
+}
+
+impl Serialize for OrderedJsonValue {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::Null => serializer.serialize_unit(),
+            Self::Bool(value) => serializer.serialize_bool(*value),
+            Self::Number(value) => value.serialize(serializer),
+            Self::String(value) => serializer.serialize_str(value),
+            Self::Array(values) => {
+                let mut sequence = serializer.serialize_seq(Some(values.len()))?;
+                for value in values {
+                    sequence.serialize_element(value)?;
+                }
+                sequence.end()
+            }
+            Self::Object(fields) => {
+                let mut map = serializer.serialize_map(Some(fields.len()))?;
+                for (key, value) in fields {
+                    map.serialize_entry(key, value)?;
+                }
+                map.end()
+            }
+        }
+    }
+}
+
 /// Verifies an extension receipt against an order-preserving compact JSON
 /// canonicalization of its exact raw object. The raw document may be a single
 /// object or a chain array; exactly one object must match both `id` and the
@@ -2913,24 +3060,23 @@ fn verify_order_preserving_compact_hash(
     bytes: &[u8],
     expected_hash: &str,
 ) -> bool {
-    let Ok(document) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+    let Ok(document) = serde_json::from_slice::<OrderedJsonValue>(bytes) else {
         return false;
     };
-    let values: Vec<&serde_json::Value> = match &document {
-        serde_json::Value::Array(items) => items.iter().collect(),
+    let values: Vec<&OrderedJsonValue> = match &document {
+        OrderedJsonValue::Array(items) => items.iter().collect(),
         value => vec![value],
     };
     let mut matches = values.into_iter().filter(|value| {
-        value.get("id").and_then(serde_json::Value::as_str) == Some(receipt.id.as_str())
-            && value.get("hash_self").and_then(serde_json::Value::as_str) == Some(expected_hash)
+        value.object_field("id").and_then(OrderedJsonValue::as_str) == Some(receipt.id.as_str())
+            && value.object_field("hash_self").and_then(OrderedJsonValue::as_str) == Some(expected_hash)
     });
     let Some(candidate) = matches.next() else { return false };
     if matches.next().is_some() {
         return false;
     }
     let mut unsealed = candidate.clone();
-    let Some(object) = unsealed.as_object_mut() else { return false };
-    if object.remove("hash_self").is_none() {
+    if !unsealed.remove_object_field("hash_self") {
         return false;
     }
     serde_json::to_vec(&unsealed)
