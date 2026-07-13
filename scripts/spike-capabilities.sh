@@ -48,6 +48,7 @@ HABITAT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 SPIKE_DIR="$HABITAT_ROOT/spike"
 SPIKE_MANIFEST="$SPIKE_DIR/Cargo.toml"
 RECEIPTS_DIR="$HABITAT_ROOT/gates/receipts/spike"
+RECEIPT_INPUTS_DIR="$RECEIPTS_DIR/inputs"
 CARGO_TARGET="$SPIKE_DIR/target"
 
 # The ONLY session this script is ever allowed to create/touch. Every other
@@ -76,7 +77,8 @@ scripts/spike-capabilities.sh <--selftest|--live|--help>
                or any other pre-existing session.
   --help       Print this message.
 
-Receipts land in: $RECEIPTS_DIR
+Authoritative sealed chain: $RECEIPTS_DIR/spike-chain.json
+Non-authoritative construction inputs: $RECEIPT_INPUTS_DIR
 EOF
 }
 
@@ -216,6 +218,19 @@ run_selftest() {
     *) record "PLUGIN_WASM path ends in .wasm" 1 ;;
   esac
   if [[ -n "$RECEIPT_BIN" ]]; then record "RECEIPT_BIN path is non-empty" 0; else record "RECEIPT_BIN path is non-empty" 1; fi
+  case "$RECEIPT_INPUTS_DIR" in
+    "$RECEIPTS_DIR/inputs") record "construction inputs are nested outside direct receipt authority" 0 ;;
+    *) record "construction inputs are nested outside direct receipt authority" 1 ;;
+  esac
+  local direct_input_count=0 direct_input
+  for direct_input in "$RECEIPTS_DIR"/capability-*.receipt.json; do
+    [[ -f "$direct_input" ]] && direct_input_count=$((direct_input_count + 1))
+  done
+  if [[ "$direct_input_count" == "0" ]]; then
+    record "no construction input is present at authoritative gate depth" 0
+  else
+    record "no construction input is present at authoritative gate depth (found $direct_input_count)" 1
+  fi
 
   echo ""
   echo "-- bash-side: CLI surface assertions (mint/chain/validate) --"
@@ -389,7 +404,7 @@ run_live() {
     return 1
   fi
 
-  mkdir -p "$RECEIPTS_DIR"
+  mkdir -p "$RECEIPT_INPUTS_DIR"
 
   if command -v zellij >/dev/null 2>&1; then
     :
@@ -476,30 +491,30 @@ run_live() {
   mint_capability_receipt "a-mouse" "$a_pass" "run_command_result" "events_seen=$mouse_events" \
     "no Mouse events were delivered to the plugin in this terminal/session" \
     "use keyboard-only pane/tab navigation exclusively; mouse telemetry unavailable" \
-    "$RECEIPTS_DIR/capability-a-mouse.receipt.json"
+    "$RECEIPT_INPUTS_DIR/capability-a-mouse.receipt.json"
 
   mint_capability_receipt "b-focus-tab-switch" "$switch_observed" "tab_update" "switch_observed=$switch_observed" \
     "no TabUpdate reflecting the triggered switch was observed in time" \
     "use Alt+number / palette keybindings for tab switching" \
-    "$RECEIPTS_DIR/capability-b-focus-tab-switch.receipt.json"
+    "$RECEIPT_INPUTS_DIR/capability-b-focus-tab-switch.receipt.json"
 
   mint_capability_receipt "c-daemon-channel" "$round_trip_ok" "run_command_result" "round_trip_ok=$round_trip_ok" \
     "run_command round trip to the host daemon binary did not complete" \
     "manual host command execution via a terminal pane (no automated daemon channel)" \
-    "$RECEIPTS_DIR/capability-c-daemon-channel.receipt.json"
+    "$RECEIPT_INPUTS_DIR/capability-c-daemon-channel.receipt.json"
 
   mint_capability_receipt "d-tab-bar-badge" "$badge_observed" "tab_update" "badge_observed=$badge_observed" \
     "rename_tab badge marker was not observed in a subsequent TabUpdate" \
     "prefix tab names manually via rename-tab; no live plugin-driven badge" \
-    "$RECEIPTS_DIR/capability-d-tab-bar-badge.receipt.json"
+    "$RECEIPT_INPUTS_DIR/capability-d-tab-bar-badge.receipt.json"
 
   echo "chaining the 4 live receipts"
   local chained
   chained="$("$RECEIPT_BIN" chain \
-    "$RECEIPTS_DIR/capability-a-mouse.receipt.json" \
-    "$RECEIPTS_DIR/capability-b-focus-tab-switch.receipt.json" \
-    "$RECEIPTS_DIR/capability-c-daemon-channel.receipt.json" \
-    "$RECEIPTS_DIR/capability-d-tab-bar-badge.receipt.json" 2>&1)"
+    "$RECEIPT_INPUTS_DIR/capability-a-mouse.receipt.json" \
+    "$RECEIPT_INPUTS_DIR/capability-b-focus-tab-switch.receipt.json" \
+    "$RECEIPT_INPUTS_DIR/capability-c-daemon-channel.receipt.json" \
+    "$RECEIPT_INPUTS_DIR/capability-d-tab-bar-badge.receipt.json" 2>&1)"
   if [[ $? -ne 0 ]]; then
     echo "FAILED to chain the 4 live receipts: $chained" >&2
     return 1

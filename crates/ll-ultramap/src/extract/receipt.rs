@@ -202,23 +202,49 @@
 //! carry a `"schema"` key naming an unrecognized value still reaches
 //! [`parse_receipt_file`] and is still hard-refused there.
 //!
-//! # Per-gate isolation and the `ChainFork` broken-chain state
+//! # Live per-gate isolation and the `ChainFork` broken-chain state
 //!
-//! Ground truth, empirically verified: `gates/receipts/gate-ll-9/` and
-//! `gates/receipts/gate-ll-seal/` each commit TWO receipts that share the
-//! identical `hash_prev` value with neither referenced as the other's
-//! successor — a genuine, real, disclosed fork (the "P8 seal-saga scar").
-//! [`ReceiptExtractor::extract_gate`] reports a gate whose receipts do not
-//! resolve to a UNIQUE chain head as an `Ok(`[`GateOutcome::ChainBroken`]`)`
-//! value carrying a dedicated, first-class [`Anchor`] built by
-//! [`chain_fork_anchor`] (a topology defect — fork or cycle) or
-//! [`chain_integrity_violation_anchor`] (an ownership/duplicate defect,
-//! see the SHO-closure section above) — NEVER an `Err` that would abort a
-//! sibling gate directory's already-derived data, and NEVER any edge (a
-//! broken chain never attests anything). An unsafe symlink, a genuine I/O
-//! failure, or a receipt-shaped-but-undeserializable document are all
-//! UNCHANGED — those still hard-fail the entire [`ReceiptExtractor::extract`]
-//! call via a real `Err`.
+//! [`ReceiptExtractor::extract_gate`] is the mutable/live observer. It does
+//! not interpret authority-bearing supersession: a gate whose current
+//! working-tree receipts do not resolve to one topology head is reported as
+//! `Ok(`[`GateOutcome::ChainBroken`]`)`, with a dedicated [`Anchor`] from
+//! [`chain_fork_anchor`] or [`chain_integrity_violation_anchor`] and no edge.
+//! That behavior remains intentionally unchanged so an uncommitted or locally
+//! edited link can never alter authority selection. An unsafe symlink, real
+//! I/O failure, or receipt-shaped-but-undeserializable document still hard-
+//! fails the full live extraction call.
+//!
+//! # Committed supersession authority — operator-ratified Policy A
+//!
+//! On 2026-07-13 the operator explicitly ratified the generic predicate:
+//! a receipt committed in the pinned Git snapshot, byte-exactly hash-valid,
+//! and bound to the same gate may use an exact object-shaped
+//! `{"kind":"supersedes","value":"<GATE-ID> [(annotation)]"}` link to
+//! exclude only that exact target from **committed head candidacy**. This is
+//! implemented solely in [`ReceiptExtractor::extract_committed`] through
+//! [`reconcile_committed_supersessions`]; it never runs in the live path.
+//!
+//! The reducer preserves object-vs-string wire provenance via
+//! [`CommittedRawLink`], verifies source and target before suppression, and
+//! requires a strict uppercase gate plus four-digit serial grammar. Plain-
+//! string claims, wrong-case reserved kinds, extra/duplicate members,
+//! malformed or missing targets, cross-gate/self declarations, duplicate
+//! declarations, multiple superseders, cycles, superseders that are also
+//! suppressed, non-head superseders, and invalid participant hashes all fail closed with stable
+//! `receipt-supersession/<defect>` errors. Explanatory annotations are
+//! bounded and semantically inert; nested balanced parentheses are accepted
+//! because the ratified corpus carries them.
+//!
+//! Suppression is a candidate-set overlay only. Before suppression, the
+//! target's complete local predecessor lineage is verified. The target remains
+//! in the complete corpus used by [`check_chain_integrity`] and
+//! [`verify_local_chain_from_head`], so historical links remain verifiable —
+//! materially, GATE-LL-8 may still name GATE-LL-9-0001 and the GATE-LL-SEAL
+//! successor still verifies through its local 0001 predecessor. Construction
+//! inputs are likewise not duplicate authority: GATE-LL-SPIKE keeps its four
+//! unsealed inputs under `gates/receipts/spike/inputs/`, while only the sealed
+//! `spike-chain.json` sits at direct gate depth and enters committed receipt
+//! inventory. Duplicate direct IDs remain a hard integrity failure.
 //!
 //! # H4 hardening: unauthenticated evidence text may never mint an `Attests` edge
 //!
@@ -1032,6 +1058,7 @@ fn extract_committed_gate(
 ) -> Result<GateOutcome, UltramapError> {
     let gate_dir = receipts_root.join(gate_name);
     let mut receipts = Vec::new();
+    let mut committed_metadata = Vec::new();
     let mut origins = Vec::new();
     let mut file_bytes = BTreeMap::new();
     for (origin, bytes) in documents {
@@ -1043,15 +1070,16 @@ fn extract_committed_gate(
         if !looks_like_a_receipt_document(&text) {
             continue;
         }
-        let parsed = parse_receipt_file(&text).map_err(|reason| UltramapError::Parse {
+        let parsed = parse_committed_receipt_file(&text).map_err(|reason| UltramapError::Parse {
             surface: "receipt".to_string(),
             path: origin.display().to_string(),
             reason,
         })?;
-        for _ in &parsed {
+        for (receipt, metadata) in parsed {
+            receipts.push(receipt);
+            committed_metadata.push(metadata);
             origins.push(origin.clone());
         }
-        receipts.extend(parsed);
         file_bytes.insert(origin, bytes);
     }
     if receipts.is_empty() {
@@ -1067,7 +1095,25 @@ fn extract_committed_gate(
             reason: format!("committed receipt chain integrity failure: {defect:?}"),
         });
     }
-    let head = match resolve_chain_head(&receipts) {
+    // Operator-ratified authority policy A (2026-07-13): an exact object-
+    // shaped `links:supersedes` declaration may remove its target from
+    // COMMITTED head candidacy only after both receipts are hash-valid,
+    // committed at the pinned HEAD by construction, and bound to this same
+    // gate. The complete receipt set remains intact for ownership, hash, and
+    // predecessor verification; live extraction never calls this reducer.
+    let suppressed = reconcile_committed_supersessions(
+        gate_name,
+        &receipts,
+        &committed_metadata,
+        &origins,
+        &file_bytes,
+    )
+    .map_err(|defect| UltramapError::Parse {
+        surface: "receipt".to_string(),
+        path: gate_dir.display().to_string(),
+        reason: format!("receipt-supersession/{}", defect.wire()),
+    })?;
+    let head = match resolve_chain_head_excluding(&receipts, &suppressed) {
         HeadResolution::Broken { candidates } => {
             return Err(UltramapError::Parse {
                 surface: "receipt".to_string(),
@@ -1439,6 +1485,105 @@ impl LenientLink {
             LenientLink::KindValue { kind, value } => format!("{kind}:{value}"),
         }
     }
+}
+
+/// Raw committed-link representation used only by the immutable audit path.
+/// Unlike [`LenientLink`], it retains object-vs-string provenance and unknown
+/// object members so the reserved `supersedes` authority language cannot be
+/// acquired through normalization or parser ambiguity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CommittedRawLink {
+    Plain(String),
+    KindValue {
+        kind: String,
+        value: String,
+        extra_members: BTreeSet<String>,
+    },
+}
+
+impl<'de> Deserialize<'de> for CommittedRawLink {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct RawLinkVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for RawLinkVisitor {
+            type Value = CommittedRawLink;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a plain link string or an object with unique kind/value members")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CommittedRawLink::Plain(value.to_string()))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(CommittedRawLink::Plain(value))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut kind: Option<String> = None;
+                let mut value: Option<String> = None;
+                let mut extra_members = BTreeSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "kind" => {
+                            if kind.is_some() {
+                                return Err(serde::de::Error::duplicate_field("kind"));
+                            }
+                            kind = Some(map.next_value::<String>()?);
+                        }
+                        "value" => {
+                            if value.is_some() {
+                                return Err(serde::de::Error::duplicate_field("value"));
+                            }
+                            value = Some(map.next_value::<String>()?);
+                        }
+                        _ => {
+                            if !extra_members.insert(key.clone()) {
+                                return Err(serde::de::Error::custom(format!(
+                                    "duplicate link member '{key}'"
+                                )));
+                            }
+                            let _: serde::de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                let kind = kind.ok_or_else(|| serde::de::Error::missing_field("kind"))?;
+                let value = value.ok_or_else(|| serde::de::Error::missing_field("value"))?;
+                Ok(CommittedRawLink::KindValue {
+                    kind,
+                    value,
+                    extra_members,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(RawLinkVisitor)
+    }
+}
+
+/// The committed path's minimal extension metadata. Receipt business fields
+/// continue to be parsed by [`parse_receipt_file`]; this parallel recognizer
+/// exists solely to preserve the declared gate and original link wire shape.
+#[derive(Debug, Clone, Deserialize)]
+struct CommittedReceiptMetadata {
+    id: ReceiptId,
+    #[serde(default)]
+    gate: Option<String>,
+    #[serde(default)]
+    links: Vec<CommittedRawLink>,
 }
 
 // ============================================================================
@@ -1971,6 +2116,34 @@ fn parse_receipt_file(text: &str) -> Result<Vec<LatticeReceipt>, String> {
     ))
 }
 
+/// Parses one committed receipt document twice with intentionally separate
+/// responsibilities: [`parse_receipt_file`] remains the receipt-schema
+/// recognizer, while [`CommittedReceiptMetadata`] retains only the raw link
+/// shape and declared gate needed by the committed supersession policy.
+fn parse_committed_receipt_file(
+    text: &str,
+) -> Result<Vec<(LatticeReceipt, CommittedReceiptMetadata)>, String> {
+    let receipts = parse_receipt_file(text)?;
+    let metadata = if text.trim_start().starts_with('[') {
+        serde_json::from_str::<Vec<CommittedReceiptMetadata>>(text)
+            .map_err(|err| format!("committed receipt metadata is malformed: {err}"))?
+    } else {
+        vec![serde_json::from_str::<CommittedReceiptMetadata>(text)
+            .map_err(|err| format!("committed receipt metadata is malformed: {err}"))?]
+    };
+    if receipts.len() != metadata.len() {
+        return Err("committed receipt parser/metadata cardinality mismatch".to_string());
+    }
+    let mut paired = Vec::with_capacity(receipts.len());
+    for (receipt, metadata) in receipts.into_iter().zip(metadata) {
+        if receipt.id != metadata.id {
+            return Err("committed receipt parser/metadata identity mismatch".to_string());
+        }
+        paired.push((receipt, metadata));
+    }
+    Ok(paired)
+}
+
 /// `true` iff `schema` is one of the two schema constants this extractor
 /// accepts: [`ll_core::LATTICE_RECEIPT_SCHEMA`] or [`FABLE_RECEIPT_SCHEMA`].
 ///
@@ -2011,18 +2184,325 @@ enum HeadResolution<'a> {
 /// [`find_chain_head`] is this function's thin, `Option`-returning
 /// convenience wrapper for the common single-head case.
 fn resolve_chain_head(receipts: &[LatticeReceipt]) -> HeadResolution<'_> {
+    resolve_chain_head_excluding(receipts, &BTreeSet::new())
+}
+
+/// Applies an already-validated committed supersession overlay to head
+/// candidacy only. Suppressed receipts remain in `receipts`, so predecessor
+/// ownership and hash-chain verification still see the complete corpus.
+fn resolve_chain_head_excluding<'a>(
+    receipts: &'a [LatticeReceipt],
+    suppressed: &BTreeSet<usize>,
+) -> HeadResolution<'a> {
     let referenced_as_prev: BTreeSet<&str> = receipts.iter().filter_map(|r| r.hash_prev.as_deref()).collect();
     let candidates: Vec<&LatticeReceipt> = receipts
         .iter()
-        .filter(|r| match r.hash_self.as_deref() {
-            Some(hash) => !referenced_as_prev.contains(hash),
-            None => true,
+        .enumerate()
+        .filter(|(index, _)| !suppressed.contains(index))
+        .filter_map(|(_, receipt)| match receipt.hash_self.as_deref() {
+            Some(hash) if referenced_as_prev.contains(hash) => None,
+            _ => Some(receipt),
         })
         .collect();
     match candidates.len() {
         1 => HeadResolution::Unique(candidates[0]),
         _ => HeadResolution::Broken { candidates },
     }
+}
+
+/// A strict receipt identifier decomposed into its gate and four-digit serial.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CommittedReceiptKey {
+    gate: String,
+    id: String,
+}
+
+/// Stable fail-closed defects for the committed supersession authority
+/// language. The wire tags are intentionally independent of attacker input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommittedSupersessionDefect {
+    PlainReservedLink,
+    WrongCaseReservedKind,
+    ReservedLinkExtraMember,
+    DuplicateDeclaration,
+    MalformedSourceId,
+    MalformedTarget,
+    MissingDeclaredGate,
+    DirectoryGateMismatch,
+    CrossGate,
+    MissingTarget,
+    SelfSupersession,
+    MultipleSuperseders,
+    SupersessionCycle,
+    SupersederSuppressed,
+    SupersederNotHead,
+    SupersederHashInvalid,
+    TargetHashInvalid,
+}
+
+impl CommittedSupersessionDefect {
+    fn wire(self) -> &'static str {
+        match self {
+            Self::PlainReservedLink => "plain-reserved-link",
+            Self::WrongCaseReservedKind => "wrong-case-reserved-kind",
+            Self::ReservedLinkExtraMember => "reserved-link-extra-member",
+            Self::DuplicateDeclaration => "duplicate-declaration",
+            Self::MalformedSourceId => "malformed-source-id",
+            Self::MalformedTarget => "malformed-target",
+            Self::MissingDeclaredGate => "missing-declared-gate",
+            Self::DirectoryGateMismatch => "directory-gate-mismatch",
+            Self::CrossGate => "cross-gate",
+            Self::MissingTarget => "missing-target",
+            Self::SelfSupersession => "self-supersession",
+            Self::MultipleSuperseders => "multiple-superseders",
+            Self::SupersessionCycle => "cycle",
+            Self::SupersederSuppressed => "suppressed-superseder",
+            Self::SupersederNotHead => "superseder-not-head",
+            Self::SupersederHashInvalid => "superseder-hash-invalid",
+            Self::TargetHashInvalid => "target-hash-invalid",
+        }
+    }
+}
+
+fn parse_committed_gate_id(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("GATE-") else { return false };
+    !rest.is_empty()
+        && rest
+            .split('-')
+            .all(|component| !component.is_empty() && component.chars().all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit()))
+}
+
+fn parse_committed_receipt_key(value: &str) -> Option<CommittedReceiptKey> {
+    if value.len() > 128 || !value.is_ascii() {
+        return None;
+    }
+    let (gate, serial) = value.rsplit_once('-')?;
+    if serial.len() != 4 || !serial.bytes().all(|byte| byte.is_ascii_digit()) || !parse_committed_gate_id(gate) {
+        return None;
+    }
+    Some(CommittedReceiptKey {
+        gate: gate.to_string(),
+        id: value.to_string(),
+    })
+}
+
+fn validate_supersession_annotation(annotation: &str) -> bool {
+    if !annotation.starts_with('(') || !annotation.ends_with(')') {
+        return false;
+    }
+    let body = &annotation[1..annotation.len().saturating_sub(1)];
+    if body.is_empty() || body.starts_with(' ') || body.ends_with(' ') {
+        return false;
+    }
+    let mut depth = 0_usize;
+    let mut scalars = 0_usize;
+    let total = annotation.chars().count();
+    for (position, ch) in annotation.chars().enumerate() {
+        scalars = scalars.saturating_add(1);
+        if scalars > 4096 || ch.is_control() {
+            return false;
+        }
+        match ch {
+            '(' => {
+                depth = depth.saturating_add(1);
+                if depth > 16 {
+                    return false;
+                }
+            }
+            ')' => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+                if depth == 0 && position + 1 != total {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+fn parse_supersedes_value(value: &str) -> Option<CommittedReceiptKey> {
+    if value.trim() != value {
+        return None;
+    }
+    let (id, annotation) = match value.split_once(' ') {
+        Some((id, annotation)) => (id, Some(annotation)),
+        None => (value, None),
+    };
+    if annotation.is_some_and(|text| !validate_supersession_annotation(text)) {
+        return None;
+    }
+    parse_committed_receipt_key(id)
+}
+
+fn is_plain_supersedes_claim(value: &str) -> bool {
+    let keyword = value.split_once(':').map_or(value, |(prefix, _)| prefix);
+    keyword.eq_ignore_ascii_case("supersedes")
+}
+
+fn receipt_head_candidate_indexes(receipts: &[LatticeReceipt]) -> BTreeSet<usize> {
+    let referenced_as_prev: BTreeSet<&str> = receipts.iter().filter_map(|receipt| receipt.hash_prev.as_deref()).collect();
+    receipts
+        .iter()
+        .enumerate()
+        .filter_map(|(index, receipt)| match receipt.hash_self.as_deref() {
+            Some(hash) if referenced_as_prev.contains(hash) => None,
+            _ => Some(index),
+        })
+        .collect()
+}
+
+fn supersession_graph_has_cycle(edges: &BTreeMap<usize, usize>) -> bool {
+    for &start in edges.keys() {
+        let mut path = BTreeSet::new();
+        let mut current = start;
+        while let Some(&next) = edges.get(&current) {
+            if !path.insert(current) {
+                return true;
+            }
+            current = next;
+        }
+    }
+    false
+}
+
+fn verify_supersession_participant(
+    receipts: &[LatticeReceipt],
+    origins: &[PathBuf],
+    file_bytes: &BTreeMap<PathBuf, Vec<u8>>,
+    origin_counts: &BTreeMap<&Path, usize>,
+    index: usize,
+) -> Result<(), HashVerificationDefect> {
+    let receipt = receipts.get(index).ok_or(HashVerificationDefect::OriginBytesUnavailable)?;
+    let origin = origins.get(index).ok_or(HashVerificationDefect::OriginBytesUnavailable)?;
+    let sole_contributor = origin_counts.get(origin.as_path()).copied() == Some(1);
+    verify_receipt_hash_self(receipt, origin, file_bytes, sole_contributor)
+}
+
+fn collect_committed_supersession_declarations(
+    metadata: &[CommittedReceiptMetadata],
+) -> Result<Vec<(usize, CommittedReceiptKey)>, CommittedSupersessionDefect> {
+    let mut declarations = Vec::new();
+    for (source_index, record) in metadata.iter().enumerate() {
+        let mut target: Option<CommittedReceiptKey> = None;
+        for link in &record.links {
+            match link {
+                CommittedRawLink::Plain(value) if is_plain_supersedes_claim(value) => {
+                    return Err(CommittedSupersessionDefect::PlainReservedLink);
+                }
+                CommittedRawLink::KindValue {
+                    kind,
+                    value,
+                    extra_members,
+                } if kind.eq_ignore_ascii_case("supersedes") => {
+                    if kind != "supersedes" {
+                        return Err(CommittedSupersessionDefect::WrongCaseReservedKind);
+                    }
+                    if !extra_members.is_empty() {
+                        return Err(CommittedSupersessionDefect::ReservedLinkExtraMember);
+                    }
+                    if target.is_some() {
+                        return Err(CommittedSupersessionDefect::DuplicateDeclaration);
+                    }
+                    target = Some(parse_supersedes_value(value).ok_or(
+                        CommittedSupersessionDefect::MalformedTarget,
+                    )?);
+                }
+                CommittedRawLink::Plain(_) | CommittedRawLink::KindValue { .. } => {}
+            }
+        }
+        if let Some(target) = target {
+            declarations.push((source_index, target));
+        }
+    }
+    Ok(declarations)
+}
+
+/// Validates the operator-ratified policy-A authority language and returns
+/// only the exact receipt indexes excluded from committed head candidacy.
+/// No receipt is removed from integrity, predecessor, or hash verification.
+fn reconcile_committed_supersessions(
+    gate_name: &str,
+    receipts: &[LatticeReceipt],
+    metadata: &[CommittedReceiptMetadata],
+    origins: &[PathBuf],
+    file_bytes: &BTreeMap<PathBuf, Vec<u8>>,
+) -> Result<BTreeSet<usize>, CommittedSupersessionDefect> {
+    if receipts.len() != metadata.len() || receipts.len() != origins.len() {
+        return Err(CommittedSupersessionDefect::MalformedTarget);
+    }
+    let mut id_index = BTreeMap::new();
+    for (index, receipt) in receipts.iter().enumerate() {
+        id_index.insert(receipt.id.as_str(), index);
+    }
+    let original_heads = receipt_head_candidate_indexes(receipts);
+    let mut origin_counts: BTreeMap<&Path, usize> = BTreeMap::new();
+    for origin in origins {
+        *origin_counts.entry(origin.as_path()).or_insert(0) += 1;
+    }
+
+    let declarations = collect_committed_supersession_declarations(metadata)?;
+    let all_committed = vec![true; receipts.len()];
+    let mut edges = BTreeMap::new();
+    let mut claimed_targets = BTreeMap::new();
+    for (source_index, target_key) in declarations {
+        if !original_heads.contains(&source_index) {
+            return Err(CommittedSupersessionDefect::SupersederNotHead);
+        }
+        let source = receipts.get(source_index).ok_or(CommittedSupersessionDefect::MalformedSourceId)?;
+        let source_key = parse_committed_receipt_key(source.id.as_str())
+            .ok_or(CommittedSupersessionDefect::MalformedSourceId)?;
+        let source_gate = metadata
+            .get(source_index)
+            .and_then(|record| record.gate.as_deref())
+            .ok_or(CommittedSupersessionDefect::MissingDeclaredGate)?;
+        if gate_name != source_gate.to_ascii_lowercase() || source_key.gate != source_gate {
+            return Err(CommittedSupersessionDefect::DirectoryGateMismatch);
+        }
+        if target_key.gate != source_gate {
+            return Err(CommittedSupersessionDefect::CrossGate);
+        }
+        let target_index = id_index
+            .get(target_key.id.as_str())
+            .copied()
+            .ok_or(CommittedSupersessionDefect::MissingTarget)?;
+        if target_index == source_index {
+            return Err(CommittedSupersessionDefect::SelfSupersession);
+        }
+        let target_gate = metadata
+            .get(target_index)
+            .and_then(|record| record.gate.as_deref())
+            .ok_or(CommittedSupersessionDefect::MissingDeclaredGate)?;
+        let actual_target_key = parse_committed_receipt_key(receipts[target_index].id.as_str())
+            .ok_or(CommittedSupersessionDefect::MalformedTarget)?;
+        if target_gate != source_gate || actual_target_key.gate != source_gate {
+            return Err(CommittedSupersessionDefect::CrossGate);
+        }
+        verify_supersession_participant(
+            receipts,
+            origins,
+            file_bytes,
+            &origin_counts,
+            source_index,
+        )
+        .map_err(|_| CommittedSupersessionDefect::SupersederHashInvalid)?;
+        verify_local_chain_from_head(receipts, origins, file_bytes, target_index, &all_committed)
+            .map_err(|_| CommittedSupersessionDefect::TargetHashInvalid)?;
+        if claimed_targets.insert(target_index, source_index).is_some() {
+            return Err(CommittedSupersessionDefect::MultipleSuperseders);
+        }
+        edges.insert(source_index, target_index);
+    }
+    if supersession_graph_has_cycle(&edges) {
+        return Err(CommittedSupersessionDefect::SupersessionCycle);
+    }
+    if edges.keys().any(|source| claimed_targets.contains_key(source)) {
+        return Err(CommittedSupersessionDefect::SupersederSuppressed);
+    }
+    Ok(claimed_targets.into_keys().collect())
 }
 
 /// Computes, per receipt (by its parallel `origins` entry), whether that
@@ -2791,10 +3271,13 @@ mod tests {
         chain_integrity_violation_normalized_name, check_chain_integrity, committed_eligibility,
         extract_identifier_tokens, file_stem_of,
         find_chain_head, is_accepted_schema, is_json_file, is_plausible_sha256_hex, looks_like_a_receipt_document,
-        parse_receipt_file, recover_unsealed_receipt_bytes, resolve_chain_head, resolve_chain_head_committed_first,
-        resolve_identifier_edge_targets, sha256_hex, verify_head_committed_at_head, verify_local_chain_from_head,
-        verify_receipt_hash_self,
+        parse_committed_receipt_file, parse_receipt_file, parse_supersedes_value,
+        reconcile_committed_supersessions,
+        recover_unsealed_receipt_bytes, resolve_chain_head, resolve_chain_head_committed_first,
+        resolve_chain_head_excluding, resolve_identifier_edge_targets, sha256_hex,
+        verify_head_committed_at_head, verify_local_chain_from_head, verify_receipt_hash_self,
         word_boundary_contains, ChainIntegrityDefect, CodeVocabulary, CommitVerificationDefect,
+        CommittedRawLink, CommittedReceiptMetadata, CommittedSupersessionDefect,
         HashVerificationDefect, HeadResolution, LatticeReceipt, ReceiptExtractor, CHAIN_FORK_MARKER,
         CHAIN_INTEGRITY_MARKER, FABLE_RECEIPT_SCHEMA, MAX_ATTESTATION_CORPUS_BYTES,
         MAX_ATTESTATION_EVIDENCE_ENTRIES, MAX_ATTESTATION_TOKENS,
@@ -2996,6 +3479,41 @@ mod tests {
         chain.receipts()[0].clone()
     }
 
+    fn sealed_receipt_with_links(id: &str, links: Vec<String>) -> LatticeReceipt {
+        let mut receipt = sample_receipt(id, vec![]);
+        receipt.links = links;
+        let mut chain = ReceiptChain::new(1000).expect("valid checkpoint interval");
+        chain.append(receipt).expect("append receipt with links");
+        chain.receipts()[0].clone()
+    }
+
+    fn committed_metadata(id: &str, gate: &str, links: Vec<CommittedRawLink>) -> CommittedReceiptMetadata {
+        CommittedReceiptMetadata {
+            id: ReceiptId::new(id).expect("valid committed metadata id"),
+            gate: Some(gate.to_string()),
+            links,
+        }
+    }
+
+    fn supersedes_link(value: &str) -> CommittedRawLink {
+        CommittedRawLink::KindValue {
+            kind: "supersedes".to_string(),
+            value: value.to_string(),
+            extra_members: BTreeSet::new(),
+        }
+    }
+
+    fn reconcile_fixture(
+        gate: &str,
+        receipts: &[LatticeReceipt],
+        metadata: &[CommittedReceiptMetadata],
+    ) -> Result<BTreeSet<usize>, CommittedSupersessionDefect> {
+        let origins: Vec<PathBuf> = (0..receipts.len())
+            .map(|index| PathBuf::from(format!("gates/receipts/{gate}/{index}.json")))
+            .collect();
+        reconcile_committed_supersessions(gate, receipts, metadata, &origins, &BTreeMap::new())
+    }
+
     fn fixtures_receipts_dir() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/f11/gates/receipts")
     }
@@ -3111,6 +3629,389 @@ mod tests {
         let first = find_chain_head(&chain).map(|r| r.id.as_str().to_string());
         let second = find_chain_head(&chain).map(|r| r.id.as_str().to_string());
         assert_eq!(first, second);
+    }
+
+    // ---- committed supersession authority overlay ----
+
+    #[test]
+    fn committed_supersession_selects_one_of_two_independent_heads() {
+        let first = sealed_receipt("GATE-TEST-0001", vec![]);
+        let second = sealed_receipt_with_links(
+            "GATE-TEST-0002",
+            vec!["supersedes:GATE-TEST-0001 (authority: ratified (nested proof))".to_string()],
+        );
+        let receipts = vec![first, second];
+        let metadata = vec![
+            committed_metadata("GATE-TEST-0001", "GATE-TEST", vec![]),
+            committed_metadata(
+                "GATE-TEST-0002",
+                "GATE-TEST",
+                vec![supersedes_link("GATE-TEST-0001 (authority: ratified (nested proof))")],
+            ),
+        ];
+        let suppressed = reconcile_fixture("gate-test", &receipts, &metadata).expect("valid committed supersession");
+        assert_eq!(suppressed, BTreeSet::from([0]));
+        match resolve_chain_head_excluding(&receipts, &suppressed) {
+            HeadResolution::Unique(head) => assert_eq!(head.id.as_str(), "GATE-TEST-0002"),
+            HeadResolution::Broken { .. } => panic!("ratified supersession must leave one committed head"),
+        }
+    }
+
+    #[test]
+    fn committed_supersession_of_local_predecessor_is_safe_and_keeps_full_chain() {
+        let mut chain = ReceiptChain::new(1000).expect("valid checkpoint interval");
+        chain.append(sample_receipt("GATE-TEST-0001", vec![])).expect("append predecessor");
+        let mut successor = sample_receipt("GATE-TEST-0002", vec![]);
+        successor.links = vec!["supersedes:GATE-TEST-0001 (provenance-class only)".to_string()];
+        chain.append(successor).expect("append successor");
+        let receipts = chain.receipts().to_vec();
+        let metadata = vec![
+            committed_metadata("GATE-TEST-0001", "GATE-TEST", vec![]),
+            committed_metadata(
+                "GATE-TEST-0002",
+                "GATE-TEST",
+                vec![supersedes_link("GATE-TEST-0001 (provenance-class only)")],
+            ),
+        ];
+        let suppressed = reconcile_fixture("gate-test", &receipts, &metadata).expect("redundant local supersession is valid");
+        assert_eq!(suppressed, BTreeSet::from([0]));
+        let origins = vec![PathBuf::from("a.json"), PathBuf::from("b.json")];
+        let eligible = vec![true, true];
+        verify_local_chain_from_head(&receipts, &origins, &BTreeMap::new(), 1, &eligible)
+            .expect("suppressed predecessor remains in full-chain verification");
+    }
+
+    #[test]
+    fn committed_supersession_rejects_plain_string_authority_claim() {
+        let receipt = sealed_receipt_with_links("GATE-TEST-0001", vec!["supersedes:GATE-TEST-0002".to_string()]);
+        let metadata = vec![committed_metadata(
+            "GATE-TEST-0001",
+            "GATE-TEST",
+            vec![CommittedRawLink::Plain("supersedes:GATE-TEST-0002".to_string())],
+        )];
+        assert_eq!(
+            reconcile_fixture("gate-test", &[receipt], &metadata),
+            Err(CommittedSupersessionDefect::PlainReservedLink)
+        );
+    }
+
+    #[test]
+    fn committed_supersession_rejects_wrong_case_and_extra_members() {
+        let receipt = sealed_receipt("GATE-TEST-0001", vec![]);
+        let wrong_case = committed_metadata(
+            "GATE-TEST-0001",
+            "GATE-TEST",
+            vec![CommittedRawLink::KindValue {
+                kind: "Supersedes".to_string(),
+                value: "GATE-TEST-0002".to_string(),
+                extra_members: BTreeSet::new(),
+            }],
+        );
+        assert_eq!(
+            reconcile_fixture("gate-test", std::slice::from_ref(&receipt), &[wrong_case]),
+            Err(CommittedSupersessionDefect::WrongCaseReservedKind)
+        );
+
+        let with_extra = committed_metadata(
+            "GATE-TEST-0001",
+            "GATE-TEST",
+            vec![CommittedRawLink::KindValue {
+                kind: "supersedes".to_string(),
+                value: "GATE-TEST-0002".to_string(),
+                extra_members: BTreeSet::from(["authority".to_string()]),
+            }],
+        );
+        assert_eq!(
+            reconcile_fixture("gate-test", &[receipt], &[with_extra]),
+            Err(CommittedSupersessionDefect::ReservedLinkExtraMember)
+        );
+    }
+
+    #[test]
+    fn committed_supersession_rejects_missing_cross_gate_and_self_targets() {
+        let source = sealed_receipt_with_links("GATE-TEST-0001", vec!["supersedes:GATE-TEST-0002".to_string()]);
+        let missing = vec![committed_metadata(
+            "GATE-TEST-0001",
+            "GATE-TEST",
+            vec![supersedes_link("GATE-TEST-0002")],
+        )];
+        assert_eq!(
+            reconcile_fixture("gate-test", std::slice::from_ref(&source), &missing),
+            Err(CommittedSupersessionDefect::MissingTarget)
+        );
+
+        let cross_gate = vec![committed_metadata(
+            "GATE-TEST-0001",
+            "GATE-TEST",
+            vec![supersedes_link("GATE-OTHER-0001")],
+        )];
+        assert_eq!(
+            reconcile_fixture("gate-test", std::slice::from_ref(&source), &cross_gate),
+            Err(CommittedSupersessionDefect::CrossGate)
+        );
+
+        let self_target = vec![committed_metadata(
+            "GATE-TEST-0001",
+            "GATE-TEST",
+            vec![supersedes_link("GATE-TEST-0001")],
+        )];
+        assert_eq!(
+            reconcile_fixture("gate-test", &[source], &self_target),
+            Err(CommittedSupersessionDefect::SelfSupersession)
+        );
+    }
+
+    #[test]
+    fn committed_supersession_rejects_duplicate_declarations_and_multiple_superseders() {
+        let source = sealed_receipt_with_links(
+            "GATE-TEST-0002",
+            vec!["supersedes:GATE-TEST-0001".to_string(), "supersedes:GATE-TEST-0001".to_string()],
+        );
+        let target = sealed_receipt("GATE-TEST-0001", vec![]);
+        let duplicate = vec![
+            committed_metadata("GATE-TEST-0001", "GATE-TEST", vec![]),
+            committed_metadata(
+                "GATE-TEST-0002",
+                "GATE-TEST",
+                vec![supersedes_link("GATE-TEST-0001"), supersedes_link("GATE-TEST-0001")],
+            ),
+        ];
+        assert_eq!(
+            reconcile_fixture("gate-test", &[target.clone(), source], &duplicate),
+            Err(CommittedSupersessionDefect::DuplicateDeclaration)
+        );
+
+        let second = sealed_receipt_with_links("GATE-TEST-0002", vec!["supersedes:GATE-TEST-0001".to_string()]);
+        let third = sealed_receipt_with_links("GATE-TEST-0003", vec!["supersedes:GATE-TEST-0001".to_string()]);
+        let metadata = vec![
+            committed_metadata("GATE-TEST-0001", "GATE-TEST", vec![]),
+            committed_metadata("GATE-TEST-0002", "GATE-TEST", vec![supersedes_link("GATE-TEST-0001")]),
+            committed_metadata("GATE-TEST-0003", "GATE-TEST", vec![supersedes_link("GATE-TEST-0001")]),
+        ];
+        assert_eq!(
+            reconcile_fixture("gate-test", &[target, second, third], &metadata),
+            Err(CommittedSupersessionDefect::MultipleSuperseders)
+        );
+    }
+
+    #[test]
+    fn committed_supersession_rejects_cycles() {
+        let first = sealed_receipt_with_links("GATE-TEST-0001", vec!["supersedes:GATE-TEST-0002".to_string()]);
+        let second = sealed_receipt_with_links("GATE-TEST-0002", vec!["supersedes:GATE-TEST-0001".to_string()]);
+        let metadata = vec![
+            committed_metadata("GATE-TEST-0001", "GATE-TEST", vec![supersedes_link("GATE-TEST-0002")]),
+            committed_metadata("GATE-TEST-0002", "GATE-TEST", vec![supersedes_link("GATE-TEST-0001")]),
+        ];
+        assert_eq!(
+            reconcile_fixture("gate-test", &[first, second], &metadata),
+            Err(CommittedSupersessionDefect::SupersessionCycle)
+        );
+    }
+
+    #[test]
+    fn committed_supersession_rejects_transitive_authority_from_a_suppressed_source() {
+        let first = sealed_receipt_with_links("GATE-TEST-0001", vec!["supersedes:GATE-TEST-0002".to_string()]);
+        let second = sealed_receipt_with_links("GATE-TEST-0002", vec!["supersedes:GATE-TEST-0003".to_string()]);
+        let third = sealed_receipt("GATE-TEST-0003", vec![]);
+        let metadata = vec![
+            committed_metadata("GATE-TEST-0001", "GATE-TEST", vec![supersedes_link("GATE-TEST-0002")]),
+            committed_metadata("GATE-TEST-0002", "GATE-TEST", vec![supersedes_link("GATE-TEST-0003")]),
+            committed_metadata("GATE-TEST-0003", "GATE-TEST", vec![]),
+        ];
+        assert_eq!(
+            reconcile_fixture("gate-test", &[first, second, third], &metadata),
+            Err(CommittedSupersessionDefect::SupersederSuppressed)
+        );
+    }
+
+    #[test]
+    fn committed_supersession_rejects_noncanonical_directory_alias() {
+        let target = sealed_receipt("GATE-TEST-0001", vec![]);
+        let source = sealed_receipt_with_links("GATE-TEST-0002", vec!["supersedes:GATE-TEST-0001".to_string()]);
+        let metadata = vec![
+            committed_metadata("GATE-TEST-0001", "GATE-TEST", vec![]),
+            committed_metadata("GATE-TEST-0002", "GATE-TEST", vec![supersedes_link("GATE-TEST-0001")]),
+        ];
+        assert_eq!(
+            reconcile_fixture("GaTe-TeSt", &[target, source], &metadata),
+            Err(CommittedSupersessionDefect::DirectoryGateMismatch)
+        );
+    }
+
+    #[test]
+    fn committed_supersession_rejects_invalid_predecessor_beneath_suppressed_target() {
+        let mut predecessor = sealed_receipt("GATE-TEST-0001", vec![]);
+        let predecessor_hash = predecessor.hash_self.clone().expect("sealed predecessor hash");
+        predecessor.action.push_str("-tampered-after-seal");
+
+        let mut target = sample_receipt("GATE-TEST-0002", vec![]);
+        target.hash_prev = Some(predecessor_hash);
+        target.hash_self = Some(target.compute_hash_self().expect("seal target over predecessor"));
+        let source = sealed_receipt_with_links("GATE-TEST-0003", vec!["supersedes:GATE-TEST-0002".to_string()]);
+        let metadata = vec![
+            committed_metadata("GATE-TEST-0001", "GATE-TEST", vec![]),
+            committed_metadata("GATE-TEST-0002", "GATE-TEST", vec![]),
+            committed_metadata("GATE-TEST-0003", "GATE-TEST", vec![supersedes_link("GATE-TEST-0002")]),
+        ];
+        assert_eq!(
+            reconcile_fixture("gate-test", &[predecessor, target, source], &metadata),
+            Err(CommittedSupersessionDefect::TargetHashInvalid)
+        );
+    }
+
+    #[test]
+    fn committed_supersession_rejects_non_head_source() {
+        let mut chain = ReceiptChain::new(1000).expect("valid checkpoint interval");
+        let mut predecessor = sample_receipt("GATE-TEST-0001", vec![]);
+        predecessor.links = vec!["supersedes:GATE-TEST-0003".to_string()];
+        chain.append(predecessor).expect("append superseding predecessor");
+        chain.append(sample_receipt("GATE-TEST-0002", vec![])).expect("append current head");
+        let mut receipts = chain.receipts().to_vec();
+        receipts.push(sealed_receipt("GATE-TEST-0003", vec![]));
+        let metadata = vec![
+            committed_metadata("GATE-TEST-0001", "GATE-TEST", vec![supersedes_link("GATE-TEST-0003")]),
+            committed_metadata("GATE-TEST-0002", "GATE-TEST", vec![]),
+            committed_metadata("GATE-TEST-0003", "GATE-TEST", vec![]),
+        ];
+        assert_eq!(
+            reconcile_fixture("gate-test", &receipts, &metadata),
+            Err(CommittedSupersessionDefect::SupersederNotHead)
+        );
+    }
+
+    #[test]
+    fn committed_supersession_rejects_invalid_source_and_target_hashes() {
+        let target = sealed_receipt("GATE-TEST-0001", vec![]);
+        let mut source = sealed_receipt_with_links("GATE-TEST-0002", vec!["supersedes:GATE-TEST-0001".to_string()]);
+        let metadata = vec![
+            committed_metadata("GATE-TEST-0001", "GATE-TEST", vec![]),
+            committed_metadata("GATE-TEST-0002", "GATE-TEST", vec![supersedes_link("GATE-TEST-0001")]),
+        ];
+        source.hash_self = Some("deadbeef".repeat(8));
+        assert_eq!(
+            reconcile_fixture("gate-test", &[target.clone(), source], &metadata),
+            Err(CommittedSupersessionDefect::SupersederHashInvalid)
+        );
+
+        let mut bad_target = target;
+        bad_target.hash_self = Some("cafebabe".repeat(8));
+        let source = sealed_receipt_with_links("GATE-TEST-0002", vec!["supersedes:GATE-TEST-0001".to_string()]);
+        assert_eq!(
+            reconcile_fixture("gate-test", &[bad_target, source], &metadata),
+            Err(CommittedSupersessionDefect::TargetHashInvalid)
+        );
+    }
+
+    #[test]
+    fn committed_supersession_parser_accepts_nested_annotation_and_rejects_malformed_forms() {
+        assert!(parse_supersedes_value("GATE-LL-9-0001 (authority: proof (nested))").is_some());
+        assert!(parse_supersedes_value("GATE-LL-9-0001").is_some());
+        assert!(parse_supersedes_value("GATE-LL-9-001").is_none());
+        assert!(parse_supersedes_value("GATE-ll-9-0001").is_none());
+        assert!(parse_supersedes_value("GATE-LL-9-0001 (unclosed").is_none());
+        assert!(parse_supersedes_value("GATE-LL-9-0001 (padded )").is_none());
+        assert!(parse_supersedes_value("GATE-LL-9-0001 (line\nbreak)").is_none());
+        let too_deep = format!("GATE-LL-9-0001 {}x{}", "(".repeat(17), ")".repeat(17));
+        assert!(parse_supersedes_value(&too_deep).is_none());
+    }
+
+    #[test]
+    fn committed_object_link_array_round_trips_through_parser_and_reconciliation() {
+        let target = sealed_receipt("GATE-TEST-0001", vec![]);
+        let source = sealed_receipt_with_links(
+            "GATE-TEST-0002",
+            vec!["supersedes:GATE-TEST-0001 (authority: exact (nested))".to_string()],
+        );
+        let mut target_value = serde_json::to_value(&target).expect("serialize target value");
+        target_value
+            .as_object_mut()
+            .expect("target object")
+            .insert("gate".to_string(), serde_json::json!("GATE-TEST"));
+        let mut source_value = serde_json::to_value(&source).expect("serialize source value");
+        let source_object = source_value.as_object_mut().expect("source object");
+        source_object.insert("gate".to_string(), serde_json::json!("GATE-TEST"));
+        source_object.insert(
+            "links".to_string(),
+            serde_json::json!([{
+                "kind": "supersedes",
+                "value": "GATE-TEST-0001 (authority: exact (nested))"
+            }]),
+        );
+        let text = serde_json::to_string(&vec![target_value, source_value]).expect("serialize object-link array");
+        let parsed = parse_committed_receipt_file(&text).expect("parse committed object-link array");
+        let (receipts, metadata): (Vec<_>, Vec<_>) = parsed.into_iter().unzip();
+        let origins = vec![PathBuf::from("gate/chain.json"); receipts.len()];
+        let suppressed = reconcile_committed_supersessions(
+            "gate-test",
+            &receipts,
+            &metadata,
+            &origins,
+            &BTreeMap::new(),
+        )
+        .expect("real object-link bytes reconcile");
+        assert_eq!(suppressed, BTreeSet::from([0]));
+    }
+
+    #[test]
+    fn committed_metadata_parser_rejects_duplicate_top_level_members() {
+        let duplicate_gate = r#"{
+            "schema":"lattice.receipt.v1",
+            "id":"GATE-TEST-0001",
+            "ts":"2026-07-13T00:00:00Z",
+            "actor":"test",
+            "action":"test",
+            "permission_class":"read",
+            "verdict":"pass",
+            "evidence":[],
+            "gate":"GATE-TEST",
+            "gate":"GATE-TEST"
+        }"#;
+        assert!(parse_committed_receipt_file(duplicate_gate).is_err());
+
+        let duplicate_links = r#"{
+            "schema":"lattice.receipt.v1",
+            "id":"GATE-TEST-0001",
+            "ts":"2026-07-13T00:00:00Z",
+            "actor":"test",
+            "action":"test",
+            "permission_class":"read",
+            "verdict":"pass",
+            "evidence":[],
+            "links":[],
+            "links":[]
+        }"#;
+        assert!(parse_committed_receipt_file(duplicate_links).is_err());
+    }
+
+    #[test]
+    fn committed_raw_link_parser_rejects_duplicate_members() {
+        let document = r#"{
+            "id":"GATE-TEST-0001",
+            "gate":"GATE-TEST",
+            "links":[{"kind":"supersedes","kind":"other","value":"GATE-TEST-0002"}]
+        }"#;
+        assert!(serde_json::from_str::<CommittedReceiptMetadata>(document).is_err());
+    }
+
+    #[test]
+    fn unrelated_committed_links_remain_inert() {
+        let first = sealed_receipt("GATE-TEST-0001", vec![]);
+        let second = sealed_receipt("GATE-TEST-0002", vec![]);
+        let metadata = vec![
+            committed_metadata("GATE-TEST-0001", "GATE-TEST", vec![]),
+            committed_metadata(
+                "GATE-TEST-0002",
+                "GATE-TEST",
+                vec![CommittedRawLink::KindValue {
+                    kind: "design".to_string(),
+                    value: "supersedes:GATE-TEST-0001".to_string(),
+                    extra_members: BTreeSet::from(["note".to_string()]),
+                }],
+            ),
+        ];
+        assert!(reconcile_fixture("gate-test", &[first, second], &metadata)
+            .expect("unrelated links are inert")
+            .is_empty());
     }
 
     // ---- resolve_chain_head / HeadResolution ----
@@ -5295,6 +6196,29 @@ mod tests {
     }
 
     #[test]
+    fn committed_extraction_ignores_nested_spike_inputs() {
+        let (root, _repo, _cap) = seeded_workspace_repo_with_code("committed-nested-input", "src/store.rs", "pub fn admit() {}\n");
+        let sealed = sealed_receipt("SPIKE-INPUT-1", vec![Evidence::new("note", "admit")]);
+        let gate = root.join("gates/receipts/spike");
+        write_gate_file(&gate, "spike-chain.json", &sealed.to_json().expect("serialize sealed chain member"));
+        let nested = gate.join("inputs");
+        write_gate_file(
+            &nested,
+            "capability-a.receipt.json",
+            &sample_receipt("SPIKE-INPUT-1", vec![Evidence::new("note", "construction input")])
+                .to_json()
+                .expect("serialize nested input"),
+        );
+        let repo = commit_gate_files(&root, "seed authoritative chain and nested construction input");
+        let extraction = ReceiptExtractor::new(PathBuf::from("gates/receipts"))
+            .extract_committed(&repo)
+            .expect("nested construction input must not enter direct committed authority");
+        assert_eq!(extraction.anchors().len(), 1);
+        assert_eq!(extraction.anchors()[0].locator().normalized_name, "spike");
+        cleanup(&root);
+    }
+
+    #[test]
     fn committed_receipt_hash_mismatch_is_a_hard_error() {
         let (root, _repo, _cap) = seeded_workspace_repo_with_code("committed-bad-hash", "src/store.rs", "pub fn admit() {}\n");
         let mut receipt = sealed_receipt("committed-bad-hash-1", vec![Evidence::new("note", "admit")]);
@@ -5313,7 +6237,7 @@ mod tests {
     }
 
     #[test]
-    fn committed_receipt_duplicate_identity_is_a_hard_error() {
+    fn committed_extraction_still_rejects_direct_duplicate_ids() {
         let (root, _repo, _cap) = seeded_workspace_repo_with_code("committed-duplicate", "src/store.rs", "pub fn admit() {}\n");
         let receipt = sealed_receipt("committed-duplicate-1", vec![Evidence::new("note", "admit")]);
         let gate = root.join("gates/receipts/gate-duplicate");
@@ -7074,46 +7998,29 @@ mod tests {
     //    `--ignored`) -- gate-ll-4/gate-ll-6 extract fully and attest
     //    `admit` from their own real, verified head evidence.
     //
-    //    RM-6 (2026-07-13, stale-ground-truth remediation): gate-ll-9 and
-    //    gate-ll-seal used to carry a genuine (never forged) `ChainFork` --
-    //    two `-0002-pass` receipts each declaring `hash_prev` equal to the
-    //    SAME `-0001` receipt's `hash_self` (exactly the shape
-    //    `check_chain_integrity_genuine_external_shared_predecessor_fork_passes_integrity`
-    //    and `extract_ambiguous_chain_reports_chain_fork_regardless_of_the_receipt_document_prefilter`
-    //    model at the fixture level below -- those tests, and every other
-    //    fixture-driven fork test in this module, are UNTOUCHED by this
-    //    amendment and are what keeps the `ChainFork` DETECTOR itself
-    //    proven; this real-repo test only ever asserted the real corpus's
-    //    OWN historical shape, never the detector's behavior in the
-    //    abstract). RULING HL-R5 (grill R2 r4/r30, Session A S1009376, Luke
-    //    @ 0.A sign-off 2026-07-13) adjudicated that fork (adjudication
-    //    record: `state/ultramap/ADJUDICATION-receipt-chain-fork-PROPOSAL.md`,
-    //    workspace) and both `-0002` receipts were RE-CUT as chain-tip
-    //    successors, each now carrying an explicit `supersedes` evidence
-    //    entry naming the adjudication. The forked ORIGINALS are preserved
-    //    byte-for-byte at
-    //    `gates/receipts/gate-ll-{9,seal}/superseded/*-forked-original.json`
-    //    -- a nested subdirectory `ReceiptExtractor::extract_gate` never
-    //    descends into (its one bounded `cap.read_dir` call lists a single
-    //    gate directory's own direct entries only, filtered to `*.json`
-    //    files -- see this module's own "H5b-cardinality hardening" doc
-    //    section; a subdirectory name never matches `is_json_file`, so it
-    //    is silently, correctly skipped, never recursed into). The live
-    //    `gates/receipts/gate-ll-9/`/`gate-ll-seal/` segments therefore
-    //    contain NO same-hash_prev fork any more -- this test now pins that
-    //    healthy, post-re-cut shape instead of the (now provably stale)
-    //    fork assertion it used to carry.
+    //    RM-6 / Policy A (2026-07-13): HL-R5 re-cut receipts carry exact,
+    //    hash-covered object links declaring which prior receipt they
+    //    supersede. GATE-LL-9-0001 must remain direct because GATE-LL-8
+    //    names its hash; moving it broke the canonical fable verifier and
+    //    was rolled back. The operator therefore ratified committed-only
+    //    typed supersession: immutable, hash-valid, same-gate declarations
+    //    exclude only their target from head candidacy while preserving the
+    //    complete corpus for predecessor verification. The live extractor
+    //    remains topology-only and every abstract fork test remains intact.
+    //    This expensive test pins the real COMMITTED policy-A result across
+    //    gate-ll-9, gate-ll-seal, the preserved lineage, and unaffected
+    //    attesting gates.
     // ======================================================================
 
     #[test]
     #[ignore = "expensive: walks the real gates/receipts/ tree AND runs a full CodeExtractor pass over the workspace; run with --ignored"]
-    fn real_repo_gate_ll_9_and_gate_ll_seal_resolve_healthy_after_the_hl_r5_receipt_re_cut() {
+    fn real_repo_committed_gate_ll_9_and_gate_ll_seal_resolve_under_policy_a() {
         let root = real_workspace_root();
         let repo = RepoAt::discover(&root).expect("discover the real habitat repo");
         let extractor = ReceiptExtractor::new(PathBuf::from("gates/receipts"));
         let extraction = extractor
-            .extract(&repo)
-            .expect("the real gates/receipts/ tree, post-HL-R5 re-cut, must extract without error");
+            .extract_committed(&repo)
+            .expect("the real committed gates/receipts/ tree must honor ratified typed supersession without rewriting history");
 
         for re_cut_gate in ["gate-ll-9", "gate-ll-seal"] {
             let anchor = extraction
@@ -7123,11 +8030,9 @@ mod tests {
                 .unwrap_or_else(|| panic!("{re_cut_gate}'s ReceiptChainHead anchor must be present in the real extraction"));
             assert_eq!(
                 anchor.locator().normalized_name, re_cut_gate,
-                "HL-R5 re-cut (2026-07-13): {re_cut_gate} must resolve to a single, healthy head -- \
-                 its normalized_name must be the PLAIN gate name, never a chain-fork/chain-integrity \
-                 marker -- now that the forked '-0002' original has been re-filed to \
-                 '{re_cut_gate}/superseded/' (a directory ReceiptExtractor never descends into) and \
-                 replaced by its re-cut chain-tip successor; got {:?}",
+                "Policy A (2026-07-13): {re_cut_gate} must resolve to one committed authority head -- \
+                 its normalized_name must be the plain gate name after exact typed supersession \
+                 removes only the ratified target from candidacy; got {:?}",
                 anchor.locator().normalized_name
             );
         }

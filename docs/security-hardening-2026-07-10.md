@@ -115,10 +115,18 @@ For every changed tree:
    soak checks.
 5. Deploy/restart only through the operator-approved runbook; do not reuse the stale receipt.
 
+## Immutable audit authority amendment — Policy A (2026-07-13)
+
+The operator ratified one generic supersession predicate for committed ULTRAMAP audit: a current topology head may supersede an exact receipt in the same gate only through an object-shaped, hash-covered `links` entry with exact lowercase kind `supersedes`. Both source and target must come from the pinned committed snapshot and independently pass receipt-hash verification before the target is excluded from committed head candidacy.
+
+The parser preserves object-versus-string provenance and fails closed on normalized/plain-string claims, wrong case, extra or duplicate members, malformed annotated target values, missing/cross-gate/self targets, non-head sources, sources that are themselves suppressed, duplicate declarations, multiple superseders, and cycles. The target's complete local predecessor lineage verifies before suppression, and the target stays in the full corpus for ownership, predecessor, and hash verification. Live extraction does not interpret supersession. The accepted repository-commit trust residual is RISK-012.
+
+The same audit exposed four duplicate IDs in `gates/receipts/spike`: unsealed construction inputs duplicated their sealed members in `spike-chain.json`. The correction preserves the four input blobs under `spike/inputs/`, updates the producer to mint there, and keeps the unchanged validated chain as the sole direct authority document. Duplicate-ID refusal was not weakened.
+
 ## Residual risk
 
-The authoritative residual list is [`risk-register.md`](risk-register.md). No Critical or High
-finding is open. The material remaining items are:
+The authoritative residual list is [`risk-register.md`](risk-register.md). No unaccepted Critical
+or High finding is open. The material remaining items are:
 
 - a breaking memory-chain format migration is required to include authority/confidence/TTL metadata
   in each capsule hash;

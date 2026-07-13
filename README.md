@@ -193,6 +193,8 @@ edges, derived tombstones) minting its own additive receipt chain segment
 (`GATE-ULTRAMAP` — post-MVP armed-only, never part of the MVP hermetic set).
 Local-file by construction: the noun never touches the daemon socket.
 
+Committed receipt authority is stricter than the live observer. Audit reads one pinned Git snapshot, refuses duplicate IDs/hashes and ambiguous heads, and recognizes `links[].kind = "supersedes"` only as an exact object-shaped, hash-covered, same-gate declaration from a current committed head. The declaration removes only its exact target from committed head candidacy; all receipts remain available for lineage verification. Mutable/live extraction never interprets supersession. GATE-LL-SPIKE keeps unsealed construction receipts under `gates/receipts/spike/inputs/`; only its validated `spike-chain.json` is direct receipt authority.
+
 ## Capacity at a glance
 
 | Dimension | Measure |

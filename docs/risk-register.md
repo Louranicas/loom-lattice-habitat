@@ -364,11 +364,30 @@ no-new-acceptance-authority basis as RISK-010. A hybrid workspace whose root pac
 conservative: it can add extra committed graph content, but it never admits mutable or untracked
 authority into the audited graph.
 
-## ULTRAMAP posture note (2026-07-13) -- not independently security-green
+## RISK-012 -- committed supersession trusts repository commit authority, not an external signer (HIGH, OPERATOR-ACCEPTED)
 
-The 2026-07-12 ULTRAMAP hardening pass closed every HIGH/MEDIUM defect its completed independent
-review rounds raised, but its own receipt records the pass as **PARTIAL / fail-closed; not
-independently security-green**: the final fresh-context independent (SOL) review could not run
-(usage exhaustion), and Deep-Diff-Forge is `available_dirty`, so **GATE-20 is not green**. Per the
-receipt, no final security-green claim is made until the independent seal and the DDF cleanliness
-gate are satisfied. This note tracks that pending posture; it is not itself a residual acceptance.
+Accepted explicitly by the operator on 2026-07-13 as Policy A for the immutable ULTRAMAP receipt
+audit. A principal who can land an arbitrary commit can mint internally consistent source and
+target receipts plus an exact same-gate `links:supersedes` declaration. The implementation limits
+that authority to a pinned committed snapshot and requires strict object shape, current-head
+source, canonical gate/receipt IDs, source/target hash validity, exact local target resolution, and
+no self-link, duplicate declaration, multiple superseder, cycle, or declaration from a source that
+is itself superseded. The target's complete local predecessor lineage verifies before suppression.
+Supersession removes only the target from head candidacy; it cannot delete the target from integrity
+or predecessor verification.
+Mutable/live extraction never interprets the declaration.
+
+This is complete mediation inside the selected repository-authority model, not cryptographic writer
+authentication. Re-open this acceptance before untrusted contributors receive merge access, before
+receipts cross independently administered repositories, or when protected-branch controls cease to
+be the intended adjudication boundary. The stronger replacement is a generic signed or approver-
+allowlisted supersession contract; do not add gate-specific or actor-name exceptions.
+
+## ULTRAMAP posture note (2026-07-13) -- implementation sealed; campaign gates remain
+
+The 2026-07-12 hardening implementation subsequently received a fresh cache-bypassed independent
+SOL seal with no unresolved HIGH/MEDIUM. Policy A and the spike-input authority correction are a
+later change and therefore require their own post-change outside-context seal before inheriting that
+claim. Deep-Diff-Forge remains `available_dirty`, so GATE-20 is not green. No campaign/deployment-
+green claim is made until the real committed audit, post-change judge, DDF cleanliness gate, and
+remaining external roster gates are all satisfied.

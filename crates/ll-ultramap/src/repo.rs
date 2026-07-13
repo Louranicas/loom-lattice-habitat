@@ -2698,7 +2698,7 @@ mod tests {
         let handle = RepoAt::discover(repo.path()).expect("discover");
         let blobs = handle
             .read_regular_blobs_at_head_matching(
-                |path| path.ends_with(".rs"),
+                |path| Path::new(path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rs")),
                 8,
                 1024,
                 2048,
@@ -2719,7 +2719,13 @@ mod tests {
         repo.commit("track symlink");
         let handle = RepoAt::discover(repo.path()).expect("discover");
         assert!(handle
-            .read_regular_blobs_at_head_matching(|path| path.ends_with(".rs"), 8, 1024, 2048, "test")
+            .read_regular_blobs_at_head_matching(
+                |path| Path::new(path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rs")),
+                8,
+                1024,
+                2048,
+                "test",
+            )
             .is_err());
     }
 

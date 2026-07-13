@@ -1443,6 +1443,28 @@ surface is:
    differ; the frozen contract is that `--json` prints exactly
    `serde_json::to_string(&ResolveResult)` (library-bytes == CLI-bytes),
    not a byte-mirror of the human table.
+8. **F12 — committed supersession authority (Policy A, operator-ratified
+   2026-07-13).** Live extraction remains topology-only. Committed audit may
+   exclude a target from head candidacy only when an exact object-shaped
+   `links:supersedes` declaration comes from a current topology head and
+   both source and target are committed in the pinned snapshot, hash-valid,
+   strictly identified, and bound to the same internal/directory gate.
+   Plain normalized strings, malformed/ambiguous targets, extra members,
+   wrong case, non-head sources, sources that are themselves suppressed,
+   multiple superseders, and cycles hard-fail. Every suppressed target's full
+   local predecessor lineage verifies before suppression. Suppressed receipts
+   remain in the full integrity/predecessor corpus. This
+   preserves GATE-LL-8's link to GATE-LL-9-0001 and GATE-LL-SEAL's local
+   predecessor while selecting the ratified successor as authority. The
+   residual trust boundary is repository commit authority rather than an
+   external signature; see `docs/risk-register.md` RISK-012.
+9. **F12 corpus boundary — sealed spike chain versus construction inputs.**
+   `gates/receipts/spike/spike-chain.json` is the sole direct authoritative
+   receipt document. Four byte-preserved, unsealed minting inputs live under
+   `spike/inputs/`, outside the non-recursive committed receipt inventory.
+   The script permanently mints there. Duplicate direct IDs remain a hard
+   error; no sealed/unsealed winner heuristic was added.
 
 Nothing here re-opens the two Main-Loop Conduct Ruling amendments above —
-both match the shipped `receipt.rs`.
+both match the shipped `receipt.rs`, with Policy A recording the later
+operator authority decision rather than rewriting the historical ruling.
