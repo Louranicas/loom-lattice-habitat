@@ -516,6 +516,22 @@ const MAX_CODE_DIRS: usize = 1_000_000;
 /// the same false-"clean" hazard the file-count cap guards against).
 const MAX_WORKSPACE_MEMBERS: usize = 4096;
 
+/// Hard ceiling on the TOTAL member-vs-tracked-path match operations committed
+/// Code extraction will perform (A4-confirm F2b fix). Capping the member COUNT
+/// ([`MAX_WORKSPACE_MEMBERS`]) alone does NOT bound the `DoS`: the cost is the
+/// PRODUCT `members x tracked-.rs-paths`, because `is_committed_member_rust_path`
+/// runs `members.iter().any(..)` for every candidate `.rs` path (up to
+/// `repo::MAX_TREE_ENTRIES = 1_000_000`). At the member cap that product is still
+/// ~4x10^9 prefix-checks — a measured ~150s CPU stall on the `lattice ultramap
+/// audit` path (a benchmark-backed cross-family confirmation FAIL). This budget
+/// bounds the ACTUAL work regardless of how the two factors combine: matching is
+/// abandoned and the extraction refused with a typed
+/// [`crate::error::UltramapError::Parse`] the instant the running product
+/// exceeds it — never a silent truncation. `50_000_000` (~1-2s of matching) is far
+/// above any legitimate workspace (dozens of members x thousands of `.rs` files
+/// ~= 10^5–10^7) yet caps the hostile product to a small constant.
+const MAX_MEMBER_MATCH_OPS: u64 = 50_000_000;
+
 /// The maximum number of `#` characters [`try_raw_string_open`]'s own raw
 /// string/byte-string/C-string prefix lookahead will count before giving up
 /// on treating a `[b|c]?r#+` run as a raw-string OPENER (H6 — see this
@@ -917,14 +933,7 @@ impl CodeExtractor {
         let member_specs = parse_workspace_member_specs(manifest_text, Path::new("Cargo.toml"))?;
         let member_paths: Vec<PathBuf> = member_specs.into_iter().map(PathBuf::from).collect();
 
-        let files = repo
-            .read_regular_blobs_at_head_matching(
-                |tracked| is_committed_member_rust_path(Path::new(tracked), &member_paths),
-                MAX_TOTAL_CODE_FILES,
-                MAX_CODE_FILE_BYTES,
-                MAX_TOTAL_CODE_BYTES,
-                "code",
-            )?
+        let files = read_committed_member_rs_blobs(repo, &member_paths, MAX_MEMBER_MATCH_OPS)?
             .into_iter()
             .map(|(path, bytes)| (PathBuf::from(path), bytes))
             .collect();
@@ -2157,18 +2166,25 @@ fn parse_workspace_member_specs(manifest_text: &str, manifest_path: &Path) -> Re
             });
         }
     };
-    // A4 F2: refuse an attacker-flooded member list BEFORE it is matched against
-    // every tracked path (`is_committed_member_rust_path` is O(members) per
-    // path). Checked here, before the per-member validation walk below, so a
-    // hostile manifest costs O(1) rather than O(members) even to reject.
-    if members.len() > MAX_WORKSPACE_MEMBERS {
+    // A4 F2: refuse an attacker-flooded member list as a cheap FIRST guard
+    // before the per-member validation walk below. This bounds the DECLARED
+    // member count only; it is NOT the DoS ceiling on its own (the true cost is
+    // members x tracked-paths — see the `MAX_MEMBER_MATCH_OPS` work budget in
+    // `read_committed_member_rs_blobs`, the hard bound that closes A4-confirm
+    // F2b). Counted over the DECLARED members, EXCLUDING the implicit `.` a
+    // hybrid `[workspace]`+`[package]` root pushes below: a manifest declaring
+    // exactly `MAX_WORKSPACE_MEMBERS` real members must not be tipped over the
+    // cap by that bookkeeping entry — and a member list containing `.` cannot
+    // drive the quadratic anyway, since `.` matches every path on the first
+    // probe (the `.any` short-circuits).
+    let declared_member_count = members.iter().filter(|member| member.as_str() != ".").count();
+    if declared_member_count > MAX_WORKSPACE_MEMBERS {
         return Err(UltramapError::Parse {
             surface: "workspace-manifest".to_string(),
             path: manifest_path.display().to_string(),
             reason: format!(
-                "workspace declares {} members, exceeding the maximum supported {MAX_WORKSPACE_MEMBERS} \
-                 (member-count DoS guard: every tracked path is matched against every member)",
-                members.len()
+                "workspace declares {declared_member_count} members, exceeding the maximum supported {MAX_WORKSPACE_MEMBERS} \
+                 (member-count DoS guard: every tracked path is matched against every member)"
             ),
         });
     }
@@ -2208,6 +2224,68 @@ fn is_committed_member_rust_path(path: &Path, members: &[PathBuf]) -> bool {
             should_skip_dir_name(&name)
         })
     })
+}
+
+/// Reads every committed `.rs` blob belonging to a workspace member, under a
+/// hard ceiling on the member-vs-path MATCH WORK (A4-confirm F2b).
+///
+/// [`is_committed_member_rust_path`] runs `members.iter().any(..)` for every
+/// candidate `.rs` path, so the cost is the PRODUCT `members x candidate-paths`.
+/// Capping the member COUNT ([`MAX_WORKSPACE_MEMBERS`]) shrinks but does not
+/// bound that product (at the cap it is still ~4x10^9 prefix-checks — a measured
+/// multi-minute stall on the audit path). This funnel bounds the ACTUAL work:
+/// each candidate `.rs` path charges the current member count against
+/// `max_member_match_ops`, and the instant the running total exceeds the budget
+/// the match is abandoned and the whole extraction refused with a typed
+/// [`UltramapError::Parse`] — never a silent truncation (a shorter file set
+/// silently shrinks the graph, the false-"clean" hazard the other budgets guard
+/// against). Non-`.rs` paths do no member iteration and so are never charged,
+/// keeping a `.rs`-sparse tree cheap regardless of member count. `max_ops` is a
+/// parameter (not the bare [`MAX_MEMBER_MATCH_OPS`] constant) purely so a
+/// regression can drive this exact refusal path with a tiny budget instead of
+/// materializing tens of millions of matches.
+fn read_committed_member_rs_blobs(
+    repo: &RepoAt,
+    member_paths: &[PathBuf],
+    max_member_match_ops: u64,
+) -> Result<Vec<(String, Vec<u8>)>, UltramapError> {
+    let member_count = member_paths.len() as u64;
+    let mut match_ops: u64 = 0;
+    let mut over_budget = false;
+    let files = repo.read_regular_blobs_at_head_matching(
+        |tracked| {
+            if over_budget {
+                return false;
+            }
+            let path = Path::new(tracked);
+            // Charge the worst-case member-iteration cost only for the `.rs`
+            // candidates that actually reach `members.iter().any(..)`; a
+            // non-`.rs` path short-circuits before any member is examined.
+            if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("rs")) {
+                match_ops = match_ops.saturating_add(member_count);
+                if match_ops > max_member_match_ops {
+                    over_budget = true;
+                    return false;
+                }
+            }
+            is_committed_member_rust_path(path, member_paths)
+        },
+        MAX_TOTAL_CODE_FILES,
+        MAX_CODE_FILE_BYTES,
+        MAX_TOTAL_CODE_BYTES,
+        "code",
+    )?;
+    if over_budget {
+        return Err(UltramapError::Parse {
+            surface: "code".to_string(),
+            path: "Cargo.toml".to_string(),
+            reason: format!(
+                "committed workspace member-matching exceeded {max_member_match_ops} operations \
+                 (member-count x tracked-`.rs`-path DoS guard: reduce the declared members or the tree size)"
+            ),
+        });
+    }
+    Ok(files)
 }
 
 /// Reads and parses `workspace_root`'s own `Cargo.toml` directly (H1 fix,
@@ -2499,9 +2577,10 @@ mod tests {
     use super::{
         collect_rs_file_bytes, collect_rs_file_bytes_capped, collect_rs_files_via_fd, discover_member_roots, extract_file_structural, map_fd_err, open_dir_at,
         open_existing_dir_chain, parse_char_escape, prescan_bracket_depth, qualify, repo_relative, run_on_bounded_stack, should_skip_dir_name,
-        parse_workspace_member_specs, skip_char_or_lifetime, try_raw_string_open, type_base_name, validate_member_root, CodeExtractor,
-        MAX_CODE_FILE_BYTES, MAX_MOD_NESTING_DEPTH,
-        MAX_CODE_DIR_DEPTH, MAX_RAW_NESTING_DEPTH, MAX_RAW_STRING_HASHES, MAX_TOTAL_CODE_BYTES, MAX_TOTAL_CODE_FILES, MAX_WORKSPACE_MEMBERS,
+        parse_workspace_member_specs, read_committed_member_rs_blobs, skip_char_or_lifetime, try_raw_string_open, type_base_name,
+        validate_member_root, CodeExtractor, MAX_CODE_FILE_BYTES, MAX_MOD_NESTING_DEPTH,
+        MAX_CODE_DIR_DEPTH, MAX_MEMBER_MATCH_OPS, MAX_RAW_NESTING_DEPTH, MAX_RAW_STRING_HASHES, MAX_TOTAL_CODE_BYTES, MAX_TOTAL_CODE_FILES,
+        MAX_WORKSPACE_MEMBERS,
     };
     use crate::anchor::{AnchorKind, Confidence, Surface, VersionedSurface};
     use crate::edge::Relation;
@@ -3410,6 +3489,67 @@ pub fn build_payload(name: &str) -> String {
         let specs = parse_workspace_member_specs(&manifest, Path::new("Cargo.toml"))
             .expect("a member list exactly at the cap must still be admitted");
         assert_eq!(specs.len(), MAX_WORKSPACE_MEMBERS);
+    }
+
+    #[test]
+    fn parse_workspace_member_specs_counts_the_cap_over_declared_members_not_the_implicit_dot() {
+        // A4-confirm regression (gpt-lens4 LOW): a hybrid `[workspace]`+`[package]`
+        // root pushes an implicit `.` member. A manifest declaring EXACTLY
+        // MAX_WORKSPACE_MEMBERS real members must not be tipped over the cap by
+        // that bookkeeping entry. (A member list containing `.` cannot drive the
+        // quadratic anyway — `.` matches every path on the first probe.)
+        let mut manifest = workspace_manifest_with_member_count(MAX_WORKSPACE_MEMBERS);
+        manifest.push_str("[package]\nname = \"root\"\nversion = \"0.0.0\"\n");
+        let specs = parse_workspace_member_specs(&manifest, Path::new("Cargo.toml"))
+            .expect("a hybrid manifest with exactly the cap in explicit members must still be admitted");
+        // MAX real members plus the implicit `.` the hybrid root contributes.
+        assert_eq!(specs.len(), MAX_WORKSPACE_MEMBERS + 1);
+        assert!(specs.iter().any(|member| member == "."), "the hybrid root's implicit `.` must be present");
+    }
+
+    // A4-confirm F2b — the member-vs-path MATCH WORK is hard-bounded.
+    //
+    // Capping the member COUNT alone leaves the DoS: cost is members x candidate
+    // `.rs` paths, so even at the count cap (4096 x up to 1_000_000) a crafted
+    // committed Cargo.toml stalls `lattice ultramap audit` for minutes (a
+    // benchmark-backed cross-family confirmation FAIL). `read_committed_member_rs_blobs`
+    // charges each `.rs` candidate against `MAX_MEMBER_MATCH_OPS` and refuses the
+    // instant the running product exceeds it. These drive that production funnel
+    // with a tiny injected budget (the real constant is far too large to trip in
+    // a unit test) — a refactor dropping the budget check fails here.
+
+    #[test]
+    fn read_committed_member_rs_blobs_refuses_when_the_match_work_exceeds_the_budget() {
+        // A committed repo with a real `.rs` file, matched against members that do
+        // NOT contain it, so every `.rs` candidate iterates the whole member list.
+        let (_repo, handle) = seed_single_crate_repo("member-match-budget-trip", "pub fn f() {}\n");
+        let members = vec![PathBuf::from("no-match-a"), PathBuf::from("no-match-b"), PathBuf::from("no-match-c")];
+        // Budget 2 < member_count 3, so the first `.rs` candidate (src/lib.rs)
+        // already overruns it.
+        let err = read_committed_member_rs_blobs(&handle, &members, 2)
+            .expect_err("member-matching over the work budget must be refused, never run unbounded");
+        match err {
+            UltramapError::Parse { reason, .. } => assert!(
+                reason.contains("member-matching exceeded") || reason.contains("DoS guard"),
+                "expected the match-work refusal reason, got {reason:?}"
+            ),
+            other => panic!("expected a Parse refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn read_committed_member_rs_blobs_admits_a_normal_repo_under_a_generous_budget() {
+        // The work budget must bound hostile floods WITHOUT rejecting a normal
+        // repo: one `.rs` file under the `.` member, generous budget, is admitted.
+        let (_repo, handle) = seed_single_crate_repo("member-match-budget-ok", "pub fn f() {}\n");
+        let members = vec![PathBuf::from(".")];
+        let files = read_committed_member_rs_blobs(&handle, &members, MAX_MEMBER_MATCH_OPS)
+            .expect("a normal repo under a generous match-work budget must be admitted");
+        assert!(
+            files.iter().any(|(path, _)| path == "src/lib.rs"),
+            "the committed src/lib.rs must be extracted, got {:?}",
+            files.iter().map(|(p, _)| p).collect::<Vec<_>>()
+        );
     }
 
     #[test]
