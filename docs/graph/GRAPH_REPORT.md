@@ -1,5 +1,15 @@
 # Graph Report
 
+> **Coverage status (2026-07-13):** this report and its sibling artifacts
+> (`graph.json`, `graph.html`, `graph.svg`) were last generated on 2026-07-11
+> (commit `40ebb97`), before the `ll-ultramap` crate landed. They therefore
+> omit `ll-ultramap` entirely (no `FederatedGraph`, `TombstoneClass`,
+> `SurfaceExtractor`, or any other of its symbols). No in-repo generator
+> exists for these artifacts (nothing in `scripts/` or the `justfile`
+> produces them); bringing coverage current requires re-running the external
+> graph tooling that produced them against a checkout that includes
+> `crates/ll-ultramap`.
+
 - Nodes: 10635
 - Edges: 11604
 - Communities: 9483

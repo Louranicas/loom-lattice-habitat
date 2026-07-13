@@ -417,14 +417,28 @@ fn schema_nouns_p7() -> Vec<NounSchema> {
     ]
 }
 
+/// The ULTRAMAP federation-lens noun (`DESIGN_ULTRAMAP_P0.md` §18 — see
+/// `cmd::ultramap`): landed, real, and wired into `bin/lattice.rs`'s
+/// `TopCommand`. Local-file, never the daemon socket.
+fn schema_nouns_ultramap() -> Vec<NounSchema> {
+    vec![NounSchema {
+        noun: "ultramap",
+        about: "Derived federation lens: symbol resolution with source-typed freshness \
+                (`resolve`) and the P0 typed-multigraph audit (`audit`).",
+        reachable_at_top_level: true,
+        command: Some(noun_command::<crate::cmd::ultramap::UltramapAction>("ultramap")),
+    }]
+}
+
 /// Every noun this build's schema export reports on, in the same order
 /// `docs/agent-guide.md`'s Concept Model + P7 sections introduce them:
 /// Socket-API-backed nouns, then onboarding/ops nouns, then the P7 nouns
-/// this fiber audits.
+/// this fiber audits, then the ULTRAMAP lens noun.
 fn schema_nouns() -> Vec<NounSchema> {
     let mut nouns = schema_nouns_socket();
     nouns.extend(schema_nouns_ops());
     nouns.extend(schema_nouns_p7());
+    nouns.extend(schema_nouns_ultramap());
     nouns
 }
 
@@ -1197,6 +1211,45 @@ mod tests {
             let count = schema_nouns().iter().filter(|n| n.noun == name).count();
             assert_eq!(count, 1, "noun `{name}` must appear exactly once");
         }
+    }
+
+    #[test]
+    fn schema_nouns_contains_ultramap_exactly_once_reachable_at_the_top_level() {
+        let nouns = schema_nouns();
+        assert_eq!(
+            nouns.iter().filter(|n| n.noun == "ultramap").count(),
+            1,
+            "noun `ultramap` must appear exactly once"
+        );
+        let noun = nouns.into_iter().find(|n| n.noun == "ultramap").expect("missing noun `ultramap`");
+        assert!(noun.reachable_at_top_level, "`ultramap` should be reachable_at_top_level=true");
+    }
+
+    #[test]
+    fn schema_json_ultramap_has_exactly_the_two_real_verbs() {
+        let schema = schema_json();
+        let ultramap = find_noun(&schema, "ultramap");
+        let verbs: Vec<&str> = ultramap["verbs"]
+            .as_array()
+            .expect("verbs array")
+            .iter()
+            .filter_map(|v| v["verb"].as_str())
+            .collect();
+        assert_eq!(verbs, vec!["resolve", "audit"]);
+    }
+
+    #[test]
+    fn schema_json_ultramap_audit_since_flag_is_required() {
+        let schema = schema_json();
+        let ultramap = find_noun(&schema, "ultramap");
+        let audit = find_verb(ultramap, "audit");
+        let args = audit["args"].as_array().expect("args array");
+        let since = args
+            .iter()
+            .find(|a| a["name"] == "since")
+            .expect("`audit` must expose a `since` arg");
+        assert_eq!(since["required"], true);
+        assert_eq!(since["long"], "since");
     }
 
     #[test]

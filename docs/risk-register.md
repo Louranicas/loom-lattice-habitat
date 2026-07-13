@@ -28,7 +28,8 @@ a successor whose reviewed digest and independently hashed cross-family verdict 
 `scripts/security-gate.sh --json` checks can authorize the current tree.
 
 No Critical or High residual is open. Current accepted/deferred residuals are RISK-002,
-RISK-003, and RISK-005 through RISK-009 below. Closed historical findings are retained for audit
+RISK-003, and RISK-005 through RISK-011 below (RISK-010 and RISK-011 appended 2026-07-13 from the
+ULTRAMAP hardening pass — see their entries). Closed historical findings are retained for audit
 provenance under `HIST-*` identifiers so they cannot be confused with the open register.
 
 As of this writing, **zero STRIDE/secrets findings exist** on the real tree (the sole prior Medium
@@ -344,3 +345,30 @@ multi-user deployment, container port forwarding, or remote transport is permitt
 TCP client boundary with an owner-only Unix socket and `SO_PEERCRED`, or introduce a managed client
 credential with rotation and update every caller. Loopback binding alone must not be presented as
 per-process authentication.
+
+## RISK-010 -- ULTRAMAP repository pathname-identity race between separate Git invocations (LOW, accepted in the 2026-07-12 ULTRAMAP hardening receipt)
+
+Recorded 2026-07-13 per this register's own Medium/Low append law from
+`state/ultramap/ZENGUARD-HARDENING-RECEIPT-2026-07-12.md` ("Operational residual"); the acceptance
+decision and rationale live in that receipt — this entry adds visibility, not new acceptance
+authority. A sufficiently privileged concurrent actor can replace the repository's pathname
+identity between separate Git invocations of the ULTRAMAP audit; object-level operations otherwise
+pin the commit and fail closed. Revisit if the audit is ever run on a host where another
+principal can move or swap the repository path mid-run.
+
+## RISK-011 -- ULTRAMAP root-package `.` conservative over-inclusion (LOW, accepted in the 2026-07-12 ULTRAMAP hardening receipt)
+
+Recorded 2026-07-13 from the same receipt ("Conservative coverage residual"), on the same
+no-new-acceptance-authority basis as RISK-010. A hybrid workspace whose root package is the member
+`.` can over-include committed Rust that sits outside Cargo target roots. The failure direction is
+conservative: it can add extra committed graph content, but it never admits mutable or untracked
+authority into the audited graph.
+
+## ULTRAMAP posture note (2026-07-13) -- not independently security-green
+
+The 2026-07-12 ULTRAMAP hardening pass closed every HIGH/MEDIUM defect its completed independent
+review rounds raised, but its own receipt records the pass as **PARTIAL / fail-closed; not
+independently security-green**: the final fresh-context independent (SOL) review could not run
+(usage exhaustion), and Deep-Diff-Forge is `available_dirty`, so **GATE-20 is not green**. Per the
+receipt, no final security-green claim is made until the independent seal and the DDF cleanliness
+gate are satisfied. This note tracks that pending posture; it is not itself a residual acceptance.

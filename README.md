@@ -19,7 +19,7 @@ permission-classed and every mutating action minting a hash-chain receipt.
 > implemented and individually gated; the full gate chain
 > (`GATE-LL-0 … GATE-LL-9 → GATE-LL-SEAL`) is minted and independently
 > re-verifiable from the receipts in `gates/receipts/`. **20 workspace
-> packages · 10,310 tests / 0 failures · ~201k lines of Rust ·
+> packages · 10,313 tests / 0 failures · ~201k lines of Rust ·
 > `#![forbid(unsafe_code)]` everywhere · zero clippy warnings at pedantic.**
 > Toolchain pinned (Rust 1.95.0, edition 2021). MIT licensed.
 
@@ -198,7 +198,7 @@ Local-file by construction: the noun never touches the daemon socket.
 | Dimension | Measure |
 | --- | --- |
 | Workspace packages | **20** (15 library crates · 3 ops crates · 2 WASM plugins) |
-| Tests | **10,310 passed / 0 failed** (10,280 host + 30 doctests, `cargo test --workspace`) |
+| Tests | **10,313 passed / 0 failed** (10,283 host + 30 doctests, `cargo test --workspace`) |
 | Rust source | ~201,000 lines |
 | Unsafe code | **zero** — `#![forbid(unsafe_code)]` in every crate |
 | Lint wall | `clippy::all` + selected pedantic set, `-D warnings`; `unwrap`/`expect` denied outside tests |
