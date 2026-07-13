@@ -3601,6 +3601,46 @@ pub fn build_payload(name: &str) -> String {
     }
 
     #[test]
+    fn discover_member_roots_refuses_a_fifo_workspace_manifest_without_blocking() {
+        // Session-B CONFIRMATION-round SHO residual (R-cov, MEDIUM), verbatim
+        // vector, pinned AT THE CALL SITE: `fdio` unit tests already proved the
+        // funnel refuses a FIFO, but nothing proved `discover_member_roots`
+        // actually reaches that funnel. A FIFO at the workspace-root manifest
+        // must be REFUSED promptly, never block workspace discovery at open(2)
+        // waiting for a writer that will never come. The test itself is the
+        // no-hang proof: under the pre-fix path-based `read_to_string` it would
+        // never return.
+        let repo = ScratchRepo::new("discover-roots-fifo-manifest");
+        repo.init();
+        let manifest = repo.path().join("Cargo.toml");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&manifest)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo must succeed to seed the fixture");
+        match discover_member_roots(repo.path()) {
+            Err(UltramapError::UnsafeTarget { path }) => assert!(path.ends_with("Cargo.toml"), "the refusal must name the manifest, got {path}"),
+            other => panic!("expected UnsafeTarget for a FIFO workspace manifest, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn discover_member_roots_refuses_a_symlinked_workspace_manifest_and_never_reads_through_it() {
+        // Same confirmation-round residual, second verbatim vector: a symlinked
+        // workspace manifest must be refused (O_NOFOLLOW), not silently followed
+        // to a manifest the repo does not actually contain -- which would let an
+        // attacker redirect member discovery to an arbitrary member list.
+        let repo = ScratchRepo::new("discover-roots-symlinked-manifest");
+        repo.init();
+        repo.write_file("elsewhere.toml", "[workspace]\nmembers = [\"smuggled\"]\n");
+        std::os::unix::fs::symlink("elsewhere.toml", repo.path().join("Cargo.toml")).expect("seed symlinked manifest");
+        match discover_member_roots(repo.path()) {
+            Err(UltramapError::UnsafeTarget { path }) => assert!(path.ends_with("Cargo.toml"), "the refusal must name the manifest, got {path}"),
+            other => panic!("expected UnsafeTarget for a symlinked workspace manifest, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn discover_member_roots_over_a_zero_member_workspace_is_empty() {
         let repo = ScratchRepo::new("discover-roots-empty");
         repo.init();
