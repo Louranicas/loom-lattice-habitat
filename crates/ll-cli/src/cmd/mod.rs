@@ -55,6 +55,13 @@
 //! mutating anything; `approve` always refuses). Both are local-file nouns
 //! at this build phase (never the daemon socket) — see [`snapshot`]'s own
 //! module docs for the honest, disclosed reason.
+//!
+//! ULTRAMAP/P0 ADDS (`DESIGN_ULTRAMAP_P0.md` §18, fiber F14): [`ultramap`]
+//! (`ultramap resolve --symbol X [--json]`) — composes `ll-ultramap`'s
+//! Versioned federation lens directly over the repository discovered at
+//! the current working directory, local-file, never the daemon socket. See
+//! [`ultramap`]'s own module docs for the full contract (exit codes,
+//! `--json` parity, default surface paths).
 
 pub mod agent;
 pub mod bay;
@@ -78,6 +85,7 @@ pub mod runbook;
 pub mod skill;
 pub mod snapshot;
 pub mod status;
+pub mod ultramap;
 pub mod wait;
 pub mod watch;
 
@@ -227,6 +235,11 @@ mod tests {
             query: "x".to_string(),
         };
         let _ = crate::cmd::graph::GraphAction::Export;
+        let _ = crate::cmd::ultramap::UltramapAction::Resolve {
+            symbol: "x".to_string(),
+            force_resolve: false,
+            tier: None,
+        };
         // `metabolize` has no verb sub-enum (a flag pair on the noun
         // itself, per its own module docs) -- reachability is a function
         // pointer, never invoked here (calling it would touch the real

@@ -240,3 +240,14 @@ build_phase = "P0 only — throwaway"
 owns = "substrate-capability spike: Mouse delivery / plugin-driven focus / plugin->daemon channel / badge injection proofs (GATE-LL-SPIKE)"
 source = "GAP-4 (L23) + R-6 (L84)"
 status = "TBC-at-T0.0 — 'throwaway' packaging is unsettled: temporary workspace member (removed before GATE-LL-0 final assert) vs out-of-workspace scratch crate. Either way it is NOT part of the canonical 18 and MUST NOT appear in members.txt at seal. CONFIRMED at T0.0 (this fiber, 2026-07-06): out-of-workspace scratch crate (`spike/`, own `[workspace]` empty table to detach) per DESIGN_P0.md §2 — NEVER a workspace member; F8/T0.7 owns `spike/**`."
+
+# ── ULTRAMAP derived federation lens (P0 spike, additive to the canonical 18
+# — ULTRAMAP-20260711; scaffolded by F0 per DESIGN_ULTRAMAP_P0.md §20/§21) ──
+
+[[member]]
+name = "ll-ultramap"
+kind = "lib"
+scaffold = "P0/ULTRAMAP-20260711"
+build_phase = "ULTRAMAP-P0"
+owns = "derived federation lens: Anchor/Edge/FederatedGraph, net-new typed-multigraph audit (bidi + dangling + derived tombstones, U-17), Versioned SurfaceExtractors (code/just/runbook/receipt/census), resolve + honest Freshness stamp"
+source = "CODEBASE_DEPLOYMENT_FRAMEWORK_ULTRAMAP_20260711 §6 + DESIGN_ULTRAMAP_P0.md"
