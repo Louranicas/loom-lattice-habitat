@@ -88,19 +88,18 @@
 //!    encountered — in the overwhelmingly common case every matched anchor
 //!    shares one `as_of` (one extraction pass), so a query with many matches
 //!    now shells `git diff` at most once, not once per match.
-//! 4. **The reverse-inferred-evidence index is built only when there is at
-//!    least one match (L4#2, partial).** [`resolve_symbol`] now returns
-//!    immediately for an empty match set, before ever calling
-//!    [`build_inferred_to_index`] or [`RepoAt::open_read_capability`] — a
-//!    symbol that resolves to nothing now costs nothing beyond the name
-//!    lookup itself. [`build_inferred_to_index`]'s own per-call cost (a scan
-//!    over every `CensusNode` anchor, each consulting
-//!    [`crate::graph::FederatedGraph::inferred_from`]) is **not** fully
-//!    closed here: a true O(edges) fix requires
-//!    [`crate::graph::FederatedGraph`] to expose a `to`-keyed adjacency
-//!    index or a bulk inferred-edge iterator, which is `graph.rs` — a
-//!    separate fiber's lease, out of this file's boundary. This remains a
-//!    tracked, disclosed residual, not a silent gap.
+//! 4. **Inferred evidence is looked up per matched anchor, never rebuilt
+//!    per call (L4#2, closed).** [`resolve_symbol`] returns immediately for
+//!    an empty match set, before ever calling [`collect_inferred_evidence`]
+//!    or [`RepoAt::open_read_capability`] — a symbol that resolves to
+//!    nothing costs nothing beyond the name lookup itself. For a non-empty
+//!    match set, [`collect_inferred_evidence`] consults
+//!    [`crate::graph::FederatedGraph::inferred_to`] — the `to`-keyed
+//!    adjacency index `graph.rs` maintains once at build time, added for
+//!    exactly this call site — so per-query cost scales with the matched
+//!    anchors' own in-degree, never with the whole graph's anchor/edge
+//!    count. (An earlier revision reconstructed a whole-graph reverse index
+//!    on every call — the disclosed residual this closes.)
 //!
 //! # The `content_digest` recomputation contract this module now enforces
 //!
@@ -493,13 +492,12 @@ pub fn resolve_symbol(
 
     let capability = repo.open_read_capability()?;
     let mut diff_cache = DiffCache::new(repo);
-    let inferred_index = build_inferred_to_index(graph);
 
     let mut matches = Vec::with_capacity(matched_anchors.len());
     for anchor in matched_anchors {
         let freshness = stamp_freshness(anchor, repo, &capability, &mut diff_cache)?;
         let attesting = collect_attesting(graph, anchor);
-        let inferred_evidence = inferred_index.get(&anchor.id()).cloned().unwrap_or_default();
+        let inferred_evidence = collect_inferred_evidence(graph, &anchor.id());
         matches.push(Resolution {
             anchor: anchor.clone(),
             freshness,
@@ -980,29 +978,31 @@ fn collect_attesting(graph: &FederatedGraph, anchor: &Anchor) -> Vec<AttestingEd
         .collect()
 }
 
-/// Builds a `to -> evidence` reverse index over every Inferred `CensusEdge`
-/// in `graph`, scanning only `CensusNode`-kind source anchors (see this
-/// module's own doc comment, "Why `inferred_evidence` only ever scans
-/// `CensusNode` anchors" in the historical design note, for why this is
-/// complete for real census data). Only ever called when
-/// [`resolve_symbol`] already has at least one match to stamp (L4#2) —
-/// never unconditionally.
-fn build_inferred_to_index(graph: &FederatedGraph) -> BTreeMap<AnchorId, Vec<InferredRef>> {
-    let mut index: BTreeMap<AnchorId, Vec<InferredRef>> = BTreeMap::new();
-    for anchor in graph.anchors() {
-        if !matches!(anchor.locator().kind, AnchorKind::CensusNode) {
-            continue;
-        }
-        for edge in graph.inferred_from(&anchor.id()) {
-            let entry = InferredRef {
-                from: edge.from,
-                raw_relation: edge.raw_relation.clone(),
-                from_path: source_path_of(graph, &edge.from),
-            };
-            index.entry(edge.to).or_default().push(entry);
-        }
-    }
-    index
+/// Collects the Inferred census evidence targeting `id` via
+/// [`FederatedGraph::inferred_to`] — the `to`-keyed adjacency index
+/// `graph.rs` maintains once at build time — so each matched anchor's
+/// evidence costs its own in-degree, never a scan over every anchor and
+/// inferred edge in the graph. Only edges whose SOURCE anchor is a present
+/// `CensusNode`-kind anchor qualify (see this module's own doc comment,
+/// "Why `inferred_evidence` only ever scans `CensusNode` anchors" in the
+/// historical design note, for why that boundary is complete for real
+/// census data). Only ever called when [`resolve_symbol`] already has at
+/// least one match to stamp (L4#2) — never unconditionally.
+fn collect_inferred_evidence(graph: &FederatedGraph, id: &AnchorId) -> Vec<InferredRef> {
+    graph
+        .inferred_to(id)
+        .into_iter()
+        .filter(|edge| {
+            graph
+                .anchor(&edge.from)
+                .is_some_and(|from| matches!(from.locator().kind, AnchorKind::CensusNode))
+        })
+        .map(|edge| InferredRef {
+            from: edge.from,
+            raw_relation: edge.raw_relation.clone(),
+            from_path: source_path_of(graph, &edge.from),
+        })
+        .collect()
 }
 
 /// `graph.anchor(id)`'s `source_path`, or an empty string when `id` does not
@@ -1020,7 +1020,7 @@ fn source_path_of(graph: &FederatedGraph, id: &AnchorId) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_inferred_to_index, collect_attesting, match_anchors, qualifier_matches, resolve_live,
+        collect_attesting, collect_inferred_evidence, match_anchors, qualifier_matches, resolve_live,
         resolve_symbol, source_path_of, stamp_freshness, AttestingEdge, DiffCache, Freshness, InferredRef,
         Resolution,
     };
@@ -2561,7 +2561,7 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // Private-helper unit tests (collect_attesting / build_inferred_to_index
+    // Private-helper unit tests (collect_attesting / collect_inferred_evidence
     // / source_path_of) exercised directly, independent of resolve_symbol.
     // ------------------------------------------------------------------
 
@@ -2594,22 +2594,24 @@ mod tests {
     }
 
     #[test]
-    fn build_inferred_to_index_ignores_non_census_source_anchors() {
+    fn collect_inferred_evidence_ignores_non_census_source_anchors() {
         // A hand-constructed CensusEdge whose `from` is a Code-kind anchor
         // (something the real CensusExtractor never produces) must not
-        // leak into the reverse index — proves the documented CensusNode-
-        // only scan boundary explicitly.
+        // leak into the evidence — proves the documented CensusNode-only
+        // boundary explicitly.
         let as_of = current_head_commit();
         let source = code_anchor("crates/aa/src/lib.rs", "helper", &as_of);
         let target = code_anchor("crates/aa/src/lib.rs", "admit", &as_of);
         let ce = CensusEdge::new(source.id(), target.id(), "calls".to_string(), 1.0);
         let graph = build_graph(vec![source, target.clone()], vec![], vec![ce], &as_of);
-        let index = build_inferred_to_index(&graph);
-        assert!(!index.contains_key(&target.id()), "a non-CensusNode source must never populate the reverse index");
+        assert!(
+            collect_inferred_evidence(&graph, &target.id()).is_empty(),
+            "a non-CensusNode source must never yield inferred evidence"
+        );
     }
 
     #[test]
-    fn build_inferred_to_index_groups_multiple_edges_to_the_same_target() {
+    fn collect_inferred_evidence_groups_multiple_edges_to_the_same_target() {
         let as_of = current_head_commit();
         let target = census_anchor("crates/x/src/y.rs", "target_fn", &as_of);
         let caller_a = census_anchor("crates/x/tests/a.rs", "test_a", &as_of);
@@ -2617,16 +2619,15 @@ mod tests {
         let ce_a = CensusEdge::new(caller_a.id(), target.id(), "calls".to_string(), 1.0);
         let ce_b = CensusEdge::new(caller_b.id(), target.id(), "calls".to_string(), 1.0);
         let graph = build_graph(vec![target.clone(), caller_a, caller_b], vec![], vec![ce_a, ce_b], &as_of);
-        let index = build_inferred_to_index(&graph);
-        let hits = index.get(&target.id()).expect("target has evidence");
-        assert_eq!(hits.len(), 2);
+        assert_eq!(collect_inferred_evidence(&graph, &target.id()).len(), 2);
     }
 
     #[test]
-    fn build_inferred_to_index_empty_graph_is_empty() {
+    fn collect_inferred_evidence_empty_graph_is_empty() {
         let as_of = current_head_commit();
+        let orphan = census_anchor("crates/x/src/y.rs", "target_fn", &as_of);
         let graph = build_graph(vec![], vec![], vec![], &as_of);
-        assert!(build_inferred_to_index(&graph).is_empty());
+        assert!(collect_inferred_evidence(&graph, &orphan.id()).is_empty());
     }
 
     #[test]

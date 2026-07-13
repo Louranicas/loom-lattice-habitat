@@ -182,8 +182,9 @@ use crate::anchor::{
 use crate::edge::Provenance;
 use crate::error::UltramapError;
 use crate::extract::census::repo_relative_string;
+use crate::extract::map_fdio_err;
 use crate::extract::private::Sealed;
-use crate::fdio::{self, FdIoError};
+use crate::fdio;
 use crate::repo::RepoAt;
 
 use super::{Extraction, SurfaceExtractor};
@@ -636,21 +637,6 @@ fn read_dump_bytes(dump_path: &Path) -> Result<Option<Vec<u8>>, UltramapError> {
         Err(err) => return Err(map_fdio_err(err)),
     };
     fdio::read_file_no_follow(&dir_fd, filename, dump_path, fdio::DEFAULT_MAX_READ_BYTES).map_err(map_fdio_err)
-}
-
-/// Maps [`FdIoError`], a pure mechanism error, into this crate's public
-/// [`UltramapError`] via a small, explicit `match` — never a blanket
-/// `From` impl (`DESIGN_ULTRAMAP_P0.md` §3/§7: `fdio` stays a pure
-/// mechanism with no policy opinion about this crate's error shape).
-fn map_fdio_err(err: FdIoError) -> UltramapError {
-    match err {
-        FdIoError::UnsafeTarget { path } => UltramapError::UnsafeTarget { path },
-        FdIoError::Io { path, reason, .. } => UltramapError::Io { path, reason },
-        FdIoError::TooLarge { path, limit } => UltramapError::Io {
-            path,
-            reason: format!("content exceeds the maximum read size of {limit} bytes"),
-        },
-    }
 }
 
 // ============================================================================
@@ -1410,10 +1396,14 @@ mod tests {
     }
 
     #[test]
-    fn extract_vendored_dump_module_path_is_the_real_absolute_justfile_path() {
+    fn extract_vendored_dump_module_path_is_the_dumps_recorded_source_verbatim() {
         let repo = RepoAt::discover(&workspace_root()).expect("discover the real habitat repo");
+        let raw = std::fs::read_to_string(fixtures_dir().join("vendored-dump.json")).expect("read vendored dump");
+        let dump = JustDump::parse(&raw).expect("vendored dump parses");
+        let recorded_source = dump.source.as_deref().expect("the vendored dump records a source");
         let extraction = extract_over(&repo, fixtures_dir().join("vendored-dump.json"), workspace_root()).expect("extracts");
-        assert!(extraction.anchors().iter().all(|a| a.locator().module_path.ends_with("loom-lattice-habitat/justfile")));
+        assert!(extraction.anchors().iter().all(|a| a.locator().module_path == recorded_source));
+        assert_eq!(recorded_source, "justfile");
     }
 
     #[test]

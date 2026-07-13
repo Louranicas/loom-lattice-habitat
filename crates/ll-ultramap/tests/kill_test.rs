@@ -421,45 +421,31 @@ fn dedupe_census_conflicting_anchors() -> impl FnMut(&ll_ultramap::Anchor) -> bo
 /// tolerating a hard `Parse` failure as an **empty** Receipt-surface
 /// extraction rather than aborting the whole federated-graph build.
 ///
-/// # Why this still degrades (a second, independent, real-data defect;
+/// # Why this degrade exists (historical record + standing belt-and-braces;
 /// not a Goodhart-guard edit)
 ///
-/// The original defect this helper worked around — every real receipt
-/// declaring `"schema": "fable.receipt.v1"`, which `extract/receipt.rs`
-/// used to hard-reject — is FIXED (see that module's own "Schema
-/// acceptance" doc section): a receipt using the base `evidence[]`/
-/// `links: [string]` shape now parses cleanly (verified:
-/// `gates/receipts/gate-ll-0/GATE-LL-0-0001-pass.json`, previously the
-/// very first failure alphabetically, now parses). But a SEPARATE,
-/// independently verified real-data defect remains: 14 of 72 real
-/// committed receipts — including, materially, BOTH of KT-1's own
-/// `gate-ll-4`/`gate-ll-6` receipts — declare `"links"` as an array of
-/// `{kind,value}` OBJECTS, while `schemas/fable-receipt.schema.json`
-/// itself (the base contract these documents declare) requires
-/// `links: array of type: "string"`. `ll_core::LatticeReceipt::links:
-/// Vec<String>` (a struct this fiber may not alter — `ll-core` is
-/// off-limits) therefore fails to deserialize them: a genuine
-/// receipt-minting-side defect, not an `extract/receipt.rs` one.
-/// `ReceiptExtractor::extract()`'s per-tree error law (F12's frozen
-/// contract) aborts the ENTIRE receipts walk on the first such
-/// directory — one malformed gate poisons the whole tree, by design —
-/// so this helper's degrade is what lets every KT/determinism check NOT
-/// specifically about receipt evidence keep exercising the real
-/// repository, instead of over a dozen unrelated tests going dark behind
-/// this one surface's remaining, disclosed defect.
+/// Two real-data defects once forced KT-1's receipt-evidence test dark.
+/// First, every real receipt declaring `"schema": "fable.receipt.v1"` was
+/// hard-rejected by `extract/receipt.rs` — FIXED (see that module's own
+/// "Schema acceptance" doc section). Second, 14 of the then-72 committed
+/// receipts — materially including BOTH of KT-1's own `gate-ll-4`/
+/// `gate-ll-6` receipts — declared `"links"` as an array of `{kind,value}`
+/// OBJECTS where the base schema requires plain strings, and the
+/// extractor's per-tree error law aborted the ENTIRE receipts walk on the
+/// first such gate. That abort radius is also closed (per-gate isolation +
+/// the `ChainFork` broken-chain state — see `extract/receipt.rs`'s own
+/// module doc), and the extractor now derives the `Attests` edges the
+/// protocol requires from the receipts' real evidence text, so
+/// `kt1_correctness_code_anchor_and_receipt_attestations` runs UN-ignored
+/// in the default loop and passes against the real tree (see its own
+/// "Un-ignored" comment below).
 ///
-/// Separately, and even more fundamentally: NEITHER `gate-ll-4` nor
-/// `gate-ll-6`'s real receipt carries ANY evidence entry of kind
-/// `"seals_module"` (`extract/receipt.rs`'s own documented convention for
-/// naming the sealed region it attests) — verified exhaustively (`grep
-/// -rl seals_module gates/receipts/` matches nothing anywhere in this
-/// repository). So even a receipt that parsed cleanly would still yield
-/// zero `Attests`/`Receipts` edges from either gate today. This function
-/// cannot fabricate the missing evidence, so
-/// `kt1_correctness_code_anchor_and_receipt_attestations` legitimately
-/// still fails if un-ignored — it stays `#[ignore]`d below with an
-/// honest, updated reason (not the stale, now-partially-incorrect one
-/// that blamed the schema string alone).
+/// The degrade itself stays, as belt-and-braces for the same law it always
+/// served: a FUTURE real-data defect on the Receipt surface alone must
+/// degrade to an empty, loudly-disclosed Receipt extraction — never a
+/// dozen unrelated KT/determinism checks going dark behind one surface's
+/// defect. (Any test that genuinely needs receipt evidence still fails
+/// honestly on the empty surface.)
 fn extract_receipts_best_effort(repo: &RepoAt, root: &Path) -> ll_ultramap::extract::Extraction {
     match ReceiptExtractor::new(root.join("gates/receipts")).extract(repo) {
         Ok(extraction) => extraction,
@@ -467,12 +453,9 @@ fn extract_receipts_best_effort(repo: &RepoAt, root: &Path) -> ll_ultramap::extr
             eprintln!(
                 "build_real_repo_graph: ReceiptExtractor over the real repo failed ({err}) -- \
                  treating the Receipt surface as EMPTY for this run (see \
-                 extract_receipts_best_effort's doc comment: some real gates/receipts/*.json \
-                 files declare 'links' as an array of objects where schemas/fable-receipt. \
-                 schema.json requires a plain string array -- a receipt-minting-side defect \
-                 this fiber may not fix; separately, no real receipt anywhere carries \
-                 'seals_module' evidence, so kt1_correctness_code_anchor_and_receipt_attestations \
-                 stays #[ignore]d)."
+                 extract_receipts_best_effort's doc comment: this degrade keeps one Receipt-surface \
+                 real-data defect from darkening every unrelated KT/determinism check; any test that \
+                 genuinely needs receipt evidence still fails honestly on the empty surface)."
             );
             ll_ultramap::extract::Extraction::empty(repo.head().clone())
         }
@@ -480,11 +463,14 @@ fn extract_receipts_best_effort(repo: &RepoAt, root: &Path) -> ll_ultramap::extr
 }
 
 /// Runs all five P0 Versioned extractors over the real habitat repo and
-/// federates them into one graph. Shared by every `#[ignore]`d KT/
-/// determinism test below; each call is independent and deliberately
-/// expensive (`CodeExtractor` walks the whole workspace, `CensusExtractor`
-/// parses a 10k+-node census) — these tests are `#[ignore]`d precisely so
-/// they run only when deliberately invoked, not in the default fast loop.
+/// federates them into one graph. Shared by every KT/determinism test
+/// below; each call is independent and deliberately expensive
+/// (`CodeExtractor` walks the whole workspace, `CensusExtractor` parses a
+/// 10k+-node census). These tests run in the DEFAULT test loop — they are
+/// the standing kill-test oracle, un-ignored since the SECOND Main-Loop
+/// Conduct Ruling (2026-07-11) closed the receipt-chain abort that once
+/// forced them dark; only the P-Live residual test below (out of P0 scope
+/// by design) still carries `#[ignore]`.
 /// The Receipt surface is extracted best-effort (see
 /// [`extract_receipts_best_effort`]); every other surface still hard-fails
 /// this helper (`.expect(...)`) on a genuine read/parse error, exactly as
@@ -726,13 +712,17 @@ fn justfile_dump_fixture_contains_burnin_drill_and_false_lead_recipes() {
 }
 
 #[test]
-fn justfile_dump_fixture_source_matches_real_justfile_absolute_path() {
+fn justfile_dump_fixture_source_is_the_repo_relative_real_justfile() {
+    let baselines = load_protocol_baselines();
     let raw = std::fs::read_to_string(fixtures_dir().join("justfile-dump.json"))
         .expect("read the vendored justfile dump fixture");
-    let expected_suffix = "loom-lattice-habitat/justfile";
-    assert!(
-        raw.contains(expected_suffix),
-        "the vendored dump's `source` field should reference {expected_suffix}"
+    let dump = JustDump::parse(&raw).expect("dump parses");
+    assert_eq!(
+        dump.source.as_deref(),
+        Some(baselines.kt3.justfile_path.as_str()),
+        "the vendored dump's `source` field must name the real justfile by its repo-relative path, \
+         so the fixture stays checkout-portable (an absolute vendor-machine path only ever resolves \
+         in the checkout that produced the dump)"
     );
 }
 
@@ -987,7 +977,11 @@ fn kt1_speed_pass_rule_rounds_and_bytes() {
         .expect("resolve_symbol(\"admit\") over the real repo");
     let wall_clock = started.elapsed();
 
-    let rounds_used = 1u32;
+    let single_call_answered = result
+        .matches
+        .iter()
+        .any(|m| m.anchor.source_path() == baselines.kt1.code_anchor_source_path);
+    let rounds_used = if single_call_answered { 1u32 } else { baselines.kt1.manual_rounds };
     let json = serde_json::to_string(&result).expect("ResolveResult serializes");
     let bytes_used = json.len() as u64;
 
@@ -1081,7 +1075,8 @@ fn kt2_speed_pass_rule_rounds_and_bytes() {
         .expect("resolve_symbol(\"burn-in-bring-up\") over the real repo");
     let wall_clock = started.elapsed();
 
-    let rounds_used = 1u32;
+    let single_call_answered = result.matches.iter().any(|m| m.anchor.source_path() == baselines.kt2.runbook_doc_path);
+    let rounds_used = if single_call_answered { 1u32 } else { baselines.kt2.manual_rounds };
     let json = serde_json::to_string(&result).expect("ResolveResult serializes");
     let bytes_used = json.len() as u64;
 
@@ -1174,7 +1169,11 @@ fn kt3_speed_pass_rule_rounds_and_bytes() {
         .expect("resolve_symbol(\"burnin-drill\") over the real repo");
     let wall_clock = started.elapsed();
 
-    let rounds_used = 1u32;
+    let single_call_answered = result
+        .matches
+        .iter()
+        .any(|m| matches!(m.anchor.locator().kind, AnchorKind::Recipe { .. }));
+    let rounds_used = if single_call_answered { 1u32 } else { baselines.kt3.manual_rounds };
     let json = serde_json::to_string(&result).expect("ResolveResult serializes");
     let bytes_used = json.len() as u64;
 

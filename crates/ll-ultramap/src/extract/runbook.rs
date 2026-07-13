@@ -98,8 +98,8 @@ use crate::edge::Provenance;
 use crate::error::UltramapError;
 use crate::extract::census::repo_relative_string;
 use crate::extract::private::Sealed;
-use crate::extract::{Extraction, SurfaceExtractor};
-use crate::fdio::{self, read_dir_names, read_file_no_follow, FdIoError};
+use crate::extract::{map_fdio_err, Extraction, SurfaceExtractor};
+use crate::fdio::{self, read_dir_names, read_file_no_follow};
 use crate::repo::{CommitId, DerivationToken, RepoAt};
 
 /// Surface-wide committed Runbook work ceilings. These supplement the Git
@@ -142,7 +142,12 @@ impl RunbookExtractor {
 
     /// Extracts both runbook branches exclusively from blobs in the pinned
     /// commit. Only direct children with the expected extension are admitted;
-    /// working-tree and untracked files are never inspected.
+    /// working-tree and untracked files are never inspected. The inventory
+    /// comes from two git-pathspec-scoped [`RepoAt::list_tree_at_head`]
+    /// listings (one per configured directory), never a whole-repository
+    /// tracked-path walk — the tree listing is already restricted to the two
+    /// small directories the direct-child admission rule below can ever
+    /// accept from.
     ///
     /// # Errors
     ///
@@ -157,7 +162,7 @@ impl RunbookExtractor {
         let mut anchors = Vec::new();
         let mut total_files = 0_usize;
         let mut total_bytes = 0_u64;
-        for tracked in repo.tracked_paths_at_head()? {
+        for tracked in repo.list_tree_at_head(&toml_dir.to_string_lossy())? {
             let path = Path::new(&tracked);
             let Some(parent) = path.parent() else { continue };
             let Some(name) = path.file_name() else { continue };
@@ -168,7 +173,13 @@ impl RunbookExtractor {
                 })?;
                 admit_committed_runbook_size(&mut total_files, &mut total_bytes, bytes.len(), &tracked)?;
                 anchors.push(toml_anchor_from_bytes(&tracked, &bytes, &as_of, &token)?);
-            } else if parent == doc_dir && has_extension(name, "md") {
+            }
+        }
+        for tracked in repo.list_tree_at_head(&doc_dir.to_string_lossy())? {
+            let path = Path::new(&tracked);
+            let Some(parent) = path.parent() else { continue };
+            let Some(name) = path.file_name() else { continue };
+            if parent == doc_dir && has_extension(name, "md") {
                 let bytes = repo.read_blob_at_head(&tracked)?.ok_or_else(|| UltramapError::Git {
                     op: "cat-file".to_string(),
                     reason: format!("tracked runbook doc '{tracked}' vanished from the pinned commit"),
@@ -237,13 +248,13 @@ fn extract_toml_branch(toml_dir: &Path, repo_root: &Path, as_of: &CommitId, toke
     let Some(dir_fd) = open_dir_or_empty(toml_dir)? else {
         return Ok(anchors);
     };
-    let names = read_dir_names(&dir_fd, toml_dir).map_err(map_fdio_error)?;
+    let names = read_dir_names(&dir_fd, toml_dir).map_err(map_fdio_err)?;
     let mut toml_names: Vec<OsString> = names.into_iter().filter(|name| has_extension(name, "toml")).collect();
     toml_names.sort();
 
     for name in toml_names {
         let display_path = toml_dir.join(&name);
-        let read_result = read_file_no_follow(&dir_fd, &name, &display_path, fdio::DEFAULT_MAX_READ_BYTES).map_err(map_fdio_error)?;
+        let read_result = read_file_no_follow(&dir_fd, &name, &display_path, fdio::DEFAULT_MAX_READ_BYTES).map_err(map_fdio_err)?;
         let Some(bytes) = read_result else {
             continue;
         };
@@ -422,13 +433,13 @@ fn extract_doc_branch(doc_dir: &Path, repo_root: &Path, as_of: &CommitId, token:
     let Some(dir_fd) = open_dir_or_empty(doc_dir)? else {
         return Ok(anchors);
     };
-    let names = read_dir_names(&dir_fd, doc_dir).map_err(map_fdio_error)?;
+    let names = read_dir_names(&dir_fd, doc_dir).map_err(map_fdio_err)?;
     let mut doc_names: Vec<OsString> = names.into_iter().filter(|name| has_extension(name, "md")).collect();
     doc_names.sort();
 
     for name in doc_names {
         let display_path = doc_dir.join(&name);
-        let read_result = read_file_no_follow(&dir_fd, &name, &display_path, fdio::DEFAULT_MAX_READ_BYTES).map_err(map_fdio_error)?;
+        let read_result = read_file_no_follow(&dir_fd, &name, &display_path, fdio::DEFAULT_MAX_READ_BYTES).map_err(map_fdio_err)?;
         let Some(bytes) = read_result else {
             continue;
         };
@@ -455,25 +466,9 @@ fn open_dir_or_empty(dir: &Path) -> Result<Option<OwnedFd>, UltramapError> {
             if err.is_not_found() {
                 Ok(None)
             } else {
-                Err(map_fdio_error(err))
+                Err(map_fdio_err(err))
             }
         }
-    }
-}
-
-/// Maps [`crate::fdio`]'s mechanism-only [`FdIoError`] into this crate's
-/// public [`UltramapError`] via a small, explicit match (never a blanket
-/// `From`) — mirroring how `ll_memory::graph` maps its own `FdIoError`, so
-/// `fdio` stays a pure mechanism with no policy opinion about this crate's
-/// error shape.
-fn map_fdio_error(err: FdIoError) -> UltramapError {
-    match err {
-        FdIoError::UnsafeTarget { path } => UltramapError::UnsafeTarget { path },
-        FdIoError::Io { path, reason, .. } => UltramapError::Io { path, reason },
-        FdIoError::TooLarge { path, limit } => UltramapError::Io {
-            path,
-            reason: format!("content exceeds the maximum read size of {limit} bytes"),
-        },
     }
 }
 
@@ -531,14 +526,13 @@ mod tests {
 
     use super::{
         admit_committed_runbook_size, describe_missing_fields, extract_doc_branch, extract_toml_branch, file_stem_string,
-        has_extension, map_fdio_error, open_dir_or_empty, repo_relative_display, RunbookExtractor,
+        has_extension, open_dir_or_empty, repo_relative_display, RunbookExtractor,
         MAX_COMMITTED_RUNBOOK_BYTES, MAX_COMMITTED_RUNBOOK_FILES,
     };
     use crate::anchor::{content_digest_of_region, Anchor, AnchorKind, Confidence, Locator, Surface, VersionedSurface};
     use crate::edge::Provenance;
     use crate::error::UltramapError;
     use crate::extract::SurfaceExtractor;
-    use crate::fdio::FdIoError;
     use crate::repo::{DerivationToken, RepoAt};
     use ll_runbook::MissingFieldFinding;
 
@@ -1308,50 +1302,6 @@ mod tests {
     #[test]
     fn file_stem_string_handles_a_name_with_multiple_dots() {
         assert_eq!(file_stem_string(OsStr::new("archive.tar.gz")), "archive.tar");
-    }
-
-    // ======================================================================
-    // map_fdio_error.
-    // ======================================================================
-
-    #[test]
-    fn map_fdio_error_translates_unsafe_target() {
-        let err = FdIoError::UnsafeTarget { path: "x/y".to_string() };
-        let mapped = map_fdio_error(err);
-        match mapped {
-            UltramapError::UnsafeTarget { path } => assert_eq!(path, "x/y"),
-            other => panic!("expected UnsafeTarget, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn map_fdio_error_translates_io() {
-        let err = FdIoError::Io {
-            path: "x/y".to_string(),
-            reason: "boom".to_string(),
-            kind: std::io::ErrorKind::Other,
-        };
-        let mapped = map_fdio_error(err);
-        match mapped {
-            UltramapError::Io { path, reason } => {
-                assert_eq!(path, "x/y");
-                assert_eq!(reason, "boom");
-            }
-            other => panic!("expected Io, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn map_fdio_error_translates_too_large() {
-        let err = FdIoError::TooLarge { path: "x/y".to_string(), limit: 16 };
-        let mapped = map_fdio_error(err);
-        match mapped {
-            UltramapError::Io { path, reason } => {
-                assert_eq!(path, "x/y");
-                assert!(reason.contains("16"));
-            }
-            other => panic!("expected Io, got {other:?}"),
-        }
     }
 
     // ======================================================================

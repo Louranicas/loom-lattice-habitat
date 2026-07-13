@@ -1956,17 +1956,29 @@ fn qualify(mod_path: &[String], name: &str) -> String {
 
 /// The base name an `impl` block's `self_ty` contributes to
 /// [`AnchorKind::ImplBlock`]/[`AnchorKind::Method`] (the R8 discriminant):
-/// the last path segment for an ordinary named type (`RepoAt`, `Vec<Foo>` →
-/// `"Vec"`, `std::vec::Vec` → `"Vec"`), or a normalized `Debug` rendering of
-/// the type as a deterministic fallback for anything else (tuples,
-/// references, arrays, ...) — never empty, never fabricated.
+/// the last path segment for an ordinary named type (`RepoAt`,
+/// `std::vec::Vec` → `"Vec"`), INCLUDING any generic arguments — rendered
+/// exactly the way [`trait_discriminant`] renders the trait side, and for
+/// the same reason: `impl MyState<StateA>` and `impl MyState<StateB>` are
+/// two different inherent-impl surfaces whose same-named methods must never
+/// collapse onto one [`crate::anchor::AnchorId`] (they share one whole-file
+/// `content_digest`, so a collision is silently merged, unqueryably, rather
+/// than refused). Anything else (tuples, references, arrays, ...) falls
+/// back to a normalized `Debug` rendering — deterministic, never empty,
+/// never fabricated, and span-free for the reason [`trait_discriminant`]'s
+/// own doc records (`span-locations` is never enabled).
 fn type_base_name(ty: &syn::Type) -> String {
     match ty {
-        syn::Type::Path(type_path) => type_path
-            .path
-            .segments
-            .last()
-            .map_or_else(|| "<empty-path>".to_string(), |segment| segment.ident.to_string()),
+        syn::Type::Path(type_path) => type_path.path.segments.last().map_or_else(
+            || "<empty-path>".to_string(),
+            |segment| {
+                if matches!(segment.arguments, syn::PathArguments::None) {
+                    segment.ident.to_string()
+                } else {
+                    format!("{}{:?}", segment.ident, segment.arguments)
+                }
+            },
+        ),
         other => format!("{other:?}"),
     }
 }
@@ -2160,10 +2172,16 @@ fn is_committed_member_rust_path(path: &Path, members: &[PathBuf]) -> bool {
 /// see this module's own "H1 amendment" doc — no subprocess, no `$CARGO`
 /// exposure, no network, no lockfile write) and returns every workspace
 /// member's root directory, each independently canonicalized and
-/// boundary-checked via [`validate_member_root`] (L1#3b) — sorted and
-/// deduplicated. This is the "file set" §9's contract calls for: the
-/// directories this extractor's `.rs` walk starts from, never a
-/// hand-picked or hard-coded path.
+/// boundary-checked via [`validate_member_root`] (L1#3b) — sorted,
+/// deduplicated, and reduced to the OUTERMOST roots only: a member root
+/// nested beneath another member root (every named member, when a hybrid
+/// root manifest also lists `.`) is dropped, because the caller's `.rs`
+/// walk is recursive — an ancestor root's walk already covers every
+/// descendant, and walking both would double-count the descendant's bytes
+/// against the aggregate budget and derive duplicate anchors whose merge
+/// silently drops genuine `Implements` edges. This is the "file set" §9's
+/// contract calls for: the directories this extractor's `.rs` walk starts
+/// from, never a hand-picked or hard-coded path.
 ///
 /// Mirrors cargo's own member-discovery shapes: an explicit virtual
 /// `[workspace]` uses its `members` array; a non-virtual root carrying both
@@ -2220,7 +2238,13 @@ fn discover_member_roots(workspace_root: &Path) -> Result<Vec<PathBuf>, Ultramap
     }
     roots.sort();
     roots.dedup();
-    Ok(roots)
+    let mut outermost: Vec<PathBuf> = Vec::with_capacity(roots.len());
+    for root in roots {
+        if !outermost.iter().any(|kept| root.starts_with(kept)) {
+            outermost.push(root);
+        }
+    }
+    Ok(outermost)
 }
 
 /// Recursively collects every `.rs` file's bytes under `dir_path`, bounded
@@ -2696,9 +2720,17 @@ pub fn build_payload(name: &str) -> String {
     }
 
     #[test]
-    fn type_base_name_generic_path_uses_last_segment() {
-        let ty: syn::Type = syn::parse_str("Vec<Foo>").expect("parses");
-        assert_eq!(type_base_name(&ty), "Vec");
+    fn type_base_name_generic_path_folds_arguments_into_the_discriminant() {
+        // Two different instantiations of one generic type are two different
+        // inherent-impl surfaces — the discriminant must keep them apart,
+        // mirroring `trait_discriminant`'s own generic-argument folding.
+        let a: syn::Type = syn::parse_str("Vec<Foo>").expect("parses");
+        let b: syn::Type = syn::parse_str("Vec<Bar>").expect("parses");
+        let base_a = type_base_name(&a);
+        let base_b = type_base_name(&b);
+        assert!(base_a.starts_with("Vec"), "the last segment's ident still leads the discriminant, got {base_a:?}");
+        assert_ne!(base_a, base_b, "differently-parameterized self types must never share a discriminant");
+        assert_eq!(base_a, type_base_name(&syn::parse_str::<syn::Type>("Vec<Foo>").expect("parses")), "deterministic");
     }
 
     #[test]
@@ -2884,6 +2916,27 @@ pub fn build_payload(name: &str) -> String {
             }
             other => panic!("expected Method, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn inherent_impls_on_differently_parameterized_generics_never_collide() {
+        // `impl MyState<StateA>` and `impl MyState<StateB>` are two distinct
+        // inherent-impl surfaces sharing one whole-file content_digest —
+        // colliding AnchorIds would make merge_anchor silently absorb the
+        // second `advance` as an identical re-derivation, leaving one real
+        // method unqueryable (the trait side already folds generic
+        // arguments into its discriminant for exactly this reason).
+        let source = "pub struct StateA;\npub struct StateB;\npub struct MyState<S> { _s: S }\n\
+                      impl MyState<StateA> { pub fn advance(&self) {} }\n\
+                      impl MyState<StateB> { pub fn advance(&self) {} }\n";
+        let s = efs("x.rs", source).expect("parses");
+        let advance_ids: BTreeSet<_> = s
+            .anchors
+            .iter()
+            .filter(|a| matches!(&a.locator().kind, AnchorKind::Method { .. }) && a.locator().normalized_name == "advance")
+            .map(crate::anchor::Anchor::id)
+            .collect();
+        assert_eq!(advance_ids.len(), 2, "both parameterizations' `advance` methods must keep distinct AnchorIds");
     }
 
     // ======================================================================
@@ -3720,14 +3773,53 @@ pub fn build_payload(name: &str) -> String {
         repo.commit("seed workspace root that is also a package");
         let roots = discover_member_roots(repo.path()).expect("workspace-manifest parse succeeds");
         let expected_root = repo.path().canonicalize().expect("canonicalize root");
-        let expected_member = repo.path().join("member-a").canonicalize().expect("canonicalize member-a");
-        assert_eq!(roots, vec![expected_root, expected_member], "both the root package and explicit member must be discovered");
+        assert_eq!(
+            roots,
+            vec![expected_root],
+            "the root package must be discovered, and — being an ancestor of every named member — it \
+             alone remains after the outermost-only reduction (a recursive walk of the root already \
+             covers member-a; walking both would double-collect its files)"
+        );
 
         let handle = RepoAt::discover(repo.path()).expect("discover repo");
         let committed = CodeExtractor::new().extract_committed(&handle).expect("extract committed hybrid workspace");
         assert!(
             committed.anchors().iter().any(|anchor| anchor.locator().normalized_name == "root_member"),
             "the root package's committed Rust anchors must not be omitted"
+        );
+    }
+
+    #[test]
+    fn extract_live_hybrid_workspace_root_never_double_collects_member_files() {
+        let repo = ScratchRepo::new("hybrid-live-no-double-collect");
+        repo.init();
+        repo.write_file(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"member-a\"]\n\n[package]\nname = \"root-pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        repo.write_file("src/lib.rs", "pub fn root_member() {}\n");
+        repo.write_file("member-a/Cargo.toml", MINIMAL_MANIFEST);
+        repo.write_file(
+            "member-a/src/lib.rs",
+            "pub trait Widget { fn draw(&self); }\npub struct Gadget;\nimpl Widget for Gadget { fn draw(&self) {} }\n",
+        );
+        repo.commit("seed hybrid workspace for live double-collection regression");
+        let handle = RepoAt::discover(repo.path()).expect("discover repo");
+        let extraction = CodeExtractor::new().extract(&handle).expect("live extract hybrid workspace");
+        let widget_trait_defs = extraction
+            .anchors()
+            .iter()
+            .filter(|a| a.locator().normalized_name == "Widget" && matches!(a.locator().kind, AnchorKind::Trait))
+            .count();
+        assert_eq!(widget_trait_defs, 1, "a hybrid root must never derive the same trait anchor twice");
+        assert!(
+            extraction.edges().iter().any(|edge| edge.rel() == Relation::Implements),
+            "the member's impl must still resolve its Implements edge (a duplicated trait def would \
+             break the singleton candidate match and silently drop it)"
+        );
+        assert!(
+            extraction.anchors().iter().any(|a| a.locator().normalized_name == "root_member"),
+            "the root package's own live Rust anchors must not be omitted"
         );
     }
 

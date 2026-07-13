@@ -272,18 +272,22 @@ pub enum UltramapAction {
         /// (see this module's own doc comment).
         #[arg(long)]
         since: String,
-        /// When set, prints one line per [`ll_ultramap::audit::DanglingFinding`]
-        /// after the summary — the source anchor (surface/kind/name/
-        /// `source_path`), the relation(s) the dangling edge carries, the
-        /// missing target's raw id, a best-effort reconstructed label for
-        /// that target when [`guess_target_label`] can derive one, and the
-        /// U-17 classification ([`TombstoneClass::GreenChurn`]/
-        /// [`TombstoneClass::RedBreak`]). A pure diagnostic addition: it
-        /// never changes [`AuditSummary`]'s frozen field shape, the audit's
-        /// own semantics, or the exit code — see [`dangling_listing_report`]'s
-        /// own doc comment. Defaults to `false` (a caller that never passes
-        /// this flag sees byte-identical output to before this flag
-        /// existed).
+        /// When set, surfaces one entry per [`ll_ultramap::audit::DanglingFinding`]
+        /// — the source anchor (surface/kind/name/`source_path`), the
+        /// relation(s) the dangling edge carries, the missing target's raw
+        /// id, a best-effort reconstructed label for that target when
+        /// [`guess_target_label`] can derive one, and the U-17
+        /// classification ([`TombstoneClass::GreenChurn`]/
+        /// [`TombstoneClass::RedBreak`]). In human mode the entries print
+        /// as text lines after the summary ([`dangling_listing_report`]);
+        /// under `--json` they fold into the SAME single JSON document as
+        /// an additive `dangling_findings` array
+        /// ([`audit_json_string_with_dangling`]) — stdout is never a JSON
+        /// document with trailing non-JSON text. A pure diagnostic
+        /// addition: it never changes [`AuditSummary`]'s frozen field
+        /// shape, the audit's own semantics, or the exit code. Defaults to
+        /// `false` (a caller that never passes this flag sees byte-identical
+        /// output to before this flag existed).
         #[arg(long)]
         list_dangling: bool,
     },
@@ -495,8 +499,13 @@ fn build_audit_graph(repo: &RepoAt) -> Result<FederatedGraph, String> {
 
 /// Operator-consistency barrier: fails closed when a tracked P0 input is
 /// already byte-different from the pinned commit. The inventory comes from
-/// `git ls-tree -z` (object-store-only), and each current file is read through
-/// `RepoAt`'s fd-pinned, symlink-refusing capability. This is deliberately NOT
+/// `git ls-tree -z` (object-store-only), and every current file is read
+/// through one shared fd-pinned, symlink-refusing capability inside
+/// [`RepoAt::first_worktree_divergence_from_head`] — a fixed number of git
+/// processes for the whole surface set, never two spawns per tracked file
+/// (the audit surface spans every workspace `.rs` file plus the runbook/
+/// receipt/census corpora, so per-path spawning scaled as a subprocess
+/// storm with corpus growth). This is deliberately NOT
 /// the authority proof (a concurrent writer can race any check-then-use
 /// sequence); committed extraction of all five surfaces provides that proof.
 /// No working-tree `git diff/status` is used because those
@@ -509,21 +518,20 @@ fn verify_audit_snapshot(repo: &RepoAt) -> Result<(), String> {
             SNAPSHOT_HINT,
         )
     })?;
-    for path in paths.iter().filter(|path| is_audit_surface_path(path)) {
-        let matches = repo.worktree_file_matches_head(path).map_err(|err| {
-            error_with_hint(
-                "lattice ultramap audit: failed to verify a tracked snapshot input",
-                err,
-                SNAPSHOT_HINT,
-            )
-        })?;
-        if !matches {
-            return Err(error_with_hint(
-                "lattice ultramap audit: tracked snapshot input differs from pinned HEAD",
-                format!("'{path}' is modified, missing, or replaced"),
-                SNAPSHOT_HINT,
-            ));
-        }
+    let audit_paths: Vec<String> = paths.into_iter().filter(|path| is_audit_surface_path(path)).collect();
+    let divergent = repo.first_worktree_divergence_from_head(&audit_paths).map_err(|err| {
+        error_with_hint(
+            "lattice ultramap audit: failed to verify a tracked snapshot input",
+            err,
+            SNAPSHOT_HINT,
+        )
+    })?;
+    if let Some(path) = divergent {
+        return Err(error_with_hint(
+            "lattice ultramap audit: tracked snapshot input differs from pinned HEAD",
+            format!("'{path}' is modified, missing, or replaced"),
+            SNAPSHOT_HINT,
+        ));
     }
     Ok(())
 }
@@ -532,20 +540,34 @@ fn verify_audit_snapshot(repo: &RepoAt) -> Result<(), String> {
 /// Rust code is limited to the workspace's production shapes (`crates/**`
 /// and an implicit single-package workspace's root `src/**`); scratch/spike
 /// Rust outside those roots does not affect `CodeExtractor` and therefore
-/// does not unnecessarily block the audit.
+/// does not unnecessarily block the audit. The runbook and receipt arms
+/// mirror their extractors' committed admission rules EXACTLY:
+/// `RunbookExtractor::extract_committed` admits direct children of the two
+/// runbook directories only, and `ReceiptExtractor::extract_committed`
+/// admits exactly `gates/receipts/<gate>/<file>.json` (two components under
+/// the receipts root) — a tracked file nested deeper (e.g.
+/// `runbooks/archive/old.toml`) is unreadable by every extractor, so drift
+/// in it cannot change the graded graph and must not block the audit.
 fn is_audit_surface_path(path: &str) -> bool {
     let has_extension = |expected: &str| {
         Path::new(path)
             .extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case(expected))
     };
+    let direct_child_of = |dir: &str| Path::new(path).parent().is_some_and(|parent| parent == Path::new(dir));
+    let is_receipt_gate_file = || {
+        Path::new(path).strip_prefix(DEFAULT_RECEIPTS_ROOT).ok().is_some_and(|relative| {
+            let mut components = relative.components();
+            matches!((components.next(), components.next(), components.next()), (Some(_), Some(_), None))
+        })
+    };
     path == "Cargo.toml"
         || ((path.starts_with("crates/") || path.starts_with("src/")) && has_extension("rs"))
-        || (path.starts_with("runbooks/") && has_extension("toml"))
-        || (path.starts_with("docs/runbooks/") && has_extension("md"))
+        || (direct_child_of(DEFAULT_RUNBOOK_TOML_DIR) && has_extension("toml"))
+        || (direct_child_of(DEFAULT_RUNBOOK_DOC_DIR) && has_extension("md"))
         || path == DEFAULT_CENSUS_GRAPH_JSON
         || path == DEFAULT_JUST_DUMP_PATH
-        || (path.starts_with("gates/receipts/") && has_extension("json"))
+        || (is_receipt_gate_file() && has_extension("json"))
 }
 
 /// Renders one extractor's failure as a hint-bearing error string, naming
@@ -677,13 +699,22 @@ fn run_audit(cwd: &Path, json: bool, since: &str, list_dangling: bool) -> ExitCo
     let summary = AuditSummary::new(&report, &graph, repo.head(), &since_commit);
 
     if json {
-        println!("{}", audit_json_string(&summary));
+        // `--json` stdout is ALWAYS exactly one JSON document: with
+        // `--list-dangling`, the per-finding listing is folded in as an
+        // additive `dangling_findings` array (the frozen seven-field
+        // contract is untouched — see `AuditSummary`'s own doc), never
+        // appended as plain text after the document, which would break
+        // every single-document consumer (`jq` included).
+        if list_dangling {
+            println!("{}", audit_json_string_with_dangling(&summary, &report, &graph));
+        } else {
+            println!("{}", audit_json_string(&summary));
+        }
     } else {
         print!("{}", audit_human_report(&summary));
-    }
-
-    if list_dangling {
-        print!("{}", dangling_listing_report(&report, &graph));
+        if list_dangling {
+            print!("{}", dangling_listing_report(&report, &graph));
+        }
     }
 
     audit_exit_code(summary.is_green)
@@ -839,26 +870,27 @@ fn audit_human_report(summary: &AuditSummary) -> String {
 #[must_use]
 fn dangling_listing_report(report: &AuditReport, graph: &FederatedGraph) -> String {
     let mut out = String::new();
-    let findings = &report.dangling.dangling;
-    let _ = writeln!(out, "dangling_findings: {}", findings.len());
-    if findings.is_empty() {
+    let views = dangling_finding_views(report, graph);
+    let _ = writeln!(out, "dangling_findings: {}", views.len());
+    if views.is_empty() {
         return out;
     }
     let _ = writeln!(out);
-    let crate_names = code_crate_names(graph);
-    for (index, (finding, tombstone)) in findings.iter().zip(report.tombstones.iter()).enumerate() {
-        let from_hex = finding.from.to_hex();
-        let to_hex = finding.missing_to.to_hex();
-        let (surface, kind, name, path) = describe_source_anchor(graph, finding.from);
-        let relations = relations_between(graph, finding.from, finding.missing_to);
-        let class = match tombstone.class {
-            TombstoneClass::GreenChurn => "green_churn",
-            TombstoneClass::RedBreak => "red_break",
-        };
-        let target_guess = guess_target_label(finding.missing_to, &crate_names);
+    for (index, view) in views.iter().enumerate() {
+        let DanglingFindingView {
+            class,
+            surface,
+            kind,
+            name,
+            source_path,
+            from,
+            missing_to,
+            relations,
+            target_guess,
+        } = view;
         let _ = write!(
             out,
-            "[{index}][{class}] source: {surface} {kind} '{name}' @ {path} ({from_hex}) --{relations}--> missing_to: {to_hex}"
+            "[{index}][{class}] source: {surface} {kind} '{name}' @ {source_path} ({from}) --{relations}--> missing_to: {missing_to}"
         );
         if let Some(guess) = target_guess {
             let _ = write!(out, " target_guess: {guess}");
@@ -866,6 +898,80 @@ fn dangling_listing_report(report: &AuditReport, graph: &FederatedGraph) -> Stri
         let _ = writeln!(out);
     }
     out
+}
+
+/// One dangling finding, in the exact per-finding shape BOTH `--list-dangling`
+/// renderings share: [`dangling_listing_report`] formats these as text lines,
+/// and [`audit_json_string_with_dangling`] serializes them as the additive
+/// `dangling_findings` array — one derivation, so the two outputs can never
+/// disagree about a finding's content.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct DanglingFindingView {
+    class: &'static str,
+    surface: String,
+    kind: String,
+    name: String,
+    source_path: String,
+    from: String,
+    missing_to: String,
+    relations: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_guess: Option<String>,
+}
+
+/// Builds one [`DanglingFindingView`] per [`ll_ultramap::audit::DanglingFinding`]
+/// in `report` (index-aligned with `report.tombstones`, per
+/// [`ll_ultramap::audit::audit`]'s own contract), reading `report`/`graph`
+/// only — the shared derivation behind both `--list-dangling` output shapes.
+fn dangling_finding_views(report: &AuditReport, graph: &FederatedGraph) -> Vec<DanglingFindingView> {
+    let crate_names = code_crate_names(graph);
+    report
+        .dangling
+        .dangling
+        .iter()
+        .zip(report.tombstones.iter())
+        .map(|(finding, tombstone)| {
+            let (surface, kind, name, source_path) = describe_source_anchor(graph, finding.from);
+            DanglingFindingView {
+                class: match tombstone.class {
+                    TombstoneClass::GreenChurn => "green_churn",
+                    TombstoneClass::RedBreak => "red_break",
+                },
+                surface,
+                kind,
+                name,
+                source_path,
+                from: finding.from.to_hex(),
+                missing_to: finding.missing_to.to_hex(),
+                relations: relations_between(graph, finding.from, finding.missing_to),
+                target_guess: guess_target_label(finding.missing_to, &crate_names),
+            }
+        })
+        .collect()
+}
+
+/// Prints EXACTLY one JSON document for the `--json --list-dangling`
+/// combination: every [`AuditSummary`] field first (flattened, in
+/// declaration order — the frozen seven-field contract
+/// `gates/gate-ultramap.sh` consumes is untouched), plus one additive
+/// `dangling_findings` array of [`DanglingFindingView`]s. Additive-only,
+/// like `anchors_total`/`as_of`/`since`: a consumer of the frozen fields
+/// never sees them renamed, removed, or re-typed, and a plain
+/// `audit --json` (no `--list-dangling`) stays byte-identical to before
+/// this document shape existed.
+fn audit_json_string_with_dangling(summary: &AuditSummary, report: &AuditReport, graph: &FederatedGraph) -> String {
+    #[derive(Serialize)]
+    struct SummaryWithDangling<'a> {
+        #[serde(flatten)]
+        summary: &'a AuditSummary,
+        dangling_findings: &'a [DanglingFindingView],
+    }
+    let views = dangling_finding_views(report, graph);
+    serde_json::to_string(&SummaryWithDangling {
+        summary,
+        dangling_findings: &views,
+    })
+    .unwrap_or_else(|err| format!(r#"{{"error":"lattice ultramap audit: failed to serialize the summary: {err}"}}"#))
 }
 
 /// The `(surface, kind, name, source_path)` tuple [`dangling_listing_report`]
@@ -1151,9 +1257,11 @@ mod tests {
     use ll_ultramap::{Anchor, AnchorKind};
 
     use super::{
-        audit_exit_code, audit_human_report, audit_json_string, build_audit_graph, build_federated_graph, code_crate_names,
+        audit_exit_code, audit_human_report, audit_json_string, audit_json_string_with_dangling, build_audit_graph,
+        build_federated_graph, code_crate_names,
         dangling_listing_report, derive_source_paths, describe_source_anchor, extract_failure_message,
-        freshness_detail, freshness_label, guess_target_label, human_report, is_safety_relevant, json_string,
+        freshness_detail, freshness_label, guess_target_label, human_report, is_audit_surface_path, is_safety_relevant,
+        json_string,
         kind_label, order_safety_relevant_first, relation_ordinal, relations_between, run_with, verify_audit_snapshot,
         AuditSummary, UltramapAction, AUDIT_NOT_GREEN_EXIT_CODE, DEFAULT_CENSUS_GRAPH_JSON, DEFAULT_JUST_DUMP_PATH,
         DEFAULT_RECEIPTS_ROOT, DEFAULT_RUNBOOK_DOC_DIR, DEFAULT_RUNBOOK_TOML_DIR, EMPTY_RESULT_EXIT_CODE,
@@ -2738,6 +2846,114 @@ mod tests {
         for report in [fully_green_report(), red_break_report(), green_churn_report()] {
             let summary = AuditSummary::new(&report, &graph, &sample_commit(), &sample_commit());
             assert!(!audit_json_string(&summary).contains("factory.authorize"));
+        }
+    }
+
+    // ======================================================================
+    // audit_json_string_with_dangling (`--json --list-dangling`).
+    // ======================================================================
+
+    #[test]
+    fn audit_json_string_with_dangling_is_one_valid_json_document() {
+        let graph = empty_graph();
+        let report = red_break_report();
+        let summary = AuditSummary::new(&report, &graph, &sample_commit(), &sample_commit());
+        let text = audit_json_string_with_dangling(&summary, &report, &graph);
+        let value: serde_json::Value = serde_json::from_str(&text).expect("stdout must be exactly one JSON document");
+        assert!(value.is_object());
+    }
+
+    #[test]
+    fn audit_json_string_with_dangling_keeps_every_frozen_gate_field_name() {
+        let graph = empty_graph();
+        let report = red_break_report();
+        let summary = AuditSummary::new(&report, &graph, &sample_commit(), &sample_commit());
+        let value: serde_json::Value =
+            serde_json::from_str(&audit_json_string_with_dangling(&summary, &report, &graph)).expect("valid JSON");
+        for field in ["is_green", "reciprocal", "edges_checked", "dangling_total", "tombstones_total", "green_churn", "red_break"] {
+            assert!(value.get(field).is_some(), "frozen gate field '{field}' must survive the additive dangling array");
+        }
+    }
+
+    #[test]
+    fn audit_json_string_with_dangling_carries_one_entry_per_finding_with_its_class() {
+        let graph = empty_graph();
+        let report = red_break_report();
+        let summary = AuditSummary::new(&report, &graph, &sample_commit(), &sample_commit());
+        let value: serde_json::Value =
+            serde_json::from_str(&audit_json_string_with_dangling(&summary, &report, &graph)).expect("valid JSON");
+        let findings = value["dangling_findings"].as_array().expect("dangling_findings must be an array");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["class"], "red_break");
+        assert!(findings[0]["from"].is_string());
+        assert!(findings[0]["missing_to"].is_string());
+    }
+
+    #[test]
+    fn audit_json_string_with_dangling_on_a_green_report_is_an_empty_array() {
+        let graph = empty_graph();
+        let report = fully_green_report();
+        let summary = AuditSummary::new(&report, &graph, &sample_commit(), &sample_commit());
+        let value: serde_json::Value =
+            serde_json::from_str(&audit_json_string_with_dangling(&summary, &report, &graph)).expect("valid JSON");
+        assert_eq!(value["dangling_findings"].as_array().map(Vec::len), Some(0));
+    }
+
+    #[test]
+    fn audit_json_string_with_dangling_agrees_with_the_text_listing_count() {
+        let graph = empty_graph();
+        for report in [fully_green_report(), red_break_report(), green_churn_report()] {
+            let summary = AuditSummary::new(&report, &graph, &sample_commit(), &sample_commit());
+            let value: serde_json::Value =
+                serde_json::from_str(&audit_json_string_with_dangling(&summary, &report, &graph)).expect("valid JSON");
+            let json_count = value["dangling_findings"].as_array().map(Vec::len).expect("array present");
+            let text = dangling_listing_report(&report, &graph);
+            let text_count: usize = text
+                .lines()
+                .next()
+                .and_then(|line| line.strip_prefix("dangling_findings: "))
+                .and_then(|n| n.parse().ok())
+                .expect("text listing leads with its count");
+            assert_eq!(json_count, text_count, "the two --list-dangling shapes must never disagree");
+        }
+    }
+
+    // ======================================================================
+    // is_audit_surface_path — mirrors the extractors' committed admission.
+    // ======================================================================
+
+    #[test]
+    fn is_audit_surface_path_accepts_exactly_what_the_extractors_can_read() {
+        for path in [
+            "Cargo.toml",
+            "crates/ll-ultramap/src/lib.rs",
+            "src/main.rs",
+            "runbooks/burn-in.toml",
+            "docs/runbooks/burn-in-bring-up.md",
+            DEFAULT_CENSUS_GRAPH_JSON,
+            DEFAULT_JUST_DUMP_PATH,
+            "gates/receipts/gate-ll-4/GATE-LL-4-0001-pass.json",
+        ] {
+            assert!(is_audit_surface_path(path), "{path} must be an audit-surface path");
+        }
+    }
+
+    #[test]
+    fn is_audit_surface_path_rejects_paths_no_extractor_admits() {
+        for path in [
+            "runbooks/archive/old.toml",
+            "docs/runbooks/archive/old.md",
+            "gates/receipts/top-level.json",
+            "gates/receipts/gate-x/nested/receipt.json",
+            "runbooks/readme.md",
+            "docs/runbooks/fsm.toml",
+            "spike/scratch.rs",
+            "notes/todo.txt",
+        ] {
+            assert!(
+                !is_audit_surface_path(path),
+                "{path} is unreadable by every committed extractor, so drift in it must not block the audit"
+            );
         }
     }
 
