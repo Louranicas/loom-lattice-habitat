@@ -2,9 +2,9 @@
 
 ## Verdict
 
-**IMPLEMENTATION SECURITY SEAL / operational audit fail-closed on corpus debt.**
+**IMPLEMENTATION + COMMITTED OPERATIONAL AUDIT SECURITY SEAL / broader campaign incomplete.**
 
-After provider capacity returned on 2026-07-13, a fresh cache-bypassed five-lane SOL review found additional HIGH/MEDIUM blockers. They were remediated and a second fresh five-lane review unanimously returned **SEAL: no unresolved exploitable/correctness HIGH or MEDIUM defect**. The full scoped Rust gate is green. The coherent repository audit now intentionally exits 2 on the pre-existing ambiguous committed chain at `gates/receipts/gate-ll-9`; this is honest fail-closed corpus debt, not an implementation false-green. Deep-Diff-Forge remains `available_dirty`, so GATE-20 is still not green and no broader campaign/deployment-green claim is made. No deploy, restart, factory authorization, exploit execution, secret read, or external scan occurred.
+After provider capacity returned on 2026-07-13, fresh cache-bypassed SOL review found and drove closure of all source-verified HIGH/MEDIUM implementation defects. Operator-ratified Policy A now resolves committed receipt supersession through exact typed raw links without deleting or relocating any authoritative receipt. A later outside-context review correctly found a normalized-hash representation collision; commit `f7d65d3` closed it by requiring supersession sources to verify in a raw-byte hash domain (exact Method A or local ordered Method C), never normalized Method B alone. The final four-lane review returned PASS/PROCEED with no unresolved HIGH/MEDIUM, and the real campaign-base audit exits 0 with `is_green=true`. Deep-Diff-Forge remains `available_dirty`, so GATE-20 and the broader campaign/deployment state are still not green. No deploy, restart, factory authorization, exploit execution, secret read, or external scan occurred.
 
 ## Scope
 
@@ -98,7 +98,30 @@ Post-seal local proof used `RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=./target`:
 - check + strict Clippy + pedantic Clippy: PASS;
 - all targets: ll-cli 1,294 pass / 1 ignored; ll-ultramap 1,932 pass / 6 ignored; additional suites 13 + 32 + 20 + 25 + 13; freshness 31; kill tests 51 pass / 1 ignored;
 - log: `/tmp/zenguard-post-seal-all-targets-rerun.log`;
-- coherent ephemeral audit: exit 2 at `gates/receipts/gate-ll-9` with `committed receipt chain has no unique head (2 candidates); refusing ambiguous authority`.
+- the then-current coherent audit honestly exited 2 at the pre-Policy-A two-head `gate-ll-9` corpus.
+
+## Policy A committed-authority closure — 2026-07-13
+
+Final committed implementation lineage:
+
+- `002c907ed5a1ae5e50dbb03abe16f3b0853fa840` — committed-only typed supersession reducer and byte-preserving spike authority-depth repair;
+- `fa2bb99e90915705420548d8e1b0af402adc1b7f` — compact extension-chain hash support;
+- `e0261c14c8019218d3ad60d9cdab64804641e2c3` — module-local ordered JSON parser, avoiding process-wide serialization drift;
+- `f7d65d3a47423fe5e102101e279da84b5432f66f` — raw-byte binding for every authority-bearing supersession source.
+
+Final evidence:
+
+- Campaign-base audit (`5ceb80a` → `f7d65d3`): exit 0; `is_green=true`; reciprocal; 12,300 edges; 26,833 anchors; zero dangling, tombstones, churn, or red breaks. `/tmp/zenguard-policy-a-campaign-base-audit.json` · SHA-256 `b3834943a58c0b4aa5729d369036af4dd9e97268066398d533a3ca2e79a20565`; empty stderr SHA-256 `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`; exit record SHA-256 `9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa`.
+- Relevant ignored real-repository Policy A regression: PASS. `/tmp/zenguard-policy-a-raw-final-real.log` · SHA-256 `4961991b10c0a753ca99089359fe7054f03a5d5d309e715e7459657078d4d150`.
+- ll-ultramap all targets: 1,954 pass / 6 ignored; freshness 31; kill 51 pass / 1 ignored. Log SHA-256 `3de2a21a6ad473dd95a165c33bf85ab14e077c2f43c6bf535f2164828f34081e`.
+- ll-cli all targets: 1,294 pass / 1 ignored plus 13+32+20+25+13. Log SHA-256 `1ce9f985dcc4065549307d2cc4b2ca88123a77a70118404994a1bbd04b3b63aa`.
+- Strict pedantic Clippy: PASS. Log SHA-256 `a34da8c144302173a3a52b54389df9c866a6bf677899337e8adc0ec24175e835`.
+- Canonical fable corpus: PASS/58. Log SHA-256 `58e7426a9817b6dd1672bba5cde7ee0fd98a39f16dbd4552cf422014fd866cd5`.
+- Spike selftest: 39/39; receipt suites 64+21. Log SHA-256 `6f7629702c3895baa7ce36ab214a8ecdf15b3e160742523b09dedc8747f5700f`.
+- Initial post-implementation review: `sol56-s-loom-1783942133031.json` · SHA-256 `a2c57538431d200a119fd4fc018d59dfa57fa90a16f18eb20ad14805ca8ec39a` — **BLOCK/REVISE**, correctly finding the raw-link representation collision.
+- Post-remediation review: `sol56-s-loom-1783942969262.json` · SHA-256 `249f3f852418a19ccb1b71f4e7db71c6273db562bfeccbbe15afa3d87487f331` — **PASS/PROCEED**, four accepted lane digests, zero rejected, no unresolved HIGH/MEDIUM.
+
+Policy A affects only committed head candidacy. Live extraction remains unchanged. Every receipt remains in full duplicate/fork/hash/predecessor validation, and no authoritative receipt byte or path was relocated or deleted.
 
 ## Outstanding gates / residuals
 
@@ -107,6 +130,7 @@ Post-seal local proof used `RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=./target`:
 - **Formatting pending:** stable `rustfmt --check` reports 16,512 lines of formatting differences across these pre-existing untracked files; broad formatting was deliberately not applied because it would create unrelated churn. Evidence: `/tmp/zenguard-rustfmt-check.log` · SHA-256 `306f3ab5980eccd9db9f87e058333b8dba06f5e21298a0d0f8fa607400a7b52e`.
 - **Operational residual:** repository pathname identity can be replaced by a sufficiently privileged concurrent actor between separate Git invocations; object operations otherwise pin the commit and fail closed.
 - **Conservative coverage residual:** root-package member `.` can over-include committed Rust outside Cargo target roots; this can add conservative graph content but does not admit mutable/untracked authority.
-- **Operational corpus debt:** the coherent audit now refuses the pre-existing two-head committed chain at `gates/receipts/gate-ll-9`. The ledger needs separate authority-preserving adjudication; the extractor must remain fail-closed until then.
+- **Operational receipt authority:** Policy A is now ratified, implemented, independently sealed, and green on the real committed campaign-base audit. The earlier two-head refusal remains preserved as historical evidence; it is no longer an active operational block.
+- **Publication:** final documentation commit and exact dual-remote branch verification remain to be recorded after this receipt update.
 
-The implementation is independently security-sealed. No full campaign/deployment-green claim is made while GATE-20 is dirty and the committed receipt corpus remains operationally blocked.
+The implementation and committed ULTRAMAP operational audit are independently security-sealed. No full campaign/deployment-green claim is made while DDF GATE-20, the dirty external roster/harness baseline, PR landing, and operator activation remain unresolved.

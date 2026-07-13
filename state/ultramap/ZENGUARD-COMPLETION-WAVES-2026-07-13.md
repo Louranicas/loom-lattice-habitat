@@ -6,8 +6,8 @@
 
 **Execution posture:** quality and evidence before speed; fail closed; preserve foreign work
 
-**Current implementation seal:** independent five-lane SOL SEAL, no unresolved HIGH/MEDIUM
-**Current operational status:** BLOCKED honestly at committed receipt ambiguity in `gates/receipts/gate-ll-9`
+**Current implementation seal:** post-remediation independent SOL SEAL at `f7d65d3`, no unresolved HIGH/MEDIUM
+**Current operational status:** committed Policy A audit GREEN; broader campaign remains incomplete on external/foreign-owner gates
 
 ## North-star requirement
 
@@ -115,13 +115,13 @@ Produce an immutable, source-grounded ULTRAMAP audit whose implementation is ind
 | W3.6 | Reject deletion/rename and unsafe generic interpretation | DONE | receipt bytes and paths must remain; normalized strings/prose/timestamps cannot acquire authority. Live extraction remains unchanged. |
 | W3.7 | Draft fail-closed committed-only supersession architecture | DONE | Zenguard draft plus stacked architecture/review/harness lobe isolated one generic authority decision and a strict typed reducer. Initial architecture artifact SHA-256 `2b04d7239e6b361c6f5330619b10e239a6c8a72d253bb4a4dfbb9cca2d376b07`. |
 | W3.8 | Ratify generic superseder authority predicate | DONE — POLICY A | Operator explicitly ratified committed + byte-exact hash-valid + same-gate object link as sufficient authority on 2026-07-13. External signature/allowlist remains the documented RISK-012 upgrade path, never a gate-specific exception. |
-| W3.9 | Implement committed-only candidacy overlay and preserve corpus authority | DONE / post-review remediation complete | Typed raw-link parser, canonical directory binding, source-current-head rule, full target-lineage verification, non-transitive authority, cycle/multi-superseder refusal, and candidate-only suppression implemented. Live extraction unchanged. Newly exposed spike duplicate IDs were corrected by byte-preserving four unsealed inputs under `spike/inputs/`; sealed `spike-chain.json` remains sole direct authority. Spike repair lobe: `2022a882…` PROCEED. Initial code review `fb738fe8…` REVISE found three MEDIUMs (case alias, transitive source, hidden target ancestry); all are regression-pinned and remediated. |
-| W3.10 | Run pre-commit receipt, spike, fable, Rust, and live-regression gates | DONE-to-date | focused committed suite 87 pass / 2 ignored; spike selftest 39/39; spike receipt tests 64+21; fable PASS/58; chain PASS-DOWNGRADED; check, strict Clippy, pedantic, ll-ultramap all-target 1,945/0/6 + freshness 31/0 + kill 51/0/1; ll-cli 1,294/0/1 plus 13+32+20+25+13. Rerun after final edits. |
-| W3.11 | Commit scoped repair to establish immutable audit input | IN PROGRESS | explicit files only; no cache/report/ORAC paths. Commit is required before the committed audit can observe spike relocation and Policy A source. |
-| W3.12 | Run real committed audit and fresh outside-context seal | BLOCKED on W3.11 | require ignored real-corpus test green; audit exit 0, one JSON document, `is_green=true`, reciprocal, zero dangling/red breaks; fresh cache-bypassed judge must cover exact commit. |
-| W3.13 | Push and verify both remotes | BLOCKED on W3.12 | verify local/GitHub/GitLab exact SHA; then update evidence and memory receipts. |
+| W3.9 | Implement committed-only candidacy overlay and preserve corpus authority | DONE / post-review remediation complete | Typed raw-link parser, canonical directory binding, source-current-head rule, full target-lineage verification, non-transitive authority, cycle/multi-superseder refusal, and candidate-only suppression implemented. Live extraction unchanged. Newly exposed spike duplicate IDs were corrected by byte-preserving four unsealed inputs under `spike/inputs/`; sealed `spike-chain.json` remains sole direct authority. Initial review found case-alias, transitive-source, and hidden-target-ancestry defects; a later review found a plain-string→typed-object normalized-hash collision. All are regression-pinned and remediated. Supersession sources now require exact raw Method A or local ordered Method C; normalized Method B alone cannot authorize. |
+| W3.10 | Run receipt, spike, fable, Rust, and live-regression gates | DONE | Policy A focused suite green; spike selftest 39/39; spike receipt tests 64+21; fable PASS/58; pedantic Clippy PASS; ll-ultramap 1,954 pass / 6 ignored plus freshness 31 and kill 51 pass / 1 ignored; ll-cli 1,294 pass / 1 ignored plus 13+32+20+25+13. The relevant ignored real-repository Policy A test passed separately. |
+| W3.11 | Commit scoped repair to establish immutable audit input | DONE | `002c907` implements Policy A and spike authority depth; `fa2bb99` adds extension-chain verification; `e0261c1` isolates insertion-order handling locally; `f7d65d3` binds supersession authority to raw receipt bytes. Only attributable paths were committed; caches/reports/ORAC excluded. |
+| W3.12 | Run real committed audit and fresh outside-context seal | DONE | Campaign-base audit from `5ceb80a` to `f7d65d3`: exit 0, `is_green=true`, reciprocal, 12,300 edges, 26,833 anchors, zero dangling/tombstones/red breaks. Initial outside-context review `a2c575…` correctly BLOCKED the representation collision; post-remediation artifact `249f3f…` returned PASS/PROCEED with four accepted lanes and no unresolved HIGH/MEDIUM. |
+| W3.13 | Push and verify both remotes | READY AFTER EVIDENCE COMMIT | publish the final documentation commit with the four implementation commits, then verify local/GitHub/GitLab exact branch SHA. No force push. |
 
-**Wave acceptance:** one unambiguous committed receipt authority, real audit green, independent receipt, both remotes identical. **NOT YET MET.**
+**Wave acceptance:** receipt authority and operational audit predicates are met; dual-remote publication verification remains the final W3 publication step. **IMPLEMENTATION + OPERATIONAL SEAL; PUBLICATION PENDING.**
 
 ---
 
