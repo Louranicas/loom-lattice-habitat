@@ -269,7 +269,7 @@
 //! refuses the WHOLE edge set for that head — `edges` stays empty, exactly
 //! as it already does for a non-`Pass` verdict (see [`attestation_corpus`]).
 //!
-//! Two real, independently-verified canonicalizations recompute a real
+//! Three real, independently-verified canonicalizations recompute a real
 //! `hash_self` in this repository (see [`verify_receipt_hash_self`]'s own
 //! doc for the full method order):
 //!
@@ -279,7 +279,12 @@
 //!   receipt built through that real, already-shipped mechanism (this
 //!   module's own `build_linked_chain` test helper included) verifies for
 //!   free, with zero new I/O.
-//! - **Method A**, the fallback: the REAL, on-disk minting recipe every
+//! - **Method C**, tried second: order-preserving compact JSON over the
+//!   exact raw object minus `hash_self`. This covers externally sealed chain
+//!   arrays carrying extension fields (notably GATE-LL-SPIKE) that the base
+//!   [`LatticeReceipt`] type intentionally does not model. The target object
+//!   must match both receipt ID and stored hash exactly; ambiguity refuses.
+//! - **Method A**, the final fallback: the REAL, on-disk minting recipe every
 //!   committed `gates/receipts/**/*.json` receipt in this repository
 //!   actually used (`gates/gate-ultramap.sh`'s `jq` recipe,
 //!   `scripts/fable_chain.py`'s `json.dumps(indent=2, ensure_ascii=False)`
@@ -2847,12 +2852,13 @@ fn recover_unsealed_receipt_bytes(text: &str, hash_self: &str) -> Option<Vec<u8>
 ///    sibling receipts share this receipt's origin FILE (it hashes the
 ///    parsed VALUE, never file bytes) — tried first for exactly that
 ///    reason.
-/// 2. **Method A** — the real, on-disk minting recipe
-///    ([`recover_unsealed_receipt_bytes`] + [`sha256_hex`]) — only
-///    attempted when `origin_is_sole_contributor` (a chain-array document
-///    cannot be textually surgery'd back to one element's own canonical
-///    bytes without reproducing full JSON serialization semantics this
-///    module does not implement).
+/// 2. **Method C** — order-preserving compact JSON over the exact raw receipt
+///    object with `hash_self` removed. This verifies external extension
+///    receipts in chain arrays (for example GATE-LL-SPIKE) without dropping
+///    unknown fields. `serde_json`'s `preserve_order` feature is load-bearing.
+/// 3. **Method A** — the real, on-disk indented minting recipe
+///    ([`recover_unsealed_receipt_bytes`] + [`sha256_hex`]) — attempted for a
+///    sole-contributor document after the two structured methods.
 fn verify_receipt_hash_self(
     receipt: &LatticeReceipt,
     origin: &Path,
@@ -2872,6 +2878,13 @@ fn verify_receipt_hash_self(
         }
     }
 
+    if file_bytes
+        .get(origin)
+        .is_some_and(|bytes| verify_order_preserving_compact_hash(receipt, bytes, hash_self))
+    {
+        return Ok(());
+    }
+
     if !origin_is_sole_contributor {
         return Err(HashVerificationDefect::MultiReceiptOrigin);
     }
@@ -2889,6 +2902,40 @@ fn verify_receipt_hash_self(
     } else {
         Err(HashVerificationDefect::Mismatch)
     }
+}
+
+/// Verifies an extension receipt against an order-preserving compact JSON
+/// canonicalization of its exact raw object. The raw document may be a single
+/// object or a chain array; exactly one object must match both `id` and the
+/// stored `hash_self`. Unknown extension fields remain in insertion order.
+fn verify_order_preserving_compact_hash(
+    receipt: &LatticeReceipt,
+    bytes: &[u8],
+    expected_hash: &str,
+) -> bool {
+    let Ok(document) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return false;
+    };
+    let values: Vec<&serde_json::Value> = match &document {
+        serde_json::Value::Array(items) => items.iter().collect(),
+        value => vec![value],
+    };
+    let mut matches = values.into_iter().filter(|value| {
+        value.get("id").and_then(serde_json::Value::as_str) == Some(receipt.id.as_str())
+            && value.get("hash_self").and_then(serde_json::Value::as_str) == Some(expected_hash)
+    });
+    let Some(candidate) = matches.next() else { return false };
+    if matches.next().is_some() {
+        return false;
+    }
+    let mut unsealed = candidate.clone();
+    let Some(object) = unsealed.as_object_mut() else { return false };
+    if object.remove("hash_self").is_none() {
+        return false;
+    }
+    serde_json::to_vec(&unsealed)
+        .ok()
+        .is_some_and(|canonical| sha256_hex(&canonical) == expected_hash)
 }
 
 /// Walks the LOCAL predecessor chain starting at `head_index` (H4's own
@@ -4359,7 +4406,7 @@ mod tests {
         assert_eq!(sha256_hex(&unsealed), hash_self);
     }
 
-    // ---- verify_receipt_hash_self (Method B then Method A) ----
+    // ---- verify_receipt_hash_self (Method B, Method C, then Method A) ----
 
     #[test]
     fn verify_receipt_hash_self_rejects_a_missing_hash_self() {
@@ -4405,6 +4452,24 @@ mod tests {
         let mut file_bytes = BTreeMap::new();
         file_bytes.insert(origin.clone(), json.into_bytes());
         assert_eq!(verify_receipt_hash_self(&receipt, &origin, &file_bytes, true), Ok(()));
+    }
+
+    #[test]
+    fn verify_receipt_hash_self_accepts_ordered_compact_extension_receipts_in_a_chain_array() {
+        let origin = real_workspace_root().join("gates/receipts/spike/spike-chain.json");
+        let bytes = std::fs::read(&origin).expect("read real spike chain");
+        let text = std::str::from_utf8(&bytes).expect("spike chain utf8");
+        let receipts = parse_receipt_file(text).expect("parse real extension chain");
+        assert_eq!(receipts.len(), 4);
+        let file_bytes = BTreeMap::from([(origin.clone(), bytes)]);
+        for receipt in &receipts {
+            assert_eq!(
+                verify_receipt_hash_self(receipt, &origin, &file_bytes, false),
+                Ok(()),
+                "ordered compact Method C must verify {} without dropping spike extensions",
+                receipt.id.as_str()
+            );
+        }
     }
 
     #[test]
