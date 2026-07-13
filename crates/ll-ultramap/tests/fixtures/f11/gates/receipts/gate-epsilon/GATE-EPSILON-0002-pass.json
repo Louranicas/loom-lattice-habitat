@@ -1,0 +1,14 @@
+{
+  "schema": "lattice.receipt.v1",
+  "id": "F11-EPSILON-0002",
+  "ts": "2026-07-11T00:21:00Z",
+  "actor": "f11-fixture-author",
+  "action": "test.gate-epsilon.second",
+  "permission_class": "read",
+  "verdict": "pass",
+  "evidence": [
+    { "kind": "note", "value": "gate-epsilon fixture: the SECOND receipt of the same fork, sealed against the identical hash_prev as GATE-EPSILON-0001" }
+  ],
+  "hash_prev": "5555555555555555555555555555555555555555555555555555555555555555",
+  "hash_self": "7777777777777777777777777777777777777777777777777777777777777777"
+}

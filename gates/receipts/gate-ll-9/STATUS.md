@@ -14,3 +14,14 @@ Anthropic Opus artifact `state/loomlattice/sho-p8-r10-verdict-claude.md` (sha256
 The historical `GATE-LL-9-0001-pass.json` remains for audit provenance but cannot authorize this
 tree because it lacks `reviewed_tree_sha256`. The live `scripts/security-gate.sh --json` result is
 authoritative.
+
+## HL-R5 re-cut (2026-07-13 · S1009376 · Luke @ 0.A sign-off)
+
+`GATE-LL-9-0002-pass.json` was RE-MINTED from forked sibling (hash_prev `c42a598b` = G7, same
+as 0001) to **chain-tip successor**: hash_prev `506c4218…` (GATE-LL-SEAL-0002′), new hash_self
+`8ede88f5ae6fe986b18fc69fb02934f3b9d47ef9711bb2ef2c2e395d0d45e590` — **the resolved chain head**
+ULTRAMAP chains on. Supersession of 0001 (authority axis: 0001 lacks `reviewed_tree_sha256`) is
+now chain DATA (`links: supersedes`), not prose. 0001 keeps its spine slot (GATE-LL-8 chains
+from it — chronology-valid per the r30 evidence rule). Forked original preserved at
+`superseded/GATE-LL-9-0002-pass.forked-original.json`. Adjudication:
+`state/ultramap/ADJUDICATION-receipt-chain-fork-PROPOSAL.md` (workspace).

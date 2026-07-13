@@ -1,0 +1,14 @@
+{
+  "schema": "lattice.receipt.v1",
+  "id": "F11-BETA-0001",
+  "ts": "2026-07-11T00:05:00Z",
+  "actor": "f11-fixture-author",
+  "action": "test.gate-beta",
+  "permission_class": "read",
+  "verdict": "pass",
+  "evidence": [
+    { "kind": "note", "value": "gate-beta fixture: mentions crates/ll-memory/src/store.rs textually; the 'seals_module' evidence convention is retired (Main-Loop Conduct Ruling 2026-07-11) -- edges now derive from verbatim identifier-reference matching against a real code extraction, which this fixture's disconnected scratch RepoAt never supplies" }
+  ],
+  "hash_prev": "0000000000000000000000000000000000000000000000000000000000000000",
+  "hash_self": "2222222222222222222222222222222222222222222222222222222222222222"
+}
