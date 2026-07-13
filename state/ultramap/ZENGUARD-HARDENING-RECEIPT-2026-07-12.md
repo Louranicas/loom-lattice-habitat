@@ -131,6 +131,6 @@ Policy A affects only committed head candidacy. Live extraction remains unchange
 - **Operational residual:** repository pathname identity can be replaced by a sufficiently privileged concurrent actor between separate Git invocations; object operations otherwise pin the commit and fail closed.
 - **Conservative coverage residual:** root-package member `.` can over-include committed Rust outside Cargo target roots; this can add conservative graph content but does not admit mutable/untracked authority.
 - **Operational receipt authority:** Policy A is now ratified, implemented, independently sealed, and green on the real committed campaign-base audit. The earlier two-head refusal remains preserved as historical evidence; it is no longer an active operational block.
-- **Publication:** final documentation commit and exact dual-remote branch verification remain to be recorded after this receipt update.
+- **Publication:** scoped branch commits were pushed non-force and exact local/GitHub/GitLab refs were read back identical; the final read-back receipt is mirrored on external coordination surfaces to avoid self-referential commit hashing.
 
 The implementation and committed ULTRAMAP operational audit are independently security-sealed. No full campaign/deployment-green claim is made while DDF GATE-20, the dirty external roster/harness baseline, PR landing, and operator activation remain unresolved.

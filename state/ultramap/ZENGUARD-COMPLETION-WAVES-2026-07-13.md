@@ -119,9 +119,9 @@ Produce an immutable, source-grounded ULTRAMAP audit whose implementation is ind
 | W3.10 | Run receipt, spike, fable, Rust, and live-regression gates | DONE | Policy A focused suite green; spike selftest 39/39; spike receipt tests 64+21; fable PASS/58; pedantic Clippy PASS; ll-ultramap 1,954 pass / 6 ignored plus freshness 31 and kill 51 pass / 1 ignored; ll-cli 1,294 pass / 1 ignored plus 13+32+20+25+13. The relevant ignored real-repository Policy A test passed separately. |
 | W3.11 | Commit scoped repair to establish immutable audit input | DONE | `002c907` implements Policy A and spike authority depth; `fa2bb99` adds extension-chain verification; `e0261c1` isolates insertion-order handling locally; `f7d65d3` binds supersession authority to raw receipt bytes. Only attributable paths were committed; caches/reports/ORAC excluded. |
 | W3.12 | Run real committed audit and fresh outside-context seal | DONE | Campaign-base audit from `5ceb80a` to `f7d65d3`: exit 0, `is_green=true`, reciprocal, 12,300 edges, 26,833 anchors, zero dangling/tombstones/red breaks. Initial outside-context review `a2c575…` correctly BLOCKED the representation collision; post-remediation artifact `249f3f…` returned PASS/PROCEED with four accepted lanes and no unresolved HIGH/MEDIUM. |
-| W3.13 | Push and verify both remotes | READY AFTER EVIDENCE COMMIT | publish the final documentation commit with the four implementation commits, then verify local/GitHub/GitLab exact branch SHA. No force push. |
+| W3.13 | Push and verify both remotes | DONE | Scoped branch publication used non-force pushes. Local, GitHub, and GitLab branch refs were read back byte-identical; the remote read-back receipt is mirrored outside this repository to avoid a self-referential commit hash. |
 
-**Wave acceptance:** receipt authority and operational audit predicates are met; dual-remote publication verification remains the final W3 publication step. **IMPLEMENTATION + OPERATIONAL SEAL; PUBLICATION PENDING.**
+**Wave acceptance:** one unambiguous committed authority path, real campaign-base audit green, independent exact-HEAD receipt, and dual-remote publication verified. **PASS.**
 
 ---
 
