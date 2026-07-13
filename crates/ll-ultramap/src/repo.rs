@@ -584,11 +584,27 @@ impl RepoAt {
     ///
     /// # Errors
     ///
-    /// Returns [`UltramapError::Io`] if the existence check itself fails
-    /// for a reason other than "does not exist" (for example, a
-    /// permission-denied ancestor directory) — `rel_path` genuinely not
+    /// Returns [`UltramapError::Io`] if `rel_path` is not a safe
+    /// repo-relative path (empty, absolute, `..`-escaping, or option-like —
+    /// the same shape [`RepoAt::read_blob_at_head`] refuses:
+    /// `Path::join` replaces the base entirely for an absolute argument, so
+    /// an unguarded call would answer existence questions about the host
+    /// filesystem outside this repository), or if the existence check
+    /// itself fails for a reason other than "does not exist" (for example,
+    /// a permission-denied ancestor directory) — `rel_path` genuinely not
     /// existing is `Ok(false)`, never an error.
     pub fn path_exists(&self, rel_path: &str) -> Result<bool, UltramapError> {
+        if rel_path.is_empty()
+            || rel_path.starts_with('-')
+            || Path::new(rel_path).is_absolute()
+            || Path::new(rel_path).components().any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(UltramapError::Io {
+                path: rel_path.to_string(),
+                reason: "unsafe rel_path for a working-tree existence check (absolute, '..'-escaping, or option-like)"
+                    .to_string(),
+            });
+        }
         let candidate = self.root.join(rel_path);
         candidate.try_exists().map_err(|err| UltramapError::Io {
             path: candidate.display().to_string(),
@@ -807,6 +823,94 @@ impl RepoAt {
         let capability = self.open_read_capability()?;
         let current = capability.read_file(Path::new(rel_path), MAX_BLOB_STDOUT_BYTES)?;
         Ok(current.is_some_and(|bytes| bytes == committed))
+    }
+
+    /// The batched form of [`RepoAt::worktree_file_matches_head`]: returns
+    /// the FIRST path in `rel_paths` (caller order) whose current
+    /// working-tree bytes differ from this handle's pinned commit — or
+    /// `Ok(None)` when every listed path matches byte-for-byte. Divergence
+    /// covers a path that is not a regular tracked blob at the pinned
+    /// commit, has vanished from the working tree, or whose bytes differ —
+    /// exactly the states the per-path form reports as `Ok(false)`.
+    ///
+    /// The per-path form spawns two `git` processes (`ls-tree` +
+    /// `cat-file`) and opens a fresh fd-chain [`ReadCapability`] per call —
+    /// a subprocess storm when a caller must verify hundreds of tracked
+    /// inputs (`ll-cli`'s `ultramap audit` snapshot barrier, this method's
+    /// one production consumer). This form pays a FIXED process cost
+    /// instead: one `git ls-tree -r -z` inventory of the pinned commit, one
+    /// long-lived `git cat-file --batch` child fed every needed blob id
+    /// over its stdin in lockstep (see [`CatFileBatch`]), and one
+    /// [`ReadCapability`] shared by every working-tree read. Committed
+    /// bytes still come exclusively from the object store and current bytes
+    /// from the fd-pinned, symlink-refusing capability — no working-tree
+    /// `git diff`/`status` (which can execute repository-controlled filters
+    /// or monitor helpers) is ever involved, the same posture as the
+    /// per-path form. Stops at the first divergence: no further blob is
+    /// requested or read past it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UltramapError::Io`] if any entry in `rel_paths` is unsafe
+    /// (absolute, `..`-escaping, empty, or option-like — refused up front,
+    /// before any process is spawned), [`UltramapError::Io`]/
+    /// [`UltramapError::UnsafeTarget`] for an unreadable, oversized, or
+    /// symlinked working-tree path, and [`UltramapError::Git`] when the
+    /// pinned inventory or a committed blob cannot be read honestly
+    /// (including a listed path that is tracked but not a regular
+    /// 100644/100755 blob — the same refusal [`RepoAt::read_blob_at_head`]
+    /// makes).
+    pub fn first_worktree_divergence_from_head(&self, rel_paths: &[String]) -> Result<Option<String>, UltramapError> {
+        if rel_paths.is_empty() {
+            return Ok(None);
+        }
+        for rel_path in rel_paths {
+            if rel_path.is_empty()
+                || rel_path.starts_with('-')
+                || Path::new(rel_path).is_absolute()
+                || Path::new(rel_path).components().any(|c| matches!(c, Component::ParentDir))
+            {
+                return Err(UltramapError::Io {
+                    path: rel_path.clone(),
+                    reason: "unsafe rel_path for a HEAD-vs-worktree comparison (absolute, '..'-escaping, or option-like)"
+                        .to_string(),
+                });
+            }
+        }
+
+        let head = self.head().as_str();
+        let listed = run_git_ok(&self.root, "ls-tree -r", &["ls-tree", "-r", "-z", head], MAX_TREE_STDOUT_BYTES)?;
+        let entries = parse_ls_tree_entries(&listed, "ls-tree -r", MAX_TREE_ENTRIES)?;
+        let mut by_path: std::collections::BTreeMap<&str, &TreeEntry> = std::collections::BTreeMap::new();
+        for entry in &entries {
+            by_path.insert(entry.path.as_str(), entry);
+        }
+
+        let capability = self.open_read_capability()?;
+        let mut batch = CatFileBatch::spawn(&self.root)?;
+
+        for rel_path in rel_paths {
+            let Some(entry) = by_path.get(rel_path.as_str()) else {
+                return Ok(Some(rel_path.clone()));
+            };
+            if !entry.is_regular_blob() {
+                return Err(UltramapError::Git {
+                    op: "ls-tree -r".to_string(),
+                    reason: format!(
+                        "pinned path '{rel_path}' is mode {} type {}, not a regular 100644/100755 blob",
+                        entry.mode, entry.object_type
+                    ),
+                });
+            }
+            let Some(current) = capability.read_file(Path::new(rel_path), MAX_BLOB_STDOUT_BYTES)? else {
+                return Ok(Some(rel_path.clone()));
+            };
+            let committed = batch.read_blob(entry.object_id.as_str(), rel_path)?;
+            if current != committed {
+                return Ok(Some(rel_path.clone()));
+            }
+        }
+        Ok(None)
     }
 
     /// Opens a [`ReadCapability`] over this handle's repository root: the
@@ -1501,11 +1605,14 @@ fn hardened_git_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
 }
 
 /// Runs `git` with `args` in `cwd`, returning stdout on a zero exit and an
-/// [`UltramapError::Git`] (captioned `op`) otherwise. The **only**
-/// function in this crate that spawns a `git` process — every call site
-/// passes read-only plumbing arguments (`rev-parse` / `diff
-/// --no-ext-diff --no-textconv --name-status`), never a mutating
-/// subcommand.
+/// [`UltramapError::Git`] (captioned `op`) otherwise. One of exactly TWO
+/// functions in this crate that spawn a `git` process (the other is
+/// [`CatFileBatch::spawn`], which applies the identical trusted-binary/
+/// hardened-args/hardened-environment discipline to the one long-lived
+/// `cat-file --batch` child [`RepoAt::first_worktree_divergence_from_head`]
+/// feeds in lockstep) — every call site passes read-only plumbing
+/// arguments (`rev-parse` / `diff --no-ext-diff --no-textconv
+/// --name-status`), never a mutating subcommand.
 ///
 /// The `git` binary itself is resolved once via [`trusted_git_binary`]
 /// (H6 hardening) and invoked by its trusted, absolute path — never the
@@ -1622,6 +1729,132 @@ fn run_git_ok(cwd: &Path, op: &str, args: &[&str], max_stdout_bytes: u64) -> Res
     }
 
     Ok(stdout_read.bytes)
+}
+
+/// Ceiling on one `git cat-file --batch` response HEADER line
+/// (`<oid> <type> <size>\n`) — real headers are well under 100 bytes; a
+/// longer one is protocol corruption, refused rather than accumulated.
+const MAX_CAT_FILE_HEADER_BYTES: u64 = 256;
+
+/// One long-lived, lockstep-driven `git cat-file --batch` child: blob ids
+/// are written to its stdin one request at a time and each response is
+/// fully consumed before the next request is written, so neither side can
+/// ever block on a full pipe (the request/response alternation is what
+/// makes a single un-threaded reader deadlock-free by construction).
+/// Spawned with the exact same H6/H7/H5c discipline as [`run_git_ok`]:
+/// the [`trusted_git_binary`] absolute path, [`hardened_git_args`]'s
+/// config overrides, and [`harden_git_command`]'s environment strip.
+/// `cat-file --batch` reads the OBJECT STORE only — it never consults the
+/// working tree, attributes, clean filters, or filesystem monitor, the
+/// same safety argument [`RepoAt::read_blob_at_head`] already relies on.
+/// The child is killed and reaped on drop, so an early return (first
+/// divergence found, or any error) never leaks a zombie process.
+struct CatFileBatch {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl CatFileBatch {
+    /// Spawns the hardened `git cat-file --batch` child in `cwd`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UltramapError::Io`] if no trusted `git` binary can be
+    /// resolved or the process cannot be spawned / its pipes obtained.
+    fn spawn(cwd: &Path) -> Result<CatFileBatch, UltramapError> {
+        let git_binary = trusted_git_binary()?;
+        let full_args = hardened_git_args(&["cat-file", "--batch"]);
+        let mut command = Command::new(git_binary);
+        command.args(&full_args).current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        harden_git_command(&mut command);
+        let mut child = command.spawn().map_err(|err| UltramapError::Io {
+            path: cwd.display().to_string(),
+            reason: format!("failed to spawn git cat-file --batch: {err}"),
+        })?;
+        let stdin = child.stdin.take().ok_or_else(|| UltramapError::Io {
+            path: cwd.display().to_string(),
+            reason: "git cat-file --batch: spawned child produced no stdin pipe".to_string(),
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| UltramapError::Io {
+            path: cwd.display().to_string(),
+            reason: "git cat-file --batch: spawned child produced no stdout pipe".to_string(),
+        })?;
+        Ok(CatFileBatch {
+            child,
+            stdin,
+            stdout: std::io::BufReader::new(stdout),
+        })
+    }
+
+    /// Requests `object_id`'s bytes and reads the full response before
+    /// returning (lockstep — see the type's own doc). `op_path` names the
+    /// repo-relative path the id was resolved from, for error captions
+    /// only; the request itself is always the hex id, never a path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UltramapError::Git`] for a missing/non-blob object, a
+    /// malformed response header, a blob over [`MAX_BLOB_STDOUT_BYTES`]
+    /// (refused, never truncated), or any pipe I/O failure.
+    fn read_blob(&mut self, object_id: &str, op_path: &str) -> Result<Vec<u8>, UltramapError> {
+        use std::io::{BufRead, Read as _, Write as _};
+
+        let pipe_err = |stage: &str, err: std::io::Error| UltramapError::Git {
+            op: "cat-file --batch".to_string(),
+            reason: format!("{stage} for '{op_path}': {err}"),
+        };
+        self.stdin.write_all(object_id.as_bytes()).map_err(|e| pipe_err("failed to write the blob request", e))?;
+        self.stdin.write_all(b"\n").map_err(|e| pipe_err("failed to write the blob request", e))?;
+        self.stdin.flush().map_err(|e| pipe_err("failed to flush the blob request", e))?;
+
+        let mut header = String::new();
+        let mut limited = (&mut self.stdout).take(MAX_CAT_FILE_HEADER_BYTES);
+        limited.read_line(&mut header).map_err(|e| pipe_err("failed to read the response header", e))?;
+        let header = header.trim_end_matches('\n');
+        let mut fields = header.split(' ');
+        let (oid, object_type, size) = (fields.next(), fields.next(), fields.next());
+        if object_type == Some("missing") || oid != Some(object_id) {
+            return Err(UltramapError::Git {
+                op: "cat-file --batch".to_string(),
+                reason: format!("object for '{op_path}' resolved to an unexpected response header '{header}'"),
+            });
+        }
+        if object_type != Some("blob") {
+            return Err(UltramapError::Git {
+                op: "cat-file --batch".to_string(),
+                reason: format!("object for '{op_path}' is {}, not a blob", object_type.unwrap_or("<absent>")),
+            });
+        }
+        let size: u64 = size.and_then(|s| s.parse().ok()).ok_or_else(|| UltramapError::Git {
+            op: "cat-file --batch".to_string(),
+            reason: format!("malformed response header '{header}' for '{op_path}'"),
+        })?;
+        if size > MAX_BLOB_STDOUT_BYTES {
+            return Err(UltramapError::Git {
+                op: "cat-file --batch".to_string(),
+                reason: format!(
+                    "blob for '{op_path}' is {size} bytes, exceeding the {MAX_BLOB_STDOUT_BYTES}-byte ceiling; refusing to return a truncated result"
+                ),
+            });
+        }
+        let size = usize::try_from(size).map_err(|_| UltramapError::Git {
+            op: "cat-file --batch".to_string(),
+            reason: format!("blob size {size} for '{op_path}' does not fit this platform's usize"),
+        })?;
+        let mut bytes = vec![0_u8; size];
+        self.stdout.read_exact(&mut bytes).map_err(|e| pipe_err("failed to read the blob body", e))?;
+        let mut trailer = [0_u8; 1];
+        self.stdout.read_exact(&mut trailer).map_err(|e| pipe_err("failed to read the response trailer", e))?;
+        Ok(bytes)
+    }
+}
+
+impl Drop for CatFileBatch {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 /// Renders a failed `git` process's exit status for an error message when
@@ -3128,6 +3361,25 @@ mod tests {
     }
 
     #[test]
+    fn path_exists_refuses_absolute_dotdot_empty_and_option_like_paths() {
+        // `Path::join` replaces the base entirely for an absolute argument,
+        // so an unguarded existence check would answer about the host
+        // filesystem ("/etc" exists on any Linux host) — the same shape
+        // `read_blob_at_head`/`list_tree_at_head` already refuse.
+        let repo = ScratchRepo::new("path-exists-unsafe");
+        repo.init();
+        repo.write_file("present.txt", "here");
+        repo.commit("seed");
+        let handle = RepoAt::discover(repo.path()).expect("discover");
+        for unsafe_path in ["/etc", "/etc/hostname", "../outside.txt", "a/../../outside.txt", "", "--version"] {
+            assert!(
+                handle.path_exists(unsafe_path).is_err(),
+                "path_exists({unsafe_path:?}) must refuse an unsafe path rather than answer about the host filesystem"
+            );
+        }
+    }
+
+    #[test]
     fn path_exists_resolves_nested_relative_paths() {
         let repo = ScratchRepo::new("path-exists-nested");
         repo.init();
@@ -3165,6 +3417,91 @@ mod tests {
         assert!(!handle.worktree_file_matches_head("src/lib.rs").expect("modified"));
         repo.remove_file("src/lib.rs");
         assert!(!handle.worktree_file_matches_head("src/lib.rs").expect("missing"));
+    }
+
+    #[test]
+    fn first_worktree_divergence_from_head_none_when_every_path_matches() {
+        let repo = ScratchRepo::new("batched-divergence-clean");
+        repo.init();
+        repo.write_file("src/lib.rs", "pub fn stable() {}\n");
+        repo.write_file("docs/guide.md", "# guide\n");
+        repo.write_file("data/blob.bin", "raw bytes\n");
+        repo.commit("seed");
+        let handle = RepoAt::discover(repo.path()).expect("discover");
+        let paths = vec!["data/blob.bin".to_string(), "docs/guide.md".to_string(), "src/lib.rs".to_string()];
+        assert_eq!(handle.first_worktree_divergence_from_head(&paths).expect("clean check succeeds"), None);
+    }
+
+    #[test]
+    fn first_worktree_divergence_from_head_reports_the_first_divergent_path_in_caller_order() {
+        let repo = ScratchRepo::new("batched-divergence-order");
+        repo.init();
+        repo.write_file("a.txt", "a\n");
+        repo.write_file("b.txt", "b\n");
+        repo.write_file("c.txt", "c\n");
+        repo.commit("seed");
+        let handle = RepoAt::discover(repo.path()).expect("discover");
+        repo.write_file("b.txt", "edited\n");
+        repo.write_file("c.txt", "also edited\n");
+        let paths = vec!["a.txt".to_string(), "b.txt".to_string(), "c.txt".to_string()];
+        assert_eq!(
+            handle.first_worktree_divergence_from_head(&paths).expect("check succeeds").as_deref(),
+            Some("b.txt"),
+            "the FIRST divergent path in caller order must be reported, matching the per-path loop it replaces"
+        );
+    }
+
+    #[test]
+    fn first_worktree_divergence_from_head_detects_a_vanished_and_an_untracked_path() {
+        let repo = ScratchRepo::new("batched-divergence-vanished");
+        repo.init();
+        repo.write_file("kept.txt", "kept\n");
+        repo.write_file("gone.txt", "gone soon\n");
+        repo.commit("seed");
+        let handle = RepoAt::discover(repo.path()).expect("discover");
+        repo.remove_file("gone.txt");
+        let vanished = vec!["kept.txt".to_string(), "gone.txt".to_string()];
+        assert_eq!(handle.first_worktree_divergence_from_head(&vanished).expect("check succeeds").as_deref(), Some("gone.txt"));
+        let untracked = vec!["never-committed.txt".to_string()];
+        assert_eq!(
+            handle.first_worktree_divergence_from_head(&untracked).expect("check succeeds").as_deref(),
+            Some("never-committed.txt"),
+            "a path with no blob at the pinned commit diverges, exactly like the per-path form's Ok(false)"
+        );
+    }
+
+    #[test]
+    fn first_worktree_divergence_from_head_refuses_unsafe_paths_before_spawning_anything() {
+        let repo = ScratchRepo::new("batched-divergence-unsafe");
+        repo.init();
+        repo.write_file("ok.txt", "ok\n");
+        repo.commit("seed");
+        let handle = RepoAt::discover(repo.path()).expect("discover");
+        for unsafe_path in ["/etc/hostname", "../escape.txt", "", "--version"] {
+            let paths = vec![unsafe_path.to_string()];
+            assert!(
+                handle.first_worktree_divergence_from_head(&paths).is_err(),
+                "unsafe path {unsafe_path:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn first_worktree_divergence_from_head_agrees_with_the_per_path_form() {
+        let repo = ScratchRepo::new("batched-divergence-parity");
+        repo.init();
+        repo.write_file("x.txt", "x\n");
+        repo.write_file("y.txt", "y\n");
+        repo.commit("seed");
+        let handle = RepoAt::discover(repo.path()).expect("discover");
+        repo.write_file("y.txt", "mutated\n");
+        let paths = vec!["x.txt".to_string(), "y.txt".to_string()];
+        let batched = handle.first_worktree_divergence_from_head(&paths).expect("batched check succeeds");
+        let per_path = paths
+            .iter()
+            .find(|p| !handle.worktree_file_matches_head(p).expect("per-path check succeeds"))
+            .cloned();
+        assert_eq!(batched, per_path, "the batched and per-path forms must always agree on the first divergence");
     }
 
     // ================================================================

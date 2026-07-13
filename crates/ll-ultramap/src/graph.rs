@@ -59,8 +59,9 @@
 //!   [`FederatedGraph::edges_to`]/[`FederatedGraph::inferred_from`] (and the
 //!   new [`FederatedGraph::inferred_to`], finding 2's closure — no prior
 //!   method could answer "what points at `id`" over `Inferred` links at all,
-//!   forcing `resolve.rs`'s `build_inferred_to_index` to reconstruct one by
-//!   calling `inferred_from` once per graph anchor, itself `O(nodes * links)`)
+//!   which once forced `resolve.rs` to reconstruct a reverse index by
+//!   calling `inferred_from` once per graph anchor, itself `O(nodes * links)`;
+//!   `resolve.rs`'s `collect_inferred_evidence` now queries it directly)
 //!   now look up a per-`AnchorId` position list instead of linearly
 //!   filtering the whole backing `Vec`. [`FederatedGraph::rebuild_adjacency_indices`]
 //!   rebuilds every index in `O(E + I)`, run once per [`FederatedGraph::merge`]
@@ -339,6 +340,16 @@ impl FederatedGraph {
     /// identical provenance, never inflates a query result or a
     /// [`FederatedGraph::degree_excluding_self`] count).
     ///
+    /// # Not transactional past the ceiling pre-check
+    ///
+    /// [`FederatedGraph::check_ceiling`] runs before any mutation, but a
+    /// mid-batch [`UltramapError::AnchorConflict`]/
+    /// [`UltramapError::InferredAttestation`] refusal leaves the items
+    /// merged BEFORE it committed in place — there is no rollback. On any
+    /// `Err`, the graph must be discarded, never queried or merged into
+    /// again (exactly what [`FederatedGraph::build`], the only production
+    /// caller, does by propagating the `Err` and dropping the value).
+    ///
     /// # Errors
     ///
     /// Returns [`UltramapError::AnchorConflict`] iff `extraction` contains
@@ -562,8 +573,8 @@ impl FederatedGraph {
     /// Every **Inferred** [`CensusEdge`] whose `from` equals `id`. Backed by
     /// `inferred_from_index`: `O(matches)`, never a full scan of every
     /// stored census link (finding 2's closure — this is exactly the query
-    /// `resolve.rs`'s `build_inferred_to_index` calls once per graph
-    /// anchor, `O(nodes)` times, to work around the absence of
+    /// an earlier `resolve.rs` revision called once per graph anchor,
+    /// `O(nodes)` times, to work around the then-absence of
     /// [`FederatedGraph::inferred_to`]).
     #[must_use]
     pub fn inferred_from(&self, id: &AnchorId) -> Vec<&CensusEdge> {
@@ -577,10 +588,10 @@ impl FederatedGraph {
     /// ([`FederatedGraph::merge_edge`] always inserts both a forward edge
     /// and its [`Edge::materialized_reverse`]; census links carry no such
     /// reciprocal insertion), so `inferred_from(id)` alone cannot answer
-    /// "what points at `id`" — this method exists so a caller building a
-    /// `to -> evidence` index (as of this writing, `resolve.rs`'s
-    /// `build_inferred_to_index` instead reconstructs one by calling
-    /// `inferred_from` once per graph anchor — see
+    /// "what points at `id`" — this method exists so a caller needing a
+    /// `to -> evidence` answer (`resolve.rs`'s `collect_inferred_evidence`;
+    /// an earlier revision there reconstructed a whole reverse index by
+    /// calling `inferred_from` once per graph anchor — see
     /// `state/ultramap/sho-p0-lens4-dos.md` finding 2) can query the
     /// reverse direction directly in `O(matches)`, backed by
     /// `inferred_to_index`.

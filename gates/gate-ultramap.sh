@@ -133,12 +133,31 @@ fail_blocked() {
 command -v jq >/dev/null 2>&1 || fail_blocked "jq not found on PATH"
 command -v cargo >/dev/null 2>&1 || fail_blocked "cargo not found on PATH"
 
+# ── Goodhart guard, made mechanical: the kill-test oracle is md5-frozen ──
+# ULTRAMAP_KILL_TEST_PROTOCOL_20260711.md §2: "any post-hoc edit to §1-§2
+# invalidates the kill-test (the graded never edits the grader)". This pin
+# turns that prose freeze into a machine check: any edit to kill_test.rs
+# BLOCKS this gate until the hash below is re-pinned in the same adjudicated
+# change that edited the oracle.
+KILL_TEST_FILE="crates/ll-ultramap/tests/kill_test.rs"
+KILL_TEST_MD5_FROZEN="bd5340690411a579000cb1512c9b3738"
+kill_test_md5="$(md5sum "$KILL_TEST_FILE" 2>/dev/null | awk '{print $1}')"
+if [ -z "$kill_test_md5" ]; then
+    fail_blocked "could not hash $KILL_TEST_FILE (frozen kill-test oracle missing?)"
+fi
+if [ "$kill_test_md5" != "$KILL_TEST_MD5_FROZEN" ]; then
+    fail_blocked "frozen kill-test oracle drifted: md5($KILL_TEST_FILE)=$kill_test_md5, pinned=$KILL_TEST_MD5_FROZEN — an unadjudicated edit to the grader invalidates the kill-test (Goodhart guard)"
+fi
+
 mkdir -p "$SNAPSHOT_DIR"
 
 # ── the U-17 diff window is an INPUT, never one the auditor picks for itself ──
 # A too-narrow window silently downgrades a RedBreak to "unexplained"; a too-wide
 # one lets unrelated churn launder a real break. The caller states it out loud.
-since="$(git rev-parse HEAD~1 2>/dev/null)"
+# `--verify --quiet` is load-bearing: a bare `git rev-parse HEAD~1` echoes the
+# LITERAL string "HEAD~1" on stdout when the ref cannot resolve (rc=128), so a
+# `-z` check on it can never fire and the diagnostic below would be unreachable.
+since="$(git rev-parse --verify --quiet 'HEAD~1^{commit}')" || since=""
 if [ -z "$since" ]; then
     fail_blocked "could not resolve HEAD~1 for the U-17 diff window (shallow clone / root commit?)"
 fi

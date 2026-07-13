@@ -497,10 +497,12 @@
 //!
 //! The closing fix moves [`verify_head_committed_at_head`] EARLIER: from a
 //! gate on the outcome of selection to a FILTER on eligibility for
-//! selection itself. [`resolve_chain_head_committed_first`] computes, for
+//! selection itself. [`committed_eligibility`] computes, once per gate, for
 //! every local receipt, whether its own origin file is committed-at-HEAD
 //! (the identical [`verify_head_committed_at_head`] primitive P0 already
-//! shipped — never a second, divergent check), then — whenever at least one
+//! shipped — never a second, divergent check), and
+//! [`resolve_chain_head_committed_first`] consumes that one vector, then —
+//! whenever at least one
 //! local receipt IS eligible — reruns topology-tip selection with BOTH the
 //! candidate pool AND the `hash_prev`-based exclusion rule restricted
 //! exclusively to eligible receipts. An ineligible receipt's `hash_prev`
@@ -900,7 +902,7 @@ impl ReceiptExtractor {
         // receipt selection already produced -- closes the attestation-
         // suppression regression a plain `resolve_chain_head` call over the
         // unfiltered set would otherwise reintroduce.
-        let head = match resolve_chain_head_committed_first(&receipts, &origins, &file_bytes, repo, gate_name)? {
+        let head = match resolve_chain_head_committed_first(&receipts, &origins, &eligible, gate_name) {
             HeadResolution::Broken { candidates } => {
                 return Ok(GateOutcome::ChainBroken(chain_fork_anchor(cap, &gate_dir, gate_name, &candidates)));
             }
@@ -2009,52 +2011,6 @@ fn resolve_chain_head(receipts: &[LatticeReceipt]) -> HeadResolution<'_> {
     }
 }
 
-/// Extends [`resolve_chain_head`]'s pure topology resolution with the P0b
-/// hardening pass's committed-at-HEAD eligibility FILTER (see this module's
-/// own "P0b hardening" doc section) — the head-selection call
-/// [`ReceiptExtractor::extract_gate`] actually uses, in place of a bare
-/// [`resolve_chain_head`] call.
-///
-/// For every local receipt (by index, parallel to `origins`), determines
-/// eligibility via the SAME [`verify_head_committed_at_head`] primitive
-/// [`edges_for_verified_head`] already applies to the final selected head —
-/// never a second, divergent check. Two outcomes:
-///
-/// - **No receipt in this gate is eligible at all:** falls back to plain,
-///   unfiltered [`resolve_chain_head`] over the WHOLE set, UNCHANGED from
-///   this module's pre-P0b behavior. There is no genuinely-committed
-///   candidate to prefer over any other in this case, and downstream
-///   committed-at-HEAD gating already, correctly, refuses to mint any edge
-///   from whichever nominal head this resolves to either way — this
-///   fallback exists purely to preserve this module's own frozen
-///   "an uncommitted head's `Anchor` identity is byte-identical to a
-///   committed twin's" invariant for that ordinary case (see this module's
-///   own "Why the resolved head's `Anchor` identity never changes" doc
-///   section).
-/// - **At least one receipt IS eligible:** re-derives BOTH the tip-candidate
-///   pool AND the `hash_prev`-based exclusion rule
-///   [`resolve_chain_head`]'s own doc describes, restricted EXCLUSIVELY to
-///   eligible receipts. An ineligible receipt can therefore never win
-///   selection outright, and — the regression this pass actually closes —
-///   an ineligible receipt's OWN `hash_prev` can never again exclude a
-///   genuinely eligible receipt from candidacy by merely naming its
-///   `hash_self`. Before this eligible-only recomputation runs, every
-///   ineligible receipt that WOULD have contended for the plain, unfiltered
-///   topology tip (never a routine local predecessor, which stays silent —
-///   see `p0_local_predecessor_being_uncommitted_never_blocks_a_committed_
-///   heads_attestation`) is loudly disclosed via `eprintln!`, exactly like
-///   every other refusal this module already discloses non-silently.
-///
-/// [`check_chain_integrity`]'s own duplicate-id/duplicate-hash/branching
-/// ownership check is unaffected — [`ReceiptExtractor::extract_gate`] still
-/// runs it, over the full receipt set, BEFORE this function is ever called.
-///
-/// # Errors
-///
-/// Propagates [`UltramapError`] only if [`verify_head_committed_at_head`]'s
-/// own [`crate::repo::RepoAt::read_blob_at_head`] call fails for a genuine
-/// git I/O reason (never for "not tracked", which resolves to `eligible =
-/// false` for that index instead).
 /// Computes, per receipt (by its parallel `origins` entry), whether that
 /// receipt is committed at HEAD byte-for-byte — the committed-at-HEAD
 /// eligibility that BOTH the chain-integrity subset (L4 round-5 suppression
@@ -2107,21 +2063,61 @@ fn committed_subset_for_integrity(receipts: &[LatticeReceipt], eligible: &[bool]
     }
 }
 
+/// Extends [`resolve_chain_head`]'s pure topology resolution with the P0b
+/// hardening pass's committed-at-HEAD eligibility FILTER (see this module's
+/// own "P0b hardening" doc section) — the head-selection call
+/// [`ReceiptExtractor::extract_gate`] actually uses, in place of a bare
+/// [`resolve_chain_head`] call.
+///
+/// `eligible[i]` is `receipts[i]`'s committed-at-HEAD eligibility, the one
+/// [`committed_eligibility`] vector [`ReceiptExtractor::extract_gate`]
+/// already computed for the chain-integrity subset — passed in rather than
+/// recomputed here, so selection and integrity provably read the identical
+/// vector (and the per-receipt git object-store reads behind it are paid
+/// once per gate, never twice). `origins[i]` is `receipts[i]`'s on-disk
+/// origin, used only to name a dropped candidate in its disclosure line.
+/// Two outcomes:
+///
+/// - **No receipt in this gate is eligible at all:** falls back to plain,
+///   unfiltered [`resolve_chain_head`] over the WHOLE set, UNCHANGED from
+///   this module's pre-P0b behavior. There is no genuinely-committed
+///   candidate to prefer over any other in this case, and downstream
+///   committed-at-HEAD gating already, correctly, refuses to mint any edge
+///   from whichever nominal head this resolves to either way — this
+///   fallback exists purely to preserve this module's own frozen
+///   "an uncommitted head's `Anchor` identity is byte-identical to a
+///   committed twin's" invariant for that ordinary case (see this module's
+///   own "Why the resolved head's `Anchor` identity never changes" doc
+///   section).
+/// - **At least one receipt IS eligible:** re-derives BOTH the tip-candidate
+///   pool AND the `hash_prev`-based exclusion rule
+///   [`resolve_chain_head`]'s own doc describes, restricted EXCLUSIVELY to
+///   eligible receipts. An ineligible receipt can therefore never win
+///   selection outright, and — the regression this pass actually closes —
+///   an ineligible receipt's OWN `hash_prev` can never again exclude a
+///   genuinely eligible receipt from candidacy by merely naming its
+///   `hash_self`. Before this eligible-only recomputation runs, every
+///   ineligible receipt that WOULD have contended for the plain, unfiltered
+///   topology tip (never a routine local predecessor, which stays silent —
+///   see `p0_local_predecessor_being_uncommitted_never_blocks_a_committed_
+///   heads_attestation`) is loudly disclosed via `eprintln!`, exactly like
+///   every other refusal this module already discloses non-silently.
+///
+/// [`check_chain_integrity`]'s own duplicate-id/duplicate-hash/branching
+/// ownership check is unaffected — [`ReceiptExtractor::extract_gate`] still
+/// runs it, over the full receipt set, BEFORE this function is ever called.
 fn resolve_chain_head_committed_first<'a>(
     receipts: &'a [LatticeReceipt],
     origins: &[PathBuf],
-    file_bytes: &BTreeMap<PathBuf, Vec<u8>>,
-    repo: &RepoAt,
+    eligible: &[bool],
     gate_name: &str,
-) -> Result<HeadResolution<'a>, UltramapError> {
-    let eligible = committed_eligibility(origins, file_bytes, repo)?;
-
+) -> HeadResolution<'a> {
     if !eligible.iter().any(|&is_eligible| is_eligible) {
         // Nothing local to this gate is committed at all yet -- see this
         // function's own doc for why the correct, invariant-preserving
         // behavior here is the plain, unfiltered fallback rather than an
         // empty (zero-candidate) result.
-        return Ok(resolve_chain_head(receipts));
+        return resolve_chain_head(receipts);
     }
 
     // Disclosure: every INELIGIBLE receipt the plain, unfiltered topology
@@ -2177,10 +2173,10 @@ fn resolve_chain_head_committed_first<'a>(
         .map(|(_, receipt)| receipt)
         .collect();
 
-    Ok(match candidates.len() {
+    match candidates.len() {
         1 => HeadResolution::Unique(candidates[0]),
         _ => HeadResolution::Broken { candidates },
-    })
+    }
 }
 
 /// Locates the one receipt in `receipts` whose `hash_self` is not
@@ -2778,7 +2774,8 @@ mod tests {
     use super::{
         admit_committed_receipt_size, attestation_corpus, bare_item_name, build_code_vocabulary, chain_fork_anchor, chain_fork_content_digest,
         chain_fork_normalized_name, chain_integrity_violation_anchor, chain_integrity_violation_content_digest,
-        chain_integrity_violation_normalized_name, check_chain_integrity, extract_identifier_tokens, file_stem_of,
+        chain_integrity_violation_normalized_name, check_chain_integrity, committed_eligibility,
+        extract_identifier_tokens, file_stem_of,
         find_chain_head, is_accepted_schema, is_json_file, is_plausible_sha256_hex, looks_like_a_receipt_document,
         parse_receipt_file, recover_unsealed_receipt_bytes, resolve_chain_head, resolve_chain_head_committed_first,
         resolve_identifier_edge_targets, sha256_hex, verify_head_committed_at_head, verify_local_chain_from_head,
@@ -6470,8 +6467,8 @@ mod tests {
         // Neither origin is tracked at HEAD at all -- `eligible` is empty
         // for both, so this must equal plain `resolve_chain_head`'s own
         // 2-candidate-fork result (neither receipt references the other).
-        let result =
-            resolve_chain_head_committed_first(&receipts, &origins, &file_bytes, &repo, "gate-x").expect("no genuine git I/O error");
+        let eligible = committed_eligibility(&origins, &file_bytes, &repo).expect("no genuine git I/O error");
+        let result = resolve_chain_head_committed_first(&receipts, &origins, &eligible, "gate-x");
         let HeadResolution::Broken { candidates } = result else {
             panic!("expected a broken (fork) result -- nothing here is committed, so this falls back to plain unfiltered topology");
         };
@@ -6501,8 +6498,8 @@ mod tests {
         let receipts = vec![head.clone(), evil];
         let origins = vec![origin_head, origin_evil];
 
-        let result =
-            resolve_chain_head_committed_first(&receipts, &origins, &file_bytes, &repo, "gate-x").expect("no genuine git I/O error");
+        let eligible = committed_eligibility(&origins, &file_bytes, &repo).expect("no genuine git I/O error");
+        let result = resolve_chain_head_committed_first(&receipts, &origins, &eligible, "gate-x");
         match result {
             HeadResolution::Unique(resolved) => assert_eq!(resolved.id, head.id, "the committed head must win, never the uncommitted hijacker"),
             HeadResolution::Broken { candidates } => panic!("expected a unique, committed winner, got a {}-candidate broken result", candidates.len()),
@@ -6530,24 +6527,24 @@ mod tests {
                 HeadResolution::Broken { candidates } => candidates.iter().map(|c| c.id.as_str().to_string()).collect(),
             }
         };
-        let first = resolve_chain_head_committed_first(&receipts, &origins, &file_bytes, &repo, "gate-x").expect("first call");
-        let second = resolve_chain_head_committed_first(&receipts, &origins, &file_bytes, &repo, "gate-x").expect("second call");
+        let eligible = committed_eligibility(&origins, &file_bytes, &repo).expect("eligibility computes");
+        let first = resolve_chain_head_committed_first(&receipts, &origins, &eligible, "gate-x");
+        let second = resolve_chain_head_committed_first(&receipts, &origins, &eligible, "gate-x");
         assert_eq!(ids(first), ids(second), "same input must always produce the same resolution");
         cleanup(&root);
     }
 
     #[test]
-    fn resolve_chain_head_committed_first_propagates_a_genuine_git_error_for_an_unsafe_rel_path() {
+    fn committed_eligibility_propagates_a_genuine_git_error_for_an_unsafe_rel_path() {
         let (root, repo, _cap) = seeded_repo("rchcf-unsafe-path");
         let mut r = sample_receipt("rchcf-unsafe", vec![]);
         r.hash_self = Some("u".repeat(64));
         let origin = PathBuf::from("../escape.json");
         let mut file_bytes: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
         file_bytes.insert(origin.clone(), r.to_json().expect("serialize").into_bytes());
-        let receipts = vec![r];
         let origins = vec![origin];
 
-        let err = resolve_chain_head_committed_first(&receipts, &origins, &file_bytes, &repo, "gate-x")
+        let err = committed_eligibility(&origins, &file_bytes, &repo)
             .expect_err("an unsafe rel_path must propagate a real UltramapError, never a soft per-candidate skip");
         assert!(matches!(err, UltramapError::Io { .. }), "got {err:?}");
         cleanup(&root);

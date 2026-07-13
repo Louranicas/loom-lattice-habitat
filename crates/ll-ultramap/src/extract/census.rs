@@ -100,8 +100,8 @@ use crate::anchor::{
 use crate::edge::{CensusEdge, Provenance};
 use crate::error::UltramapError;
 use crate::extract::private::Sealed;
-use crate::extract::{Extraction, SurfaceExtractor};
-use crate::fdio::{self, FdIoError};
+use crate::extract::{map_fdio_err, Extraction, SurfaceExtractor};
+use crate::fdio;
 use crate::repo::RepoAt;
 
 /// The Graph surface (R41) extractor: `docs/graph/graph.json` → Inferred
@@ -280,21 +280,6 @@ fn extract_census_bytes(repo: &RepoAt, graph_json: &Path, bytes: Option<Vec<u8>>
     let mut extraction = Extraction::new(anchors, Vec::new(), inferred, as_of);
     extraction.canonicalize();
     Ok(extraction)
-}
-
-/// Maps [`crate::fdio`]'s mechanism-only [`FdIoError`] into this crate's
-/// public [`UltramapError`] via a small, explicit `match` (never a blanket
-/// `From`) — `fdio` stays a pure mechanism with no policy opinion about
-/// this crate's error shape.
-fn map_fdio_err(err: FdIoError) -> UltramapError {
-    match err {
-        FdIoError::UnsafeTarget { path } => UltramapError::UnsafeTarget { path },
-        FdIoError::Io { path, reason, .. } => UltramapError::Io { path, reason },
-        FdIoError::TooLarge { path, limit } => UltramapError::Io {
-            path,
-            reason: format!("content exceeds the maximum read size of {limit} bytes"),
-        },
-    }
 }
 
 /// Strips `repo_root` off the front of `absolute`, rejoining the remaining
