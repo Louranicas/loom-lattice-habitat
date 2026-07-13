@@ -17,10 +17,13 @@
 # property it did not evaluate: this script reports them `not_evaluated` in the
 # receipt, and `not_evaluated` is not `pass`.
 #
-# GATE PATH = SNAPSHOT (U-07 hybrid): the audit runs over the snapshotted
-# surface state under state/ultramap/ — hermetic, deterministic, zero
-# service-liveness coupling (G-12). The LIVE query path is a separate concern
-# (`lattice ultramap resolve`) and is not what this gate audits.
+# GATE PATH = SNAPSHOT (U-07 hybrid): the audit runs over the COMMITTED
+# snapshot — surface state pinned to HEAD's own objects via committed-only
+# extraction; a tracked derivation input edited in the working tree is a
+# fail-closed refusal (`verify_audit_snapshot`), never a silent re-read —
+# hermetic, deterministic, zero service-liveness coupling (G-12). The LIVE
+# query path is a separate concern (`lattice ultramap resolve`, working-tree)
+# and is not what this gate audits.
 #
 # GOODHART GUARD: this script never edits the grader. It consumes the audit's
 # own summary; `is_green` is recomputed by ll-ultramap from its findings on

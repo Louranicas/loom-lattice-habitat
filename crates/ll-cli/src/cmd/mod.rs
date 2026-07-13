@@ -57,7 +57,8 @@
 //! module docs for the honest, disclosed reason.
 //!
 //! ULTRAMAP/P0 ADDS (`DESIGN_ULTRAMAP_P0.md` §18, fiber F14): [`ultramap`]
-//! (`ultramap resolve --symbol X [--json]`) — composes `ll-ultramap`'s
+//! (`ultramap resolve --symbol X [--json]` and `ultramap audit --since
+//! <commit> [--list-dangling] [--json]`) — composes `ll-ultramap`'s
 //! Versioned federation lens directly over the repository discovered at
 //! the current working directory, local-file, never the daemon socket. See
 //! [`ultramap`]'s own module docs for the full contract (exit codes,
