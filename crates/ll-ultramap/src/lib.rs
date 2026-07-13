@@ -22,34 +22,32 @@
 #![forbid(unsafe_code)]
 
 /// The stable coordinate (`Anchor`), its content-addressed id, and the
-/// type-level Versioned/Live `Surface` split. Placeholder at this
-/// wave (`DESIGN_ULTRAMAP_P0.md` §4) — real content lands with fiber F1.
+/// type-level Versioned/Live `Surface` split. Landed by fiber F1
+/// (`DESIGN_ULTRAMAP_P0.md` §4).
 pub mod anchor;
 /// Typed-multigraph reciprocity, dangling-edge, and the U-17 derived
-/// tombstone audit. Placeholder at this wave (`DESIGN_ULTRAMAP_P0.md` §15)
-/// — real content lands with fiber F6.
+/// tombstone audit. Landed by fiber F6 (`DESIGN_ULTRAMAP_P0.md` §15).
 pub mod audit;
 /// The attestation-bearing `Edge` and the attestation-impossible
-/// `CensusEdge`. Placeholder at this wave (`DESIGN_ULTRAMAP_P0.md` §5) —
-/// real content lands with fiber F2.
+/// `CensusEdge`. Landed by fiber F2 (`DESIGN_ULTRAMAP_P0.md` §5).
 pub mod edge;
 /// The one crate error every fallible `ll-ultramap` operation returns.
 /// Landed by fiber F2R (`DESIGN_ULTRAMAP_P0.md` §3).
 pub mod error;
 /// The Versioned/Live extractor contracts, the shared `Extraction`
 /// output, and the five per-surface extractors (`code`/`just`/`runbook`/
-/// `receipt`/`census`). Placeholder at this wave (`DESIGN_ULTRAMAP_P0.md`
-/// §8-§13) — real content lands with fibers F8-F13.
+/// `receipt`/`census`). Landed by fibers F8-F13 (`DESIGN_ULTRAMAP_P0.md`
+/// §8-§13).
 pub mod extract;
 /// Net-new read-side fd-relative I/O — a pattern-copy of `ll-memory`'s
 /// read side, never a re-export (`ll-memory` stays frozen/untouched).
 /// `pub` only so the crate's own guard doctests can name it; every item
-/// inside is `pub(crate)`. Placeholder at this wave
-/// (`DESIGN_ULTRAMAP_P0.md` §7) — real content lands with fiber F4.
+/// inside is `pub(crate)`. Landed by fiber F4
+/// (`DESIGN_ULTRAMAP_P0.md` §7).
 pub mod fdio;
 /// The federated graph: build/merge/query, plus the `D(n)`
-/// self-exclusion hook. Placeholder at this wave (`DESIGN_ULTRAMAP_P0.md`
-/// §14) — real content lands with fiber F5.
+/// self-exclusion hook. Landed by fiber F5 (`DESIGN_ULTRAMAP_P0.md`
+/// §14).
 pub mod graph;
 /// `RepoAt`: the read-only git handle and the typed diff data it returns.
 /// Landed by fiber F2R (`DESIGN_ULTRAMAP_P0.md` §6) — the only module in

@@ -1387,3 +1387,62 @@ seal/` fork itself (which receipt, if either, should be treated as
 canonical; whether the seal-saga tooling that produced it needs a
 tie-break/reseal fix) remains explicitly OUT of this ruling's scope — a
 Luke @ 0.A door, not a `ll-ultramap` extraction concern.
+
+---
+
+## As-built amendment: RB tranche + independent-review hardening deltas (2026-07-12/13)
+
+Two later passes changed contracts this document froze at authoring: the RB
+tranche (source-typed freshness, `InFlight`, the Just generation token,
+D-SELF gate) and the independent-review hardening pass recorded in
+`state/ultramap/ZENGUARD-HARDENING-RECEIPT-2026-07-12.md` (portability,
+batched audit, pinned-object authority). The frozen sections above stand as
+the authored record; where they and the shipped tree disagree, the shipped
+surface is:
+
+1. **§18 — the P0 CLI ships `audit` too, not `resolve` only.**
+   `lattice ultramap audit --since <commit> [--list-dangling] [--json]`
+   runs the P0 typed-multigraph audit (frozen `AuditSummary` JSON shape,
+   exit codes 0/1/2, `--since` required — never defaulted);
+   `gates/gate-ultramap.sh` consumes it. `resolve`'s own §18 contract
+   (flags, exit codes, lean-only `--tier`, no-op `--force-resolve`) shipped
+   as written.
+2. **§20/§21 acceptance (and §8's "GATE assertion 6") — the GATE-ULTRAMAP
+   stub assert mapping as-built** is: assert 1 = zero dangling anchors,
+   assert 2 = full bidirectional reciprocity, assert 6 = correct U-17
+   churn/break classification (asserts 3/4/5 honestly `not_evaluated` at
+   P0). The properties this document numbered 1/2/6 (derive-never-store,
+   the Versioned/Live split, extractor write-impossibility) are enforced
+   structurally in the type system, not as gate asserts.
+3. **§16 — Freshness taxonomy.** `Fresh` split into `FreshAtHead` /
+   `FreshInWorkTree`, and a new `InFlight` variant covers uncommitted
+   working-tree deltas (an uncommitted delete stamps `InFlight`, never
+   `Dangling`); `Unversioned` IS produced at P0 for generation-token
+   surfaces. The algorithm diffs commit-to-commit (as_of → HEAD, cached)
+   and reads committed bytes via `read_blob_at_head`; a digest match alone
+   yields only `FreshInWorkTree` — `FreshAtHead` additionally requires the
+   committed-blob/generation-token check.
+4. **§8 — sealed extractor traits + the committed/live split.**
+   `SurfaceExtractor` and `LiveSurfaceExtractor` carry a `private::Sealed`
+   supertrait (an external impl or mock cannot exist), and `extract_live`
+   takes `&ReadCapability`, not `&RepoAt`. `extract()` is the LIVE
+   working-tree path; determinism-at-commit is provided by the
+   per-extractor `extract_committed` inherent methods — `audit` uses the
+   committed path while `resolve` stays working-tree. `Extraction`'s and
+   `Anchor`'s fields are `pub(crate)` behind read accessors, and `Anchor`
+   gained `derivation_path`/`derivation_span`/`generation_token`.
+5. **§9/§19 — `cargo_metadata` removed.** The code extractor does
+   execution-free direct manifest parsing (H1 hardening pass; see
+   `crates/ll-ultramap/Cargo.toml`'s own disclosure) — the §19 dependency
+   pin is dead.
+6. **§6 — `repo.rs` also shells read-only `ls-tree`** (`read_blob_at_head`,
+   `tracked_paths_at_head`, the batched-audit divergence probe); the
+   "only module that shells git, read-only plumbing only" law itself is
+   intact.
+7. **§18 — `--json` parity, precisely.** The human rendering and `--json`
+   differ; the frozen contract is that `--json` prints exactly
+   `serde_json::to_string(&ResolveResult)` (library-bytes == CLI-bytes),
+   not a byte-mirror of the human table.
+
+Nothing here re-opens the two Main-Loop Conduct Ruling amendments above —
+both match the shipped `receipt.rs`.
