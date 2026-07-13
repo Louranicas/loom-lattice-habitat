@@ -2,9 +2,9 @@
 
 ## Verdict
 
-**PARTIAL / fail-closed; not independently security-green.**
+**IMPLEMENTATION SECURITY SEAL / operational audit fail-closed on corpus debt.**
 
-The scoped implementation and Rust gates are green, and every HIGH/MEDIUM defect raised by the completed independent review rounds was remediated. A final fresh-context review could not run because the independent SOL review service exhausted its usage allowance. Deep-Diff-Forge is `available_dirty`, so GATE-20 is not green. The repository audit correctly exits 2 because the pre-existing working-tree `Cargo.toml` differs from pinned HEAD. No deploy, restart, push, ship, factory authorization, exploit execution, secret read, or external scan occurred.
+After provider capacity returned on 2026-07-13, a fresh cache-bypassed five-lane SOL review found additional HIGH/MEDIUM blockers. They were remediated and a second fresh five-lane review unanimously returned **SEAL: no unresolved exploitable/correctness HIGH or MEDIUM defect**. The full scoped Rust gate is green. The coherent repository audit now intentionally exits 2 on the pre-existing ambiguous committed chain at `gates/receipts/gate-ll-9`; this is honest fail-closed corpus debt, not an implementation false-green. Deep-Diff-Forge remains `available_dirty`, so GATE-20 is still not green and no broader campaign/deployment-green claim is made. No deploy, restart, factory authorization, exploit execution, secret read, or external scan occurred.
 
 ## Scope
 
@@ -84,15 +84,29 @@ Completed fresh-context S-Loom review artifacts:
 3. `/home/louranicas/claude-code-workspace/.pi/codex-harness/loom-clusters/sol56-s-loom-1783834183730.json`
    SHA-256 `be401b942958947dc2bb1bfd1b6d4c5e2a7da95baf10ef8c92fc7555783d6057`
 
-Each found concrete defects that were subsequently addressed. Final rerun artifact `sol56-s-loom-1783834476452.json` contains no review evidence because every lane hit the external usage limit; it is not a security seal.
+Each found concrete defects that were subsequently addressed. The earlier artifact `sol56-s-loom-1783834476452.json` contains no review evidence because every lane hit the external usage limit; it is not a security seal.
+
+Capacity-restored independent evidence:
+
+4. Initial renewed review: `/home/louranicas/claude-code-workspace/.pi/codex-harness/loom-clusters/sol56-s-loom-1783932919023.json`
+   SHA-256 `1d27d8e20e4060f1a957a5a7bbc32bb9063042500c6faa8baadd1291767efcc0` — **BLOCK**, identifying commit-typing/ancestry, receipt-integrity false-green, Git trace/deadline, and subprocess-amplification defects. One lane incorrectly missed the already-present committed Receipt extractor; source verification rejected that false positive while retaining the real integrity finding.
+5. Post-remediation seal: `/home/louranicas/claude-code-workspace/.pi/codex-harness/loom-clusters/sol56-s-loom-1783934200946.json`
+   SHA-256 `a84ffe0536df0710cf53564ccb3e258b33b87b40c54086ac74e6e0436f7eca18` — **SEAL**, five accepted lane digests, zero rejected, no unresolved HIGH/MEDIUM.
+
+Post-seal local proof used `RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=./target`:
+
+- check + strict Clippy + pedantic Clippy: PASS;
+- all targets: ll-cli 1,294 pass / 1 ignored; ll-ultramap 1,932 pass / 6 ignored; additional suites 13 + 32 + 20 + 25 + 13; freshness 31; kill tests 51 pass / 1 ignored;
+- log: `/tmp/zenguard-post-seal-all-targets-rerun.log`;
+- coherent ephemeral audit: exit 2 at `gates/receipts/gate-ll-9` with `committed receipt chain has no unique head (2 candidates); refusing ambiguous authority`.
 
 ## Outstanding gates / residuals
 
-- **Independent final seal pending:** SOL review aborted on usage exhaustion; one read-only fleet Critic attempt timed out under provider rate limits and its lingering child was terminated; a later targeted Critic dispatch returned no review marker or surviving child process. None produced usable review evidence.
+- **Independent implementation seal complete:** the capacity-restored five-lane review unanimously sealed the remediation with no unresolved HIGH/MEDIUM; evidence is listed above.
 - **DDF pending:** engine state is `available_dirty` because its own repository has five pre-existing modified files. DDF successfully parsed and ranked the complete 1.2 MiB/8-file source patch with zero semantic fallbacks, but this is structural patch evidence, not an independent security verdict; do not represent GATE-20 as green.
 - **Formatting pending:** stable `rustfmt --check` reports 16,512 lines of formatting differences across these pre-existing untracked files; broad formatting was deliberately not applied because it would create unrelated churn. Evidence: `/tmp/zenguard-rustfmt-check.log` · SHA-256 `306f3ab5980eccd9db9f87e058333b8dba06f5e21298a0d0f8fa607400a7b52e`.
 - **Operational residual:** repository pathname identity can be replaced by a sufficiently privileged concurrent actor between separate Git invocations; object operations otherwise pin the commit and fail closed.
 - **Conservative coverage residual:** root-package member `.` can over-include committed Rust outside Cargo target roots; this can add conservative graph content but does not admit mutable/untracked authority.
-- **Real audit remains intentionally blocked** until pre-existing tracked ULTRAMAP input changes are committed or restored.
+- **Operational corpus debt:** the coherent audit now refuses the pre-existing two-head committed chain at `gates/receipts/gate-ll-9`. The ledger needs separate authority-preserving adjudication; the extractor must remain fail-closed until then.
 
-No final security-green claim is made until the independent seal and DDF cleanliness gate are satisfied.
+The implementation is independently security-sealed. No full campaign/deployment-green claim is made while GATE-20 is dirty and the committed receipt corpus remains operationally blocked.

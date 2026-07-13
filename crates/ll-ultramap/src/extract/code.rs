@@ -613,6 +613,28 @@ impl SelfInclusionPolicy {
         })
     }
 
+    /// Audit-grade evaluation: both self source and enabling receipt come
+    /// exclusively from the pinned commit. The live evaluator above remains
+    /// the working-tree `resolve` policy; using it during audit would let a
+    /// transient receipt-directory rename toggle committed Code coverage.
+    fn evaluate_committed(repo: &RepoAt) -> Result<SelfInclusionPolicy, UltramapError> {
+        let blobs = repo.read_regular_blobs_at_head_matching(
+            |path| path == SELF_LIB_RS_PATH || is_self_receipt_path(path),
+            SELF_RECEIPT_MAX_DIR_ENTRIES.saturating_add(1),
+            DEFAULT_MAX_READ_BYTES,
+            MAX_SELF_RECEIPT_TOTAL_BYTES,
+            "code-self-inclusion",
+        )?;
+        let lib_rs_committed = blobs.iter().any(|(path, _)| path == SELF_LIB_RS_PATH);
+        let phase_receipt_present = blobs
+            .iter()
+            .any(|(path, bytes)| path != SELF_LIB_RS_PATH && is_structurally_valid_gate_ultramap_receipt(bytes));
+        Ok(SelfInclusionPolicy {
+            lib_rs_committed,
+            phase_receipt_present,
+        })
+    }
+
     /// Test-only direct constructor: builds a policy value straight from the
     /// two booleans this gate depends on, without standing up a scratch git
     /// repository or a receipts directory — this module's own unit tests use
@@ -645,6 +667,10 @@ impl SelfInclusionPolicy {
 /// truncated subset of it.
 const SELF_RECEIPT_MAX_DIR_ENTRIES: usize = 512;
 
+/// Aggregate committed bytes inspected while deciding self-inclusion. This
+/// is a policy proof, not a general receipt corpus reader.
+const MAX_SELF_RECEIPT_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
 /// The `schema` value every genuine `GATE-ULTRAMAP` phase receipt carries
 /// (`gates/gate-ultramap.sh`'s own `mint_receipt` function — frozen,
 /// read-only from this crate's side).
@@ -663,6 +689,16 @@ const SELF_RECEIPT_GATE: &str = "GATE-ULTRAMAP";
 /// self-inclusion, closing the same filename-trust gap for the verdict
 /// field that the schema/gate checks close for the rest of the document.
 const SELF_RECEIPT_VERDICT: &str = "pass";
+
+fn is_self_receipt_path(path: &str) -> bool {
+    let path = Path::new(path);
+    if path.parent() != Some(Path::new(SELF_RECEIPTS_DIR)) {
+        return false;
+    }
+    path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+        name.starts_with(SELF_RECEIPT_PREFIX) && name.ends_with(SELF_RECEIPT_SUFFIX)
+    })
+}
 
 /// Condition (b) of [`SelfInclusionPolicy`]: `true` iff `receipts_dir`
 /// contains at least one file that is BOTH named like a
@@ -851,7 +887,7 @@ impl CodeExtractor {
     /// be opened. A missing committed `Cargo.toml` is an honest hard error.
     pub fn extract_committed(&self, repo: &RepoAt) -> Result<Extraction, UltramapError> {
         let cap = repo.open_read_capability()?;
-        let self_inclusion = SelfInclusionPolicy::evaluate(repo)?;
+        let self_inclusion = SelfInclusionPolicy::evaluate_committed(repo)?;
         let manifest_bytes = repo.read_blob_at_head("Cargo.toml")?.ok_or_else(|| UltramapError::Io {
             path: "Cargo.toml".to_string(),
             reason: "the pinned commit has no workspace Cargo.toml".to_string(),
@@ -864,43 +900,17 @@ impl CodeExtractor {
         let member_specs = parse_workspace_member_specs(manifest_text, Path::new("Cargo.toml"))?;
         let member_paths: Vec<PathBuf> = member_specs.into_iter().map(PathBuf::from).collect();
 
-        let mut files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-        let mut total_bytes = 0u64;
-        for tracked in repo.tracked_paths_at_head()? {
-            let tracked_path = Path::new(&tracked);
-            if !is_committed_member_rust_path(tracked_path, &member_paths) {
-                continue;
-            }
-            if files.len() >= MAX_TOTAL_CODE_FILES {
-                return Err(UltramapError::Parse {
-                    surface: "code".to_string(),
-                    path: tracked,
-                    reason: format!("committed .rs file count exceeds the maximum supported {MAX_TOTAL_CODE_FILES}"),
-                });
-            }
-            let bytes = repo.read_blob_at_head(&tracked)?.ok_or_else(|| UltramapError::Git {
-                op: "cat-file".to_string(),
-                reason: format!("tracked path '{tracked}' vanished from the pinned commit inventory"),
-            })?;
-            let file_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-            if file_len > MAX_CODE_FILE_BYTES {
-                return Err(UltramapError::Parse {
-                    surface: "code".to_string(),
-                    path: tracked,
-                    reason: format!("source file exceeds the maximum supported size of {MAX_CODE_FILE_BYTES} bytes"),
-                });
-            }
-            let new_total = total_bytes.saturating_add(file_len);
-            if new_total > MAX_TOTAL_CODE_BYTES {
-                return Err(UltramapError::Parse {
-                    surface: "code".to_string(),
-                    path: tracked,
-                    reason: format!("committed source bytes exceed the aggregate {MAX_TOTAL_CODE_BYTES}-byte budget"),
-                });
-            }
-            total_bytes = new_total;
-            files.push((tracked_path.to_path_buf(), bytes));
-        }
+        let files = repo
+            .read_regular_blobs_at_head_matching(
+                |tracked| is_committed_member_rust_path(Path::new(tracked), &member_paths),
+                MAX_TOTAL_CODE_FILES,
+                MAX_CODE_FILE_BYTES,
+                MAX_TOTAL_CODE_BYTES,
+                "code",
+            )?
+            .into_iter()
+            .map(|(path, bytes)| (PathBuf::from(path), bytes))
+            .collect();
         extract_files_structural(files, &cap, self_inclusion)
     }
 }
@@ -5607,6 +5617,26 @@ pub fn build_payload(name: &str) -> String {
         }
 
         #[test]
+        fn committed_evaluation_ignores_untracked_receipts_and_worktree_deletion() {
+            let (repo, initial) = seed_self_inclusion_fixture("eval-committed-only", true, true);
+            assert!(
+                !SelfInclusionPolicy::evaluate_committed(&initial).expect("untracked receipt is not authority").is_enabled(),
+                "an untracked receipt must not enable committed audit coverage"
+            );
+            repo.commit("commit phase receipt");
+            let pinned = RepoAt::discover(repo.path()).expect("discover committed receipt");
+            assert!(SelfInclusionPolicy::evaluate_committed(&pinned).expect("committed evaluation").is_enabled());
+            std::fs::remove_file(
+                repo.path().join("gates/receipts/gate-ultramap/GATE-ULTRAMAP-0001-pass.json"),
+            )
+            .expect("remove working-tree receipt");
+            assert!(
+                SelfInclusionPolicy::evaluate_committed(&pinned).expect("pinned evaluation after deletion").is_enabled(),
+                "mutable worktree deletion must not suppress committed self coverage"
+            );
+        }
+
+        #[test]
         fn evaluate_reports_disabled_when_lib_rs_uncommitted() {
             let (_repo, repo_at) = seed_self_inclusion_fixture("eval-uncommitted", false, true);
             assert!(!SelfInclusionPolicy::evaluate(&repo_at).expect("evaluate").is_enabled());
@@ -5665,7 +5695,9 @@ pub fn build_payload(name: &str) -> String {
         fn self_crate_included_via_extract_committed_once_both_conditions_hold() {
             // The same gate applies through the committed-blob entry point,
             // not merely the live working-tree walk.
-            let (_repo, repo_at) = seed_self_inclusion_fixture("incl-both-committed", true, true);
+            let (repo, _repo_at) = seed_self_inclusion_fixture("incl-both-committed", true, true);
+            repo.commit("commit the phase receipt used by committed authority");
+            let repo_at = RepoAt::discover(repo.path()).expect("discover committed receipt state");
             let extraction = CodeExtractor::new().extract_committed(&repo_at).expect("extract_committed over the fixture workspace");
             assert!(extraction.anchors().iter().any(|a| a.source_path() == "crates/ll-ultramap/src/lib.rs"));
             assert!(extraction.anchors().iter().any(|a| a.source_path() == "crates/other/src/lib.rs"));

@@ -704,27 +704,38 @@ impl ReceiptExtractor {
     pub fn extract_committed(&self, repo: &RepoAt) -> Result<Extraction, UltramapError> {
         let cap = repo.open_read_capability()?;
         let root = committed_receipts_root(&self.receipts_root, repo.root())?;
+        let committed_documents = repo.read_regular_blobs_at_head_matching(
+            |tracked| {
+                let path = Path::new(tracked);
+                let Ok(relative) = path.strip_prefix(&root) else { return false };
+                let mut components = relative.components();
+                matches!((components.next(), components.next(), components.next()), (Some(_), Some(file), None) if is_json_file(file.as_os_str()))
+            },
+            MAX_TOTAL_RECEIPT_FILES,
+            MAX_RECEIPT_FILE_BYTES,
+            MAX_TOTAL_RECEIPT_BYTES,
+            "receipt",
+        )?;
         let mut by_gate: BTreeMap<String, Vec<(PathBuf, Vec<u8>)>> = BTreeMap::new();
         let mut total_files = 0_usize;
         let mut total_bytes = 0_u64;
-        for tracked in repo.tracked_paths_at_head()? {
-            let path = Path::new(&tracked);
-            let Ok(relative) = path.strip_prefix(&root) else { continue };
+        for (tracked, bytes) in committed_documents {
+            let relative = Path::new(&tracked).strip_prefix(&root).map_err(|err| UltramapError::Parse {
+                surface: "receipt".to_string(),
+                path: tracked.clone(),
+                reason: format!("committed receipt escaped configured root: {err}"),
+            })?;
             let mut components = relative.components();
-            let (Some(gate_component), Some(file_component), None) =
-                (components.next(), components.next(), components.next())
-            else {
-                continue;
-            };
+            let gate_component = components.next().ok_or_else(|| UltramapError::Parse {
+                surface: "receipt".to_string(),
+                path: tracked.clone(),
+                reason: "committed receipt has no gate component".to_string(),
+            })?;
             let gate = gate_component.as_os_str().to_str().ok_or_else(|| UltramapError::Parse {
                 surface: "receipt".to_string(),
                 path: tracked.clone(),
                 reason: "committed gate name is not valid UTF-8".to_string(),
             })?;
-            let file_name = file_component.as_os_str();
-            if !is_json_file(file_name) {
-                continue;
-            }
             let entries = by_gate.entry(gate.to_string()).or_default();
             if entries.len() >= MAX_RECEIPT_FILES_PER_GATE {
                 return Err(UltramapError::Parse {
@@ -733,18 +744,7 @@ impl ReceiptExtractor {
                     reason: format!("committed receipt count exceeds the per-gate ceiling of {MAX_RECEIPT_FILES_PER_GATE}"),
                 });
             }
-            let bytes = repo.read_blob_at_head(&tracked)?.ok_or_else(|| UltramapError::Git {
-                op: "cat-file".to_string(),
-                reason: format!("tracked receipt '{tracked}' vanished from the pinned commit"),
-            })?;
             let blob_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-            if blob_len > MAX_RECEIPT_FILE_BYTES {
-                return Err(UltramapError::Parse {
-                    surface: "receipt".to_string(),
-                    path: tracked.clone(),
-                    reason: format!("committed receipt exceeds the {MAX_RECEIPT_FILE_BYTES}-byte ceiling"),
-                });
-            }
             admit_committed_receipt_size(&mut total_files, &mut total_bytes, blob_len, &tracked)?;
             entries.push((PathBuf::from(tracked), bytes));
         }
@@ -766,7 +766,13 @@ impl ReceiptExtractor {
                     anchors.push(anchor);
                     edges.extend(gate_edges);
                 }
-                GateOutcome::ChainBroken(anchor) => anchors.push(anchor),
+                GateOutcome::ChainBroken(anchor) => {
+                    return Err(UltramapError::Parse {
+                        surface: "receipt".to_string(),
+                        path: anchor.source_path().to_string(),
+                        reason: "committed receipt chain is broken or ambiguous; refusing an edge-free audit authority anchor".to_string(),
+                    });
+                }
             }
         }
         Ok(Extraction::new(anchors, edges, Vec::new(), cap.head().clone()))
@@ -1055,17 +1061,22 @@ fn extract_committed_gate(
     // commit. Selection and integrity therefore operate directly on that
     // immutable set; no working-tree eligibility concept participates.
     if let Err(defect) = check_chain_integrity(&receipts) {
-        return Ok(GateOutcome::ChainBroken(chain_integrity_violation_anchor(
-            cap,
-            &gate_dir,
-            gate_name,
-            &receipts,
-            defect,
-        )));
+        return Err(UltramapError::Parse {
+            surface: "receipt".to_string(),
+            path: gate_dir.display().to_string(),
+            reason: format!("committed receipt chain integrity failure: {defect:?}"),
+        });
     }
     let head = match resolve_chain_head(&receipts) {
         HeadResolution::Broken { candidates } => {
-            return Ok(GateOutcome::ChainBroken(chain_fork_anchor(cap, &gate_dir, gate_name, &candidates)));
+            return Err(UltramapError::Parse {
+                surface: "receipt".to_string(),
+                path: gate_dir.display().to_string(),
+                reason: format!(
+                    "committed receipt chain has no unique head ({} candidates); refusing ambiguous authority",
+                    candidates.len()
+                ),
+            });
         }
         HeadResolution::Unique(head) => head,
     };
@@ -1144,11 +1155,14 @@ fn edges_for_pinned_head(
 ) -> Result<Vec<Edge>, UltramapError> {
     let eligible = vec![true; receipts.len()];
     if let Err(defect) = verify_local_chain_from_head(receipts, origins, file_bytes, head_index, &eligible) {
-        eprintln!(
-            "ReceiptExtractor::extract_committed: gate '{gate_name}' head '{}' failed hash_self verification ({defect:?}); refusing attestation edges",
-            head.id.as_str()
-        );
-        return Ok(Vec::new());
+        return Err(UltramapError::Parse {
+            surface: "receipt".to_string(),
+            path: origins.get(head_index).map_or_else(|| gate_name.to_string(), |path| path.display().to_string()),
+            reason: format!(
+                "committed receipt head '{}' failed hash_self verification ({defect:?}); refusing false-green authority",
+                head.id.as_str()
+            ),
+        });
     }
     let corpus = attestation_corpus(head);
     let tokens = extract_identifier_tokens(&corpus);
@@ -5277,6 +5291,56 @@ mod tests {
 
         let after = extractor.extract_committed(&repo).expect("committed extraction ignores mutable worktree");
         assert_eq!(after, baseline, "fixed HEAD must produce identical receipt anchors and edges");
+        cleanup(&root);
+    }
+
+    #[test]
+    fn committed_receipt_hash_mismatch_is_a_hard_error() {
+        let (root, _repo, _cap) = seeded_workspace_repo_with_code("committed-bad-hash", "src/store.rs", "pub fn admit() {}\n");
+        let mut receipt = sealed_receipt("committed-bad-hash-1", vec![Evidence::new("note", "admit")]);
+        receipt.hash_self = Some("a".repeat(64));
+        write_gate_file(
+            &root.join("gates/receipts/gate-bad-hash"),
+            "head.json",
+            &receipt.to_json().expect("serialize"),
+        );
+        let repo = commit_gate_files(&root, "seed committed bad hash");
+        let error = ReceiptExtractor::new(PathBuf::from("gates/receipts"))
+            .extract_committed(&repo)
+            .expect_err("bad committed hash must refuse");
+        assert!(error.to_string().contains("hash_self verification"));
+        cleanup(&root);
+    }
+
+    #[test]
+    fn committed_receipt_duplicate_identity_is_a_hard_error() {
+        let (root, _repo, _cap) = seeded_workspace_repo_with_code("committed-duplicate", "src/store.rs", "pub fn admit() {}\n");
+        let receipt = sealed_receipt("committed-duplicate-1", vec![Evidence::new("note", "admit")]);
+        let gate = root.join("gates/receipts/gate-duplicate");
+        let json = receipt.to_json().expect("serialize");
+        write_gate_file(&gate, "one.json", &json);
+        write_gate_file(&gate, "two.json", &json);
+        let repo = commit_gate_files(&root, "seed committed duplicate receipt");
+        let error = ReceiptExtractor::new(PathBuf::from("gates/receipts"))
+            .extract_committed(&repo)
+            .expect_err("duplicate committed identity must refuse");
+        assert!(error.to_string().contains("chain integrity failure"));
+        cleanup(&root);
+    }
+
+    #[test]
+    fn committed_receipt_fork_is_a_hard_error() {
+        let (root, _repo, _cap) = seeded_workspace_repo_with_code("committed-fork", "src/store.rs", "pub fn admit() {}\n");
+        let left = sealed_receipt("committed-fork-left", vec![Evidence::new("note", "admit")]);
+        let right = sealed_receipt("committed-fork-right", vec![Evidence::new("note", "admit")]);
+        let gate = root.join("gates/receipts/gate-fork");
+        write_gate_file(&gate, "left.json", &left.to_json().expect("serialize left"));
+        write_gate_file(&gate, "right.json", &right.to_json().expect("serialize right"));
+        let repo = commit_gate_files(&root, "seed committed fork");
+        let error = ReceiptExtractor::new(PathBuf::from("gates/receipts"))
+            .extract_committed(&repo)
+            .expect_err("committed fork must refuse");
+        assert!(error.to_string().contains("no unique head"));
         cleanup(&root);
     }
 

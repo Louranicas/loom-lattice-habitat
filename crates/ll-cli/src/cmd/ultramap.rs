@@ -631,23 +631,23 @@ fn extract_failure_message(surface: &str, err: ll_ultramap::UltramapError) -> St
 /// diff itself fails to compute) — never conflated with `1` (see this
 /// module's own doc comment, "Exit codes").
 fn run_audit(cwd: &Path, json: bool, since: &str, list_dangling: bool) -> ExitCode {
-    let since_commit = match CommitId::parse(since) {
-        Ok(commit) => commit,
-        Err(err) => {
-            eprintln!(
-                "{}",
-                error_with_hint("lattice ultramap audit: invalid --since commit", err, SINCE_PARSE_HINT)
-            );
-            return ExitCode::from(USAGE_ERROR_EXIT_CODE);
-        }
-    };
-
     let repo = match RepoAt::discover(cwd) {
         Ok(repo) => repo,
         Err(err) => {
             eprintln!(
                 "{}",
                 error_with_hint("lattice ultramap audit: failed to discover the repository", err, DISCOVER_HINT)
+            );
+            return ExitCode::from(USAGE_ERROR_EXIT_CODE);
+        }
+    };
+
+    let since_commit = match repo.resolve_ancestor_commit(since) {
+        Ok(commit) => commit,
+        Err(err) => {
+            eprintln!(
+                "{}",
+                error_with_hint("lattice ultramap audit: invalid --since commit", err, SINCE_PARSE_HINT)
             );
             return ExitCode::from(USAGE_ERROR_EXIT_CODE);
         }
@@ -3117,6 +3117,26 @@ mod tests {
     }
 
     #[test]
+    fn run_audit_since_rejects_tree_blob_and_unrelated_commit_objects() {
+        let repo = ScratchRepo::new("audit-since-object-types");
+        repo.init();
+        repo.seed_empty_cargo_workspace();
+        repo.write_file("seed.txt", "seed\n");
+        repo.commit("seed");
+        let tree = repo.run_git(&["rev-parse", "HEAD^{tree}"]);
+        let tree_id = String::from_utf8(tree.stdout).expect("tree utf8").trim().to_string();
+        let blob = repo.run_git(&["rev-parse", "HEAD:seed.txt"]);
+        let blob_id = String::from_utf8(blob.stdout).expect("blob utf8").trim().to_string();
+        let unrelated = repo.run_git(&["commit-tree", &tree_id, "-m", "unrelated root"]);
+        assert!(unrelated.status.success(), "commit-tree failed: {}", String::from_utf8_lossy(&unrelated.stderr));
+        let unrelated_id = String::from_utf8(unrelated.stdout).expect("commit utf8").trim().to_string();
+
+        for candidate in [tree_id, blob_id, unrelated_id] {
+            assert_eq!(code_str(run_with(repo.path(), false, &audit_action(&candidate))), usage_error());
+        }
+    }
+
+    #[test]
     fn run_audit_since_naming_an_unreachable_commit_is_blocked() {
         let repo = ScratchRepo::new("audit-unreachable-since");
         repo.init();
@@ -3190,7 +3210,7 @@ mod tests {
   ],
   "links": [],
   "hash_prev": "genesis",
-  "hash_self": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
+  "hash_self": "e66241ea295383b4090ff59e4ffaabd5fc071474f456e8ca6b2a1b4ffc9bb599"
 }
 "#,
         );

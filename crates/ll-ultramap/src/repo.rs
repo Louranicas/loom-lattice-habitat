@@ -252,9 +252,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -535,6 +535,54 @@ impl RepoAt {
         &self.head
     }
 
+    /// Resolves a caller-supplied hexadecimal object name to one canonical,
+    /// full commit id and proves that commit is an ancestor of this handle's
+    /// pinned HEAD. Shape validation happens before Git sees the value, so
+    /// symbolic refs and revision-expression syntax are never accepted.
+    /// Commit peeling rejects blobs and trees; the ancestry check rejects a
+    /// valid but unrelated or future commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UltramapError::Git`] when `candidate` is malformed,
+    /// ambiguous, missing, not a commit, or not an ancestor of pinned HEAD.
+    pub fn resolve_ancestor_commit(&self, candidate: &str) -> Result<CommitId, UltramapError> {
+        let shaped = CommitId::parse(candidate)?;
+        let commit_expression = format!("{}^{{commit}}", shaped.as_str());
+        let stdout = run_git_ok(
+            &self.root,
+            "rev-parse --verify commit",
+            &["rev-parse", "--verify", &commit_expression],
+            MAX_REV_PARSE_STDOUT_BYTES,
+        )?;
+        let text = std::str::from_utf8(&stdout).map_err(|err| UltramapError::Git {
+            op: "rev-parse --verify commit".to_string(),
+            reason: format!("resolved commit id is not valid UTF-8: {err}"),
+        })?;
+        let canonical = CommitId::parse(text.trim())?;
+        if canonical.as_str().len() != self.head.as_str().len() {
+            return Err(UltramapError::Git {
+                op: "rev-parse --verify commit".to_string(),
+                reason: format!("git returned non-canonical commit id '{}'", canonical.as_str()),
+            });
+        }
+        run_git_ok(
+            &self.root,
+            "merge-base --is-ancestor",
+            &["merge-base", "--is-ancestor", canonical.as_str(), self.head.as_str()],
+            MAX_REV_PARSE_STDOUT_BYTES,
+        )
+        .map_err(|err| UltramapError::Git {
+            op: "merge-base --is-ancestor".to_string(),
+            reason: format!(
+                "commit '{}' is not a proven ancestor of pinned HEAD '{}': {err}",
+                canonical.as_str(),
+                self.head.as_str()
+            ),
+        })?;
+        Ok(canonical)
+    }
+
     /// Runs `git diff --no-ext-diff --no-textconv --name-status -M <from>
     /// [<to>]` (read-only plumbing) and parses its output into typed
     /// [`DiffEntry`] values. `to = None` diffs `from` against the current
@@ -722,6 +770,77 @@ impl RepoAt {
             .into_iter()
             .map(|entry| entry.path)
             .collect())
+    }
+
+    /// Reads every pinned regular blob whose path satisfies `include` using
+    /// one typed `ls-tree -r -z` inventory and one long-lived hardened
+    /// `cat-file --batch` child. Limits are enforced before retaining each
+    /// blob, so callers get O(1) Git process count without exchanging memory
+    /// bounds for subprocess bounds. A matching symlink/gitlink/tree is a
+    /// hard type-confusion error, never silently skipped.
+    pub(crate) fn read_regular_blobs_at_head_matching<F>(
+        &self,
+        mut include: F,
+        max_files: usize,
+        max_file_bytes: u64,
+        max_total_bytes: u64,
+        surface: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>, UltramapError>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let stdout = run_git_ok(
+            &self.root,
+            "ls-tree -r",
+            &["ls-tree", "-r", "-z", self.head().as_str()],
+            MAX_TREE_STDOUT_BYTES,
+        )?;
+        let entries = parse_ls_tree_entries(&stdout, "ls-tree -r", MAX_TREE_ENTRIES)?;
+        let mut selected = Vec::new();
+        for entry in entries {
+            if !include(&entry.path) {
+                continue;
+            }
+            if selected.len() >= max_files {
+                return Err(UltramapError::Parse {
+                    surface: surface.to_string(),
+                    path: entry.path,
+                    reason: format!("matching committed file count exceeds the {max_files}-file ceiling"),
+                });
+            }
+            if !entry.is_regular_blob() {
+                return Err(UltramapError::Git {
+                    op: "ls-tree -r".to_string(),
+                    reason: format!(
+                        "pinned path '{}' is mode {} type {}, not a regular 100644/100755 blob",
+                        entry.path, entry.mode, entry.object_type
+                    ),
+                });
+            }
+            selected.push(entry);
+        }
+        if selected.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut batch = CatFileBatch::spawn(&self.root)?;
+        let mut total_bytes = 0_u64;
+        let mut blobs = Vec::with_capacity(selected.len());
+        for entry in selected {
+            let bytes = batch.read_blob_bounded(entry.object_id.as_str(), &entry.path, max_file_bytes)?;
+            let file_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            let next_total = total_bytes.saturating_add(file_bytes);
+            if next_total > max_total_bytes {
+                return Err(UltramapError::Parse {
+                    surface: surface.to_string(),
+                    path: entry.path,
+                    reason: format!("committed bytes exceed the aggregate {max_total_bytes}-byte ceiling"),
+                });
+            }
+            total_bytes = next_total;
+            blobs.push((entry.path, bytes));
+        }
+        Ok(blobs)
     }
 
     /// Lists every path tracked by this handle's pinned commit under
@@ -1214,6 +1333,11 @@ const MAX_TREE_ENTRIES: usize = 1_000_000;
 /// text, not data the U-17 tombstone classifier depends on.
 const MAX_STDERR_DISPLAY_BYTES: u64 = 64 * 1024;
 
+/// Maximum wall-clock lifetime of one Git plumbing process. Byte and entry
+/// ceilings bound retained data but cannot stop a child that never exits;
+/// this deadline makes liveness part of the same fail-closed contract.
+const GIT_CHILD_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The ceiling on the number of [`DiffEntry`] values a single
 /// `git diff --name-status` call may parse into (H5c hardening,
 /// [`enforce_diff_entry_limit`]). Independent of
@@ -1369,6 +1493,24 @@ fn trusted_git_binary() -> Result<&'static Path, UltramapError> {
 fn harden_git_command(cmd: &mut Command) {
     for var in GIT_ENV_VARS_TO_STRIP {
         cmd.env_remove(var);
+    }
+    // Trace sinks can create/append arbitrary files and may block forever
+    // when pointed at a FIFO. Remove the open-ended GIT_TRACE* family from
+    // both the inherited process environment and keys already applied to
+    // this Command; enumerating only today's known suffixes would be an
+    // incomplete deny-list.
+    for (name, _) in std::env::vars_os() {
+        if name.to_str().is_some_and(|s| s.starts_with("GIT_TRACE")) {
+            cmd.env_remove(name);
+        }
+    }
+    let already_applied_git_trace_keys: Vec<OsString> = cmd
+        .get_envs()
+        .filter(|(key, _)| key.to_str().is_some_and(|s| s.starts_with("GIT_TRACE")))
+        .map(|(key, _)| key.to_os_string())
+        .collect();
+    for key in already_applied_git_trace_keys {
+        cmd.env_remove(key);
     }
     // The GIT_CONFIG* prefix sweep covers two distinct sources, since a
     // future call site could conceivably do either: (1) the *inherited*
@@ -1644,6 +1786,16 @@ fn hardened_git_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
 ///
 /// [`Child::wait`]: std::process::Child::wait
 fn run_git_ok(cwd: &Path, op: &str, args: &[&str], max_stdout_bytes: u64) -> Result<Vec<u8>, UltramapError> {
+    run_git_ok_with_timeout(cwd, op, args, max_stdout_bytes, GIT_CHILD_TIMEOUT)
+}
+
+fn run_git_ok_with_timeout(
+    cwd: &Path,
+    op: &str,
+    args: &[&str],
+    max_stdout_bytes: u64,
+    timeout: Duration,
+) -> Result<Vec<u8>, UltramapError> {
     let git_binary = trusted_git_binary()?;
     let full_args = hardened_git_args(args);
     let mut command = Command::new(git_binary);
@@ -1676,7 +1828,17 @@ fn run_git_ok(cwd: &Path, op: &str, args: &[&str], max_stdout_bytes: u64) -> Res
         drain_child_pipe_bounded(&mut stderr_pipe, MAX_STDERR_DISPLAY_BYTES, &stderr_overflow)
     });
 
+    let started = Instant::now();
+    let mut timed_out = false;
     let status = loop {
+        if started.elapsed() >= timeout {
+            timed_out = true;
+            let _ = child.kill();
+            break child.wait().map_err(|err| UltramapError::Io {
+                path: cwd.display().to_string(),
+                reason: format!("failed to wait for timed-out git {op} to exit: {err}"),
+            })?;
+        }
         if overflow.load(Ordering::Acquire) {
             let _ = child.kill();
             break child.wait().map_err(|err| UltramapError::Io {
@@ -1702,6 +1864,12 @@ fn run_git_ok(cwd: &Path, op: &str, args: &[&str], max_stdout_bytes: u64) -> Res
         truncated: true,
     });
 
+    if timed_out {
+        return Err(UltramapError::Git {
+            op: op.to_string(),
+            reason: format!("git {op} exceeded the {}-second wall-clock deadline", timeout.as_secs_f64()),
+        });
+    }
     if stdout_read.truncated {
         return Err(UltramapError::Git {
             op: op.to_string(),
@@ -1749,10 +1917,17 @@ const MAX_CAT_FILE_HEADER_BYTES: u64 = 256;
 /// same safety argument [`RepoAt::read_blob_at_head`] already relies on.
 /// The child is killed and reaped on drop, so an early return (first
 /// divergence found, or any error) never leaks a zombie process.
+struct CatFileRequest {
+    object_id: String,
+    op_path: String,
+    max_bytes: u64,
+    response: mpsc::SyncSender<Result<Vec<u8>, UltramapError>>,
+}
+
 struct CatFileBatch {
     child: std::process::Child,
-    stdin: std::process::ChildStdin,
-    stdout: std::io::BufReader<std::process::ChildStdout>,
+    requests: Option<mpsc::Sender<CatFileRequest>>,
+    worker: Option<thread::JoinHandle<()>>,
 }
 
 impl CatFileBatch {
@@ -1780,10 +1955,45 @@ impl CatFileBatch {
             path: cwd.display().to_string(),
             reason: "git cat-file --batch: spawned child produced no stdout pipe".to_string(),
         })?;
+        let (requests, request_rx) = mpsc::channel::<CatFileRequest>();
+        let worker = thread::spawn(move || {
+            use std::io::Write as _;
+
+            let mut stdin = stdin;
+            let mut stdout = std::io::BufReader::new(stdout);
+            while let Ok(request) = request_rx.recv() {
+                let pipe_err = |stage: &str, err: std::io::Error| UltramapError::Git {
+                    op: "cat-file --batch".to_string(),
+                    reason: format!("{stage} for '{}': {err}", request.op_path),
+                };
+                let result = (|| {
+                    stdin
+                        .write_all(request.object_id.as_bytes())
+                        .map_err(|err| pipe_err("failed to write the blob request", err))?;
+                    stdin
+                        .write_all(b"\n")
+                        .map_err(|err| pipe_err("failed to write the blob request", err))?;
+                    stdin
+                        .flush()
+                        .map_err(|err| pipe_err("failed to flush the blob request", err))?;
+                    read_cat_file_response(
+                        &mut stdout,
+                        &request.object_id,
+                        &request.op_path,
+                        request.max_bytes,
+                    )
+                })();
+                let failed = result.is_err();
+                let _ = request.response.send(result);
+                if failed {
+                    break;
+                }
+            }
+        });
         Ok(CatFileBatch {
             child,
-            stdin,
-            stdout: std::io::BufReader::new(stdout),
+            requests: Some(requests),
+            worker: Some(worker),
         })
     }
 
@@ -1798,62 +2008,132 @@ impl CatFileBatch {
     /// malformed response header, a blob over [`MAX_BLOB_STDOUT_BYTES`]
     /// (refused, never truncated), or any pipe I/O failure.
     fn read_blob(&mut self, object_id: &str, op_path: &str) -> Result<Vec<u8>, UltramapError> {
-        use std::io::{BufRead, Read as _, Write as _};
-
-        let pipe_err = |stage: &str, err: std::io::Error| UltramapError::Git {
-            op: "cat-file --batch".to_string(),
-            reason: format!("{stage} for '{op_path}': {err}"),
-        };
-        self.stdin.write_all(object_id.as_bytes()).map_err(|e| pipe_err("failed to write the blob request", e))?;
-        self.stdin.write_all(b"\n").map_err(|e| pipe_err("failed to write the blob request", e))?;
-        self.stdin.flush().map_err(|e| pipe_err("failed to flush the blob request", e))?;
-
-        let mut header = String::new();
-        let mut limited = (&mut self.stdout).take(MAX_CAT_FILE_HEADER_BYTES);
-        limited.read_line(&mut header).map_err(|e| pipe_err("failed to read the response header", e))?;
-        let header = header.trim_end_matches('\n');
-        let mut fields = header.split(' ');
-        let (oid, object_type, size) = (fields.next(), fields.next(), fields.next());
-        if object_type == Some("missing") || oid != Some(object_id) {
-            return Err(UltramapError::Git {
-                op: "cat-file --batch".to_string(),
-                reason: format!("object for '{op_path}' resolved to an unexpected response header '{header}'"),
-            });
-        }
-        if object_type != Some("blob") {
-            return Err(UltramapError::Git {
-                op: "cat-file --batch".to_string(),
-                reason: format!("object for '{op_path}' is {}, not a blob", object_type.unwrap_or("<absent>")),
-            });
-        }
-        let size: u64 = size.and_then(|s| s.parse().ok()).ok_or_else(|| UltramapError::Git {
-            op: "cat-file --batch".to_string(),
-            reason: format!("malformed response header '{header}' for '{op_path}'"),
-        })?;
-        if size > MAX_BLOB_STDOUT_BYTES {
-            return Err(UltramapError::Git {
-                op: "cat-file --batch".to_string(),
-                reason: format!(
-                    "blob for '{op_path}' is {size} bytes, exceeding the {MAX_BLOB_STDOUT_BYTES}-byte ceiling; refusing to return a truncated result"
-                ),
-            });
-        }
-        let size = usize::try_from(size).map_err(|_| UltramapError::Git {
-            op: "cat-file --batch".to_string(),
-            reason: format!("blob size {size} for '{op_path}' does not fit this platform's usize"),
-        })?;
-        let mut bytes = vec![0_u8; size];
-        self.stdout.read_exact(&mut bytes).map_err(|e| pipe_err("failed to read the blob body", e))?;
-        let mut trailer = [0_u8; 1];
-        self.stdout.read_exact(&mut trailer).map_err(|e| pipe_err("failed to read the response trailer", e))?;
-        Ok(bytes)
+        self.read_blob_bounded(object_id, op_path, MAX_BLOB_STDOUT_BYTES)
     }
+
+    /// Bounded form used by aggregate extractors whose own per-file limit is
+    /// tighter than the crate-wide blob ceiling. One long-lived worker owns
+    /// the request/response pipes; the caller retains the child handle, waits
+    /// with a deadline, and kills the child before the worker is joined.
+    fn read_blob_bounded(
+        &mut self,
+        object_id: &str,
+        op_path: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, UltramapError> {
+        let (response_tx, response_rx) = mpsc::sync_channel(1);
+        let request = CatFileRequest {
+            object_id: object_id.to_string(),
+            op_path: op_path.to_string(),
+            max_bytes: max_bytes.min(MAX_BLOB_STDOUT_BYTES),
+            response: response_tx,
+        };
+        self.requests
+            .as_ref()
+            .ok_or_else(|| UltramapError::Git {
+                op: "cat-file --batch".to_string(),
+                reason: "batch worker is already closed".to_string(),
+            })?
+            .send(request)
+            .map_err(|_| UltramapError::Git {
+                op: "cat-file --batch".to_string(),
+                reason: "batch worker terminated before accepting the blob request".to_string(),
+            })?;
+        match response_rx.recv_timeout(GIT_CHILD_TIMEOUT) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = self.child.kill();
+                Err(UltramapError::Git {
+                    op: "cat-file --batch".to_string(),
+                    reason: format!(
+                        "git cat-file --batch exceeded the {}-second deadline while reading '{op_path}'",
+                        GIT_CHILD_TIMEOUT.as_secs()
+                    ),
+                })
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(UltramapError::Git {
+                op: "cat-file --batch".to_string(),
+                reason: format!("batch worker terminated while reading '{op_path}'"),
+            }),
+        }
+    }
+}
+
+fn read_cat_file_response(
+    stdout: &mut std::io::BufReader<std::process::ChildStdout>,
+    object_id: &str,
+    op_path: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, UltramapError> {
+    use std::io::{BufRead, Read as _};
+
+    let pipe_err = |stage: &str, err: std::io::Error| UltramapError::Git {
+        op: "cat-file --batch".to_string(),
+        reason: format!("{stage} for '{op_path}': {err}"),
+    };
+    let mut header = String::new();
+    {
+        let mut limited = (&mut *stdout).take(MAX_CAT_FILE_HEADER_BYTES);
+        limited.read_line(&mut header).map_err(|e| pipe_err("failed to read the response header", e))?;
+    }
+    if !header.ends_with('\n') {
+        return Err(UltramapError::Git {
+            op: "cat-file --batch".to_string(),
+            reason: format!("unterminated response header for '{op_path}'"),
+        });
+    }
+    let header = header.trim_end_matches('\n');
+    let mut fields = header.split(' ');
+    let (oid, object_type, size, extra) = (fields.next(), fields.next(), fields.next(), fields.next());
+    if object_type == Some("missing") || oid != Some(object_id) {
+        return Err(UltramapError::Git {
+            op: "cat-file --batch".to_string(),
+            reason: format!("object for '{op_path}' resolved to an unexpected response header '{header}'"),
+        });
+    }
+    if object_type != Some("blob") || extra.is_some() {
+        return Err(UltramapError::Git {
+            op: "cat-file --batch".to_string(),
+            reason: format!("object for '{op_path}' has malformed or non-blob response header '{header}'"),
+        });
+    }
+    let size: u64 = size.and_then(|s| s.parse().ok()).ok_or_else(|| UltramapError::Git {
+        op: "cat-file --batch".to_string(),
+        reason: format!("malformed response header '{header}' for '{op_path}'"),
+    })?;
+    if size > max_bytes {
+        return Err(UltramapError::Git {
+            op: "cat-file --batch".to_string(),
+            reason: format!(
+                "blob for '{op_path}' is {size} bytes, exceeding the {max_bytes}-byte ceiling; refusing to return a truncated result"
+            ),
+        });
+    }
+    let size = usize::try_from(size).map_err(|_| UltramapError::Git {
+        op: "cat-file --batch".to_string(),
+        reason: format!("blob size {size} for '{op_path}' does not fit this platform's usize"),
+    })?;
+    let mut bytes = vec![0_u8; size];
+    stdout.read_exact(&mut bytes).map_err(|e| pipe_err("failed to read the blob body", e))?;
+    let mut trailer = [0_u8; 1];
+    stdout.read_exact(&mut trailer).map_err(|e| pipe_err("failed to read the response trailer", e))?;
+    if trailer != [b'\n'] {
+        return Err(UltramapError::Git {
+            op: "cat-file --batch".to_string(),
+            reason: format!("invalid response trailer for '{op_path}'"),
+        });
+    }
+    Ok(bytes)
 }
 
 impl Drop for CatFileBatch {
     fn drop(&mut self) {
+        self.requests.take();
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -2114,6 +2394,12 @@ fn parse_ls_tree_entries(bytes: &[u8], op: &str, max_entries: usize) -> Result<V
 /// stdout takes for a missing or empty-at-this-commit directory) parses to
 /// `Ok(Vec::new())`, never an error.
 fn parse_nul_paths(bytes: &[u8], op: &str, max_entries: usize) -> Result<Vec<String>, UltramapError> {
+    if !bytes.is_empty() && !bytes.ends_with(&[0]) {
+        return Err(UltramapError::Git {
+            op: op.to_string(),
+            reason: "non-empty path inventory is not terminated by NUL; refusing malformed or truncated framing".to_string(),
+        });
+    }
     let mut paths = Vec::new();
     let mut fields = bytes.split(|byte| *byte == 0).peekable();
     while let Some(raw) = fields.next() {
@@ -2154,8 +2440,10 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        build_diff_args, enforce_diff_entry_limit, first_usable_binary_in, harden_git_command, hardened_git_args, parse_name_status, parse_nul_paths,
-        drain_child_pipe_bounded, read_bounded_pipe, resolve_trusted_git_binary, run_git_ok, trusted_git_binary, CommitId, DerivationToken, DiffEntry, DiffStatus, RepoAt,
+        build_diff_args, drain_child_pipe_bounded, enforce_diff_entry_limit, first_usable_binary_in,
+        harden_git_command, hardened_git_args, parse_name_status, parse_nul_paths, read_bounded_pipe,
+        resolve_trusted_git_binary, run_git_ok, run_git_ok_with_timeout, trusted_git_binary, CommitId,
+        DerivationToken, DiffEntry, DiffStatus, RepoAt,
         GIT_CONFIG_SECURITY_OVERRIDES,
         MAX_DIFF_ENTRIES, MAX_DIFF_STDOUT_BYTES, MAX_REV_PARSE_STDOUT_BYTES, SANITIZED_CHILD_PATH, TRUSTED_GIT_LOCATIONS,
     };
@@ -2362,6 +2650,94 @@ mod tests {
     /// `RepoAt::discover` calls — never mutated.
     fn workspace_root() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().expect("workspace root resolves")
+    }
+
+    // ================================================================
+    // Commit authority and batched object reads
+    // ================================================================
+
+    #[test]
+    fn resolve_ancestor_commit_returns_the_full_canonical_commit() {
+        let repo = ScratchRepo::new("resolve-ancestor");
+        repo.init();
+        repo.write_file("seed.txt", "seed\n");
+        let head = repo.commit("seed");
+        let handle = RepoAt::discover(repo.path()).expect("discover");
+        let resolved = handle.resolve_ancestor_commit(&head[..8]).expect("unique commit abbreviation");
+        assert_eq!(resolved.as_str(), head);
+    }
+
+    #[test]
+    fn resolve_ancestor_commit_rejects_tree_blob_and_non_ancestor_commit_objects() {
+        let repo = ScratchRepo::new("reject-non-commit");
+        repo.init();
+        repo.write_file("seed.txt", "seed\n");
+        repo.commit("seed");
+        let pinned = RepoAt::discover(repo.path()).expect("discover pinned commit");
+
+        let tree = repo.run_git(&["rev-parse", "HEAD^{tree}"]);
+        let tree_id = String::from_utf8(tree.stdout).expect("tree utf8").trim().to_string();
+        let blob = repo.run_git(&["rev-parse", "HEAD:seed.txt"]);
+        let blob_id = String::from_utf8(blob.stdout).expect("blob utf8").trim().to_string();
+        assert!(pinned.resolve_ancestor_commit(&tree_id).is_err());
+        assert!(pinned.resolve_ancestor_commit(&blob_id).is_err());
+
+        repo.write_file("later.txt", "later\n");
+        let descendant = repo.commit("descendant not reachable from pinned head");
+        assert!(pinned.resolve_ancestor_commit(&descendant).is_err());
+    }
+
+    #[test]
+    fn batched_regular_blob_read_preserves_order_and_content() {
+        let repo = ScratchRepo::new("batch-blob-read");
+        repo.init();
+        repo.write_file("src/a.rs", "pub fn a() {}\n");
+        repo.write_file("src/b.rs", "pub fn b() {}\n");
+        repo.write_file("notes.txt", "not selected\n");
+        repo.commit("seed blobs");
+        let handle = RepoAt::discover(repo.path()).expect("discover");
+        let blobs = handle
+            .read_regular_blobs_at_head_matching(
+                |path| path.ends_with(".rs"),
+                8,
+                1024,
+                2048,
+                "test",
+            )
+            .expect("batched read");
+        assert_eq!(blobs.len(), 2);
+        assert_eq!(blobs[0], ("src/a.rs".to_string(), b"pub fn a() {}\n".to_vec()));
+        assert_eq!(blobs[1], ("src/b.rs".to_string(), b"pub fn b() {}\n".to_vec()));
+    }
+
+    #[test]
+    fn batched_regular_blob_read_refuses_a_matching_symlink() {
+        let repo = ScratchRepo::new("batch-symlink-refusal");
+        repo.init();
+        repo.write_file("target.txt", "target\n");
+        std::os::unix::fs::symlink("target.txt", repo.path().join("evil.rs")).expect("create symlink");
+        repo.commit("track symlink");
+        let handle = RepoAt::discover(repo.path()).expect("discover");
+        assert!(handle
+            .read_regular_blobs_at_head_matching(|path| path.ends_with(".rs"), 8, 1024, 2048, "test")
+            .is_err());
+    }
+
+    #[test]
+    fn zero_git_deadline_kills_and_refuses_instead_of_hanging() {
+        let repo = ScratchRepo::new("git-deadline");
+        repo.init();
+        repo.write_file("seed.txt", "seed\n");
+        repo.commit("seed");
+        let error = run_git_ok_with_timeout(
+            repo.path(),
+            "deadline-test",
+            &["rev-parse", "HEAD"],
+            MAX_REV_PARSE_STDOUT_BYTES,
+            Duration::ZERO,
+        )
+        .expect_err("zero deadline must refuse");
+        assert!(error.to_string().contains("deadline"));
     }
 
     // ================================================================
@@ -2669,6 +3045,12 @@ mod tests {
         }
         let error = parse_name_status(&bytes).expect_err("the first over-limit entry must fail during parsing");
         assert!(matches!(error, UltramapError::Git { .. }));
+    }
+
+    #[test]
+    fn parse_nul_paths_refuses_nonempty_output_without_terminal_nul() {
+        assert!(parse_nul_paths(b"src/lib.rs", "ls-tree", 2).is_err());
+        assert!(parse_nul_paths(b"src/a.rs\0src/b.rs", "ls-tree", 2).is_err());
     }
 
     #[test]
@@ -4500,6 +4882,23 @@ mod tests {
         assert_eq!(envs.get(OsStr::new("GIT_CONFIG_KEY_7")).copied(), Some(None), "an explicitly-injected numbered GIT_CONFIG_KEY_<n> must have been removed");
         assert_eq!(envs.get(OsStr::new("GIT_CONFIG_VALUE_7")).copied(), Some(None), "an explicitly-injected numbered GIT_CONFIG_VALUE_<n> must have been removed");
         assert_eq!(envs.get(OsStr::new("GIT_CONFIG_PARAMETERS")).copied(), Some(None), "an explicitly-injected GIT_CONFIG_PARAMETERS must have been removed");
+    }
+
+    #[test]
+    fn harden_git_command_removes_every_preapplied_git_trace_sink() {
+        let mut cmd = Command::new("git");
+        for key in ["GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE_PERFORMANCE", "GIT_TRACE_CUSTOM_FUTURE"] {
+            cmd.env(key, "/tmp/attacker-trace-sink");
+        }
+        harden_git_command(&mut cmd);
+        let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        for key in ["GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE_PERFORMANCE", "GIT_TRACE_CUSTOM_FUTURE"] {
+            assert_eq!(
+                envs.get(OsStr::new(key)).copied(),
+                Some(None),
+                "pre-applied {key} must be explicitly removed"
+            );
+        }
     }
 
     #[test]
