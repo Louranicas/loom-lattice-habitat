@@ -1,7 +1,7 @@
 {
   "schema": "loom-lattice.graph-reproduction.v1",
   "source_sha": "17570d5c3c1f6f867cdd3e81e3a17143565067cc",
-  "extractor_sha": "c559024ef636c09876e8913ec7319b00194a2884",
+  "extractor_sha": "24ea7dabc5253af02d5d736f1a4867bcdcddf2ef",
   "counts": {
     "nodes": 10636,
     "edges": 11606,
@@ -13,10 +13,10 @@
     "raw_labels": 0
   },
   "manifest_fingerprint": "0265de1441d6b9923ab9edc92458890870301b724708ea39af31486f222b0aa1",
-  "vault_tree_sha256": "8e8cb768f598ac67223c6e86c4ad77a51eef7185cf16b533f9c78b033549e08b",
+  "vault_tree_sha256": "e00c16e625c9872c917e01db6e34c0b6a0534539d12f3506cd129a4784888af1",
   "artifacts": {
     "graph.json": "8c8afefb87e2f57062d3e6469bad24deb30bfd1fb5be036468dc55236caf1c77",
-    "GRAPH_REPORT.md": "10066a901d03f62b60c614aa9d86dcae51f6c826f04167707681c7bd57cd768f",
+    "GRAPH_REPORT.md": "b659c60f9728812008a692afd860ffd2b3d66af0f650bcbb2fa3e8cf930b4cb1",
     "graph.html": "20099cc6e0378973dfa15574861836e0f3c0b7f91705869f5ad3bc1bab9d88d6",
     "graph.svg": "ae15c8f4b33f0b93f87bc63bd5b770f4a206af7c1fc9371aae5fbca9add3c1e5"
   },

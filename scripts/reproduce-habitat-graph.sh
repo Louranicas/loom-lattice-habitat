@@ -5,12 +5,14 @@
 # explicitly so a valid no-match from rg cannot terminate the run or be mistaken for success.
 
 SOURCE_SHA="17570d5c3c1f6f867cdd3e81e3a17143565067cc"
-EXTRACTOR_SHA="c559024ef636c09876e8913ec7319b00194a2884"
+EXTRACTOR_SHA="24ea7dabc5253af02d5d736f1a4867bcdcddf2ef"
 EXPECTED_NODES=10636
 EXPECTED_EDGES=11606
 EXPECTED_COMMUNITIES=9484
 EXPECTED_INPUTS=334
 EXPECTED_REDACTIONS=6
+EXPECTED_VAULT_LOCK=".habitat-graph-vault.output-lock"
+EXPECTED_VAULT_LOCK_SIGNATURE="habitat-graph.generated-directory-lock.v1"
 
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" 2>/dev/null && pwd)
 if test -z "$script_dir"; then
@@ -182,16 +184,30 @@ if test "$vault_redaction_files" -ne "$EXPECTED_REDACTIONS"; then
     fail "vault redaction filename count $vault_redaction_files != $EXPECTED_REDACTIONS"
 fi
 
+vault_lock="$full_dir/vault/$EXPECTED_VAULT_LOCK"
+if test ! -f "$vault_lock"; then
+    fail "generated-directory lock is absent: $vault_lock"
+fi
+if test "$(cat "$vault_lock")" != "$EXPECTED_VAULT_LOCK_SIGNATURE"; then
+    fail "generated-directory lock has an unexpected signature"
+fi
+vault_lock_mode=$(stat -c '%a' "$vault_lock")
+if test "$vault_lock_mode" != "600"; then
+    fail "generated-directory lock mode $vault_lock_mode != 600"
+fi
+
+# The lock serializes writers but is not a generated public artifact. Hash only the manifest-owned
+# vault projection so a fresh extractor process and a checked-in artifact have the same tree.
 (
     cd "$full_dir/vault" || exit 1
-    /usr/bin/find . -type f -print0 | sort -z | xargs -0 sha256sum
+    /usr/bin/find . -type f ! -path "./$EXPECTED_VAULT_LOCK" -print0 | sort -z | xargs -0 sha256sum
 ) > "$full_dir/vault.sha256"
 if test "$?" -ne 0; then
     fail "vault tree hash generation failed"
 fi
 vault_files=$(wc -l < "$full_dir/vault.sha256")
 if test "$vault_files" -ne 10638; then
-    fail "vault file count $vault_files != 10638"
+    fail "public vault file count $vault_files != 10638"
 fi
 
 (

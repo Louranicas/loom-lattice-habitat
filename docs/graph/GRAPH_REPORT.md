@@ -9506,6 +9506,6 @@
 
 ## Suggested Queries
 
-- Show all edges connected to `cleanup`
-- Which community contains `scratch_dir`?
-- Find the path between `cleanup` and `scratch_dir`
+- Show all edges connected to ` cleanup `
+- Which community contains ` scratch_dir `?
+- Find the path between ` cleanup ` and ` scratch_dir `
