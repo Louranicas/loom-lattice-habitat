@@ -272,7 +272,18 @@ assert_no_rustup_override_governs() {
 }
 
 run_isolated_git() {
-    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    local name
+    local -a isolated_env=(env -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT -u GIT_ATTR_SOURCE)
+    while IFS='=' read -r name _; do
+        case "$name" in
+            GIT_CONFIG_KEY_* | GIT_CONFIG_VALUE_*)
+                isolated_env+=(-u "$name")
+                ;;
+        esac
+    done < <(env)
+    "${isolated_env[@]}" \
+        GIT_ATTR_NOSYSTEM=1 GIT_CONFIG_NOSYSTEM=1 \
+        GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_GLOBAL=/dev/null \
         git -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null "$@"
 }
 
@@ -293,6 +304,9 @@ assert_staged_tree_matches() {
     verify_index="$staged_repo/.git/pinned-tree-verify-index"
     if ! rm -f -- "$verify_index"; then
         fail "cannot reset the verification index for $tree_desc"
+    fi
+    if ! GIT_INDEX_FILE="$verify_index" run_isolated_git -C "$staged_repo" read-tree "$expected_tree"; then
+        fail "cannot seed the verification index from the pinned tree for $tree_desc"
     fi
     if ! GIT_INDEX_FILE="$verify_index" run_isolated_git -C "$staged_repo" add -A; then
         fail "cannot index $tree_desc for verification"
@@ -372,7 +386,7 @@ assert_readme_pins_consistent() {
 
 run_self_test() {
     local failures=0 fixture_dir line_count st_repo manifest_order expected_order
-    local stage_src stage_prev stage_head stage_detached sha_a sha_b
+    local stage_src stage_prev stage_head stage_detached stage_hostile_attr_tree sha_a sha_b
 
     st_expect_fail() {
         local description=$1
@@ -482,6 +496,12 @@ run_self_test() {
     if ! stage_prev=$(git -C "$stage_src" rev-parse HEAD); then
         fail "cannot resolve first staging fixture commit"
     fi
+    if ! printf 'forced.log\n' > "$stage_src/.gitignore" \
+        || ! printf 'forced v1\n' > "$stage_src/forced.log" \
+        || ! git -C "$stage_src" add .gitignore \
+        || ! git -C "$stage_src" add -f forced.log; then
+        fail "cannot create tracked-but-ignored staging fixture"
+    fi
     if ! printf 'tracked v2\n' > "$stage_src/tracked.txt" \
         || ! git -C "$stage_src" add tracked.txt \
         || ! git -C "$stage_src" -c user.name=selftest -c user.email=selftest@invalid \
@@ -490,6 +510,17 @@ run_self_test() {
     fi
     if ! stage_head=$(git -C "$stage_src" rev-parse HEAD); then
         fail "cannot resolve second staging fixture commit"
+    fi
+    if ! printf '* eol=crlf\n' > "$stage_src/.gitattributes" \
+        || ! git -C "$stage_src" add .gitattributes 2>/dev/null \
+        || ! git -C "$stage_src" -c user.name=selftest -c user.email=selftest@invalid \
+            -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm hostile-attr-tree \
+        || ! git -C "$stage_src" branch -q hostile-attr-tree \
+        || ! git -C "$stage_src" reset -q --hard "$stage_head"; then
+        fail "cannot create hostile attribute-tree staging fixture"
+    fi
+    if ! stage_hostile_attr_tree=$(git -C "$stage_src" rev-parse 'hostile-attr-tree^{tree}'); then
+        fail "cannot resolve the hostile attribute-tree fixture"
     fi
     if ! git -C "$stage_src" checkout -q --detach \
         || ! printf 'detached\n' > "$stage_src/tracked.txt" \
@@ -505,6 +536,7 @@ run_self_test() {
         fail "cannot plant hostile origin attributes fixture"
     fi
     printf 'tracked v2\n' > "$fixture_dir/stage/expected-tracked.txt"
+    printf 'forced v1\n' > "$fixture_dir/stage/expected-forced.log"
     printf '* eol=crlf\ntracked.txt export-ignore\n' > "$fixture_dir/stage/hostile-attributes"
     printf '[core]\n\tattributesFile = %s\n' "$fixture_dir/stage/hostile-attributes" \
         > "$fixture_dir/stage/hostile-gitconfig"
@@ -717,6 +749,10 @@ run_self_test() {
         printf 'self-test FAIL (staging drift): origin info/attributes altered staged bytes\n' >&2
         failures=$((failures + 1))
     fi
+    if ! cmp -s "$fixture_dir/stage/dest-info/forced.log" "$fixture_dir/stage/expected-forced.log"; then
+        printf 'self-test FAIL (staging drift): tracked-but-ignored staged file is missing or altered\n' >&2
+        failures=$((failures + 1))
+    fi
     GIT_CONFIG_GLOBAL="$fixture_dir/stage/hostile-gitconfig" \
         XDG_CONFIG_HOME="$fixture_dir/stage/hostile-xdg" \
         st_expect_pass "hostile global git attributes must not alter staged bytes" \
@@ -726,9 +762,53 @@ run_self_test() {
         printf 'self-test FAIL (staging drift): global git attributes altered staged bytes\n' >&2
         failures=$((failures + 1))
     fi
+    GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.autocrlf GIT_CONFIG_VALUE_0=true \
+        st_expect_pass "hostile environment-injected git config must not alter staged bytes" \
+        stage_pinned_extractor_source "$stage_src" "$fixture_dir/stage/dest-env-count" "$stage_head" \
+        "fixture staged tree"
+    if ! cmp -s "$fixture_dir/stage/dest-env-count/tracked.txt" "$fixture_dir/stage/expected-tracked.txt"; then
+        printf 'self-test FAIL (staging drift): environment-injected git config altered staged bytes\n' >&2
+        failures=$((failures + 1))
+    fi
+    GIT_CONFIG_PARAMETERS="'core.autocrlf'='true'" \
+        st_expect_pass "hostile GIT_CONFIG_PARAMETERS must not alter staged bytes" \
+        stage_pinned_extractor_source "$stage_src" "$fixture_dir/stage/dest-env-params" "$stage_head" \
+        "fixture staged tree"
+    if ! cmp -s "$fixture_dir/stage/dest-env-params/tracked.txt" "$fixture_dir/stage/expected-tracked.txt"; then
+        printf 'self-test FAIL (staging drift): GIT_CONFIG_PARAMETERS altered staged bytes\n' >&2
+        failures=$((failures + 1))
+    fi
+    GIT_ATTR_SOURCE="$stage_hostile_attr_tree" \
+        st_expect_pass "hostile GIT_ATTR_SOURCE must not alter staged bytes" \
+        stage_pinned_extractor_source "$stage_src" "$fixture_dir/stage/dest-attr-source" "$stage_head" \
+        "fixture staged tree"
+    if ! cmp -s "$fixture_dir/stage/dest-attr-source/tracked.txt" "$fixture_dir/stage/expected-tracked.txt"; then
+        printf 'self-test FAIL (staging drift): GIT_ATTR_SOURCE altered staged bytes\n' >&2
+        failures=$((failures + 1))
+    fi
+    GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.autocrlf GIT_CONFIG_VALUE_0=true \
+        GIT_CONFIG_PARAMETERS="'core.autocrlf'='true'" \
+        st_expect_fail "isolated git must drop environment-injected configuration" \
+        run_isolated_git -C "$fixture_dir/repo-clean" config --get core.autocrlf
+    st_expect_fail "isolated git must suppress the system attributes file" \
+        run_isolated_git var GIT_ATTR_SYSTEM
+    st_expect_pass "system attributes must resolve outside the isolated wrapper" \
+        env -u GIT_ATTR_NOSYSTEM git var GIT_ATTR_SYSTEM
     st_expect_pass "staging a commit reachable only from a detached origin HEAD must pass" \
         stage_pinned_extractor_source "$stage_src" "$fixture_dir/stage/dest-detached" \
         "$stage_detached" "fixture staged tree"
+    if ! printf 'forced tampered\n' > "$fixture_dir/stage/dest-detached/forced.log"; then
+        fail "cannot tamper the tracked-but-ignored staged fixture"
+    fi
+    st_expect_fail "tampered tracked-but-ignored staged content must fail" \
+        assert_staged_tree_matches "$fixture_dir/stage/dest-detached" "$stage_detached" \
+        "fixture staged tree"
+    if ! rm -f -- "$fixture_dir/stage/dest-detached/forced.log"; then
+        fail "cannot remove the tracked-but-ignored staged fixture"
+    fi
+    st_expect_fail "deleted tracked-but-ignored staged file must fail" \
+        assert_staged_tree_matches "$fixture_dir/stage/dest-detached" "$stage_detached" \
+        "fixture staged tree"
     st_expect_fail "staged HEAD drift must fail" \
         assert_staged_tree_matches "$fixture_dir/stage/dest-info" "$stage_prev" "fixture staged tree"
     if ! printf 'tampered\n' > "$fixture_dir/stage/dest-info/tracked.txt"; then

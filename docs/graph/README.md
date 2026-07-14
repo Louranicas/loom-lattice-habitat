@@ -42,10 +42,16 @@ pin; the harness and its self-test fail closed if the two disagree.
 Requirements: Linux with Bash and GNU coreutils/findutils, plus Git, jq, ripgrep, and the
 repository-pinned Rust/Cargo toolchain. The extractor is staged as a configuration-isolated local
 clone of the pinned commit, checked out detached inside the staging area: git runs with system and
-global configuration disabled (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`), a neutral
-attributes file, and no hooks, so verifier git configuration and origin-repository attribute files
-cannot alter staged bytes, and the staged checkout must hash to the pinned commit's exact tree
-before the build runs. The build uses a harness-owned `CARGO_HOME` (its `registry/` and `git/`
+global configuration disabled (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_SYSTEM=/dev/null`,
+`GIT_CONFIG_GLOBAL=/dev/null`), environment-injected configuration removed
+(`GIT_CONFIG_PARAMETERS` plus `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*`),
+system-wide and environment-selected attributes disabled (`GIT_ATTR_NOSYSTEM=1` with
+`GIT_ATTR_SOURCE` removed), a neutral attributes file, and no hooks, so verifier git configuration
+— file-based or environment-injected — and origin-repository attribute files cannot alter staged
+bytes. The staged checkout must hash to the pinned commit's exact tree before the build runs; that
+verification seeds its index from the pinned tree, so files the origin tracks despite its own
+ignore rules stay represented while content, mode, deletion, and unexpected-file drift are all
+rejected. The build uses a harness-owned `CARGO_HOME` (its `registry/` and `git/`
 caches are seeded from the ambient cargo home) and the harness-owned absolute target directory.
 Build-mutating Rust flag/wrapper environment variables are removed, and the harness fails closed
 before `cargo build` runs if `.cargo/config*` or `rust-toolchain*` files exist in any ancestor of
