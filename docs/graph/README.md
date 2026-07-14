@@ -21,6 +21,10 @@ to source `17570d5…`. The harness verifies that fact with `git diff --quiet 17
 and rejects untracked files under `crates/` before extracting. The extractor worktree must match
 `4479bbd…` exactly: tracked modifications, staged changes, and untracked files (including hidden
 configuration such as `.cargo/config.toml`) are all rejected before the pinned build runs.
+Untracked classification honors only in-tree `.gitignore` rules — never the verifier's global
+excludes or `.git/info/exclude` — and untracked build- or ignore-control files
+(`.cargo/config*`, `rust-toolchain*`, `.gitignore`) are rejected even when an ignore rule
+covers them.
 
 ## Canonical reproduction
 
@@ -86,8 +90,10 @@ The harness requires:
 - exactly six marker labels in `graph.svg`;
 - exactly six ID-stable, filesystem-portable redacted node filenames in the generated vault;
 - zero occurrences of the six raw labels in JSON, HTML, SVG, the Markdown report, vault
-  filenames, or vault content;
-- an idempotent canonical marker transform, including multi-tag markers.
+  filenames, or vault content, with binary-safe scanning that cannot skip NUL-prefixed content.
+
+The extractor's own test suite additionally proves the canonical marker transform is idempotent,
+including multi-tag markers; the shell harness does not re-verify that property.
 
 `.habitat-graph-state.json` is an internal incremental cache rather than a public artifact. The
 extractor writes it with mode `0600`; this repository ignores `docs/graph/.habitat-graph-state.json`.

@@ -97,7 +97,7 @@ count_lines_matching() {
 assert_label_absent_in_content() {
     local label=$1 status
     shift
-    rg -F -q --hidden --no-ignore -- "$label" "$@"
+    rg -F -q --hidden --no-ignore --binary -- "$label" "$@"
     status=$?
     case "$status" in
         0) fail "raw secret-pattern label survived a public projection: $label" ;;
@@ -108,7 +108,7 @@ assert_label_absent_in_content() {
 
 assert_label_absent_in_filenames() {
     local label=$1 dir=$2 hits
-    if ! hits=$(/usr/bin/find "$dir" -name "*${label}*" -print); then
+    if ! hits=$(find "$dir" -name "*${label}*" -print); then
         fail "raw-label filename scan failed under $dir: $label"
     fi
     if test -n "$hits"; then
@@ -117,21 +117,34 @@ assert_label_absent_in_filenames() {
 }
 
 assert_no_untracked() {
-    local repo=$1 tree_desc=$2 untracked
+    local repo=$1 tree_desc=$2 untracked all_untracked path
     shift 2
-    if ! untracked=$(git -C "$repo" ls-files --others --exclude-standard -- "$@"); then
+    if ! untracked=$(git -C "$repo" ls-files --others --exclude-per-directory=.gitignore -- "$@"); then
         fail "cannot enumerate untracked files in $tree_desc"
     fi
     if test -n "$untracked"; then
         fail "$tree_desc contains untracked files"
     fi
+    if ! all_untracked=$(git -C "$repo" ls-files --others -- "$@"); then
+        fail "cannot enumerate ignored untracked files in $tree_desc"
+    fi
+    while IFS= read -r path; do
+        case "$path" in
+            .gitignore | */.gitignore | \
+            .cargo/config | */.cargo/config | \
+            .cargo/config.toml | */.cargo/config.toml | \
+            rust-toolchain | */rust-toolchain | \
+            rust-toolchain.toml | */rust-toolchain.toml)
+                fail "$tree_desc hides an untracked build- or ignore-control file: $path" ;;
+        esac
+    done <<< "$all_untracked"
 }
 
 vault_tree_manifest() {
     (
         cd "$1" || exit 1
         set -o pipefail
-        /usr/bin/find . -type f ! -path "./$2" -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum
+        find . -type f ! -path "./$2" -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum
     )
 }
 
@@ -194,20 +207,25 @@ run_self_test() {
         fail "cannot create self-test fixture directory"
     fi
     if ! mkdir -p "$fixture_dir/content-leak" "$fixture_dir/name-leak" "$fixture_dir/clean" \
-        "$fixture_dir/report-leak" "$fixture_dir/collate" \
-        "$fixture_dir/repo-clean" "$fixture_dir/repo-dirty/.cargo"; then
+        "$fixture_dir/report-leak" "$fixture_dir/nul-leak" "$fixture_dir/collate" \
+        "$fixture_dir/repo-clean" "$fixture_dir/repo-dirty/.cargo" \
+        "$fixture_dir/repo-ignored-control/.cargo" "$fixture_dir/repo-build-output/target" \
+        "$fixture_dir/repo-selfhide" "$fixture_dir/repo-global-hidden"; then
         fail "cannot create self-test fixture tree"
     fi
     printf 'alpha [REDACTED:api_key] beta [REDACTED:api_key]\n' > "$fixture_dir/clean/marked.txt"
     printf 'clean body\n' > "$fixture_dir/clean/note.md"
+    printf 'binary\000clean body\n' > "$fixture_dir/clean/binary-clean.bin"
     printf 'leaky_raw_label body\n' > "$fixture_dir/content-leak/.hidden-note"
     printf 'clean body\n' > "$fixture_dir/name-leak/leaky_raw_label.md"
     printf 'leaky_raw_label rendered into a report\n' > "$fixture_dir/report-leak/GRAPH_REPORT.md"
+    printf 'binary\000prefix leaky_raw_label\n' > "$fixture_dir/nul-leak/note.md"
     printf 'upper\n' > "$fixture_dir/collate/UPPER.md"
     printf 'underscore\n' > "$fixture_dir/collate/_underscore.md"
     printf 'lower\n' > "$fixture_dir/collate/lower.md"
     printf 'lock\n' > "$fixture_dir/collate/.collate-lock"
-    for st_repo in repo-clean repo-dirty; do
+    for st_repo in repo-clean repo-dirty repo-ignored-control repo-build-output repo-selfhide \
+        repo-global-hidden; do
         if ! git -C "$fixture_dir/$st_repo" init -q \
             || ! printf 'tracked\n' > "$fixture_dir/$st_repo/tracked.txt" \
             || ! git -C "$fixture_dir/$st_repo" add tracked.txt \
@@ -216,7 +234,27 @@ run_self_test() {
             fail "cannot create self-test repository fixtures"
         fi
     done
+    printf '.cargo/\n' > "$fixture_dir/repo-ignored-control/.gitignore"
+    printf '/target/\n' > "$fixture_dir/repo-build-output/.gitignore"
+    for st_repo in repo-ignored-control repo-build-output; do
+        if ! git -C "$fixture_dir/$st_repo" add .gitignore \
+            || ! git -C "$fixture_dir/$st_repo" -c user.name=selftest -c user.email=selftest@invalid \
+                -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm ignore-rules; then
+            fail "cannot commit self-test ignore-rule fixtures"
+        fi
+    done
     printf '[build]\nrustflags = ["--cfg", "tampered"]\n' > "$fixture_dir/repo-dirty/.cargo/config.toml"
+    printf 'injected\n' > "$fixture_dir/repo-global-hidden/injected.rs"
+    printf '.cargo/\n*.rs\n' > "$fixture_dir/repo-hostile-excludes"
+    for st_repo in repo-dirty repo-global-hidden; do
+        if ! git -C "$fixture_dir/$st_repo" config core.excludesFile "$fixture_dir/repo-hostile-excludes" \
+            || ! printf '.cargo/\n*.rs\n' > "$fixture_dir/$st_repo/.git/info/exclude"; then
+            fail "cannot configure self-test exclude fixtures"
+        fi
+    done
+    printf '[build]\nrustflags = ["--cfg", "tampered"]\n' > "$fixture_dir/repo-ignored-control/.cargo/config.toml"
+    printf 'artifact\n' > "$fixture_dir/repo-build-output/target/artifact.bin"
+    printf '*\n' > "$fixture_dir/repo-selfhide/.gitignore"
     printf '{"b":2,"a":1}\n' > "$fixture_dir/receipt-committed.json"
     printf '{\n  "a": 1,\n  "b": 2\n}\n' > "$fixture_dir/receipt-fresh.json"
     printf '{"a":1,"b":3}\n' > "$fixture_dir/receipt-drifted.json"
@@ -267,6 +305,9 @@ run_self_test() {
         assert_label_absent_in_content leaky_raw_label \
         "$fixture_dir/clean/note.md" "$fixture_dir/report-leak/GRAPH_REPORT.md"
 
+    st_expect_fail "raw label hidden behind a NUL byte must fail" \
+        assert_label_absent_in_content leaky_raw_label "$fixture_dir/nul-leak"
+
     st_expect_fail "raw label in a filename must fail" \
         assert_label_absent_in_filenames leaky_raw_label "$fixture_dir/name-leak"
     st_expect_pass "clean tree filename scan must pass" \
@@ -288,8 +329,16 @@ run_self_test() {
     st_expect_fail "vault manifest of a missing path must fail" \
         vault_tree_manifest "$fixture_dir/absent-dir" ".collate-lock"
 
-    st_expect_fail "untracked hidden configuration must fail" \
+    st_expect_fail "untracked hidden configuration must fail despite global excludes" \
         assert_no_untracked "$fixture_dir/repo-dirty" "fixture worktree"
+    st_expect_fail "globally excluded untracked source must still fail" \
+        assert_no_untracked "$fixture_dir/repo-global-hidden" "fixture worktree"
+    st_expect_fail "tracked ignore rules must not hide build-control files" \
+        assert_no_untracked "$fixture_dir/repo-ignored-control" "fixture worktree"
+    st_expect_fail "self-hiding untracked ignore file must fail" \
+        assert_no_untracked "$fixture_dir/repo-selfhide" "fixture worktree"
+    st_expect_pass "in-tree-ignored build outputs must pass" \
+        assert_no_untracked "$fixture_dir/repo-build-output" "fixture worktree"
     st_expect_pass "fully tracked repository must pass" \
         assert_no_untracked "$fixture_dir/repo-clean" "fixture worktree"
     st_expect_fail "untracked enumeration outside a repository must fail" \
@@ -362,14 +411,11 @@ while test "$#" -gt 0; do
     esac
 done
 
-for required_tool in awk cargo cat cmp git jq ln ls mkdir mktemp rg rm sha256sum sort stat wc xargs; do
+for required_tool in awk cargo cat cmp find git jq ln ls mkdir mktemp rg rm sha256sum sort stat wc xargs; do
     if ! command -v "$required_tool" >/dev/null 2>&1; then
         fail "required tool is missing from PATH: $required_tool"
     fi
 done
-if test ! -x /usr/bin/find; then
-    fail "required tool is missing: /usr/bin/find"
-fi
 
 if test "$self_test" -eq 1; then
     run_self_test
@@ -496,7 +542,7 @@ if ! svg_redactions=$(count_matches_in_file '[REDACTED:api_key]' "$full_dir/docs
 fi
 check_count "SVG redaction count" "$svg_redactions" "$EXPECTED_REDACTIONS"
 
-if ! vault_redaction_files=$(/usr/bin/find "$full_dir/vault" -maxdepth 1 -type f -printf '%f\n' \
+if ! vault_redaction_files=$(find "$full_dir/vault" -maxdepth 1 -type f -printf '%f\n' \
     | count_lines_matching '^REDACTED_api_key_n[0-9]+\.md$'); then
     fail "vault redaction filename scan failed"
 fi
