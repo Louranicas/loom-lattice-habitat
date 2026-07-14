@@ -17,7 +17,10 @@ The revisions have distinct roles and must not be conflated:
 | Machine receipt | this directory | `reproduction-receipt.json` |
 
 The reproduction revision is later than the source revision, but its `crates/` tree is byte-identical
-to source `17570d5…`. The harness never scans caller-worktree bytes: it stages a
+to source `17570d5…`; the harness enforces that identity at the git object level, failing closed
+before staging unless the checked-out revision's `crates` tree object equals `17570d5…:crates` —
+no caller-worktree bytes are read for the comparison. The harness never scans caller-worktree
+bytes for extraction either: it stages a
 configuration-isolated clone of source commit `17570d5…`, checked out detached inside the staging
 area and verified to hash to that commit's exact tree, and runs both extraction pipelines against
 that staged tree, so worktree drift, verifier git configuration, and attribute-driven smudge/clean

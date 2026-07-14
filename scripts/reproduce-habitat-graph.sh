@@ -331,6 +331,34 @@ stage_pinned_commit() {
     assert_no_untracked "$dest" "$tree_desc"
 }
 
+resolve_crates_tree_oid() {
+    local repo=$1 rev=$2 oid
+    if ! oid=$(run_isolated_git -C "$repo" rev-parse -q --verify "$rev:crates" 2>/dev/null); then
+        return 1
+    fi
+    case "$oid" in
+        '' | *[!0-9a-f]*) return 1 ;;
+    esac
+    test "${#oid}" -eq 40 || return 1
+    if test "$(run_isolated_git -C "$repo" cat-file -t "$oid" 2>/dev/null)" != "tree"; then
+        return 1
+    fi
+    printf '%s\n' "$oid"
+}
+
+assert_crates_tree_identity() {
+    local repo=$1 harness_rev=$2 source_rev=$3 harness_tree source_tree
+    if ! harness_tree=$(resolve_crates_tree_oid "$repo" "$harness_rev"); then
+        fail "cannot resolve a crates tree object at the checked-out harness revision $harness_rev"
+    fi
+    if ! source_tree=$(resolve_crates_tree_oid "$repo" "$source_rev"); then
+        fail "cannot resolve a crates tree object at pinned source $source_rev"
+    fi
+    if test "$harness_tree" != "$source_tree"; then
+        fail "checked-out crates tree $harness_tree does not match pinned source crates tree $source_tree"
+    fi
+}
+
 # shellcheck disable=SC2016
 extract_single_sha40() {
     local file=$1 pattern=$2 sha
@@ -387,6 +415,7 @@ assert_readme_pins_consistent() {
 run_self_test() {
     local failures=0 fixture_dir line_count st_repo manifest_order expected_order
     local stage_src stage_prev stage_head stage_detached stage_hostile_attr_tree sha_a sha_b
+    local crates_repo crates_none crates_v1 crates_same crates_v2 crates_blob
 
     st_expect_fail() {
         local description=$1
@@ -549,6 +578,57 @@ run_self_test() {
     printf '* eol=crlf\n' > "$fixture_dir/stage/hostile-xdg/git/attributes"
     if ! ln -s "$fixture_dir/clean" "$fixture_dir/clean-link"; then
         fail "cannot create self-test directory symlink fixture"
+    fi
+    crates_repo="$fixture_dir/crates-repo"
+    if ! mkdir -p "$crates_repo/crates"; then
+        fail "cannot create crates-identity fixture tree"
+    fi
+    if ! git -C "$crates_repo" init -q \
+        || ! printf 'other v1\n' > "$crates_repo/other.txt" \
+        || ! git -C "$crates_repo" add other.txt \
+        || ! git -C "$crates_repo" -c user.name=selftest -c user.email=selftest@invalid \
+            -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm crates-none; then
+        fail "cannot create crates-identity fixture repository"
+    fi
+    if ! crates_none=$(git -C "$crates_repo" rev-parse HEAD); then
+        fail "cannot resolve the crates-free fixture commit"
+    fi
+    if ! printf 'crate v1\n' > "$crates_repo/crates/lib.rs" \
+        || ! git -C "$crates_repo" add crates/lib.rs \
+        || ! git -C "$crates_repo" -c user.name=selftest -c user.email=selftest@invalid \
+            -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm crates-v1; then
+        fail "cannot create the first crates fixture commit"
+    fi
+    if ! crates_v1=$(git -C "$crates_repo" rev-parse HEAD); then
+        fail "cannot resolve the first crates fixture commit"
+    fi
+    if ! printf 'other v2\n' > "$crates_repo/other.txt" \
+        || ! git -C "$crates_repo" add other.txt \
+        || ! git -C "$crates_repo" -c user.name=selftest -c user.email=selftest@invalid \
+            -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm crates-same; then
+        fail "cannot create the crates-identical fixture commit"
+    fi
+    if ! crates_same=$(git -C "$crates_repo" rev-parse HEAD); then
+        fail "cannot resolve the crates-identical fixture commit"
+    fi
+    if ! printf 'crate v2\n' > "$crates_repo/crates/lib.rs" \
+        || ! git -C "$crates_repo" add crates/lib.rs \
+        || ! git -C "$crates_repo" -c user.name=selftest -c user.email=selftest@invalid \
+            -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm crates-v2; then
+        fail "cannot create the crates-drift fixture commit"
+    fi
+    if ! crates_v2=$(git -C "$crates_repo" rev-parse HEAD); then
+        fail "cannot resolve the crates-drift fixture commit"
+    fi
+    if ! git -C "$crates_repo" rm -q -r crates \
+        || ! printf 'crates as a file\n' > "$crates_repo/crates" \
+        || ! git -C "$crates_repo" add crates \
+        || ! git -C "$crates_repo" -c user.name=selftest -c user.email=selftest@invalid \
+            -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm crates-blob; then
+        fail "cannot create the crates-blob fixture commit"
+    fi
+    if ! crates_blob=$(git -C "$crates_repo" rev-parse HEAD); then
+        fail "cannot resolve the crates-blob fixture commit"
     fi
     sha_a="1111111111111111111111111111111111111111"
     sha_b="2222222222222222222222222222222222222222"
@@ -866,6 +946,22 @@ run_self_test() {
     st_expect_pass "repository README pins must be internally consistent" \
         assert_readme_pins_consistent "$repo_root/docs/graph/README.md"
 
+    st_expect_pass "identical crates trees across revisions must pass" \
+        assert_crates_tree_identity "$crates_repo" "$crates_same" "$crates_v1"
+    st_expect_fail "drifted crates trees must fail" \
+        assert_crates_tree_identity "$crates_repo" "$crates_v2" "$crates_v1"
+    st_expect_fail "a checked-out revision without a crates tree must fail" \
+        assert_crates_tree_identity "$crates_repo" "$crates_none" "$crates_v1"
+    st_expect_fail "a pinned source without a crates tree must fail" \
+        assert_crates_tree_identity "$crates_repo" "$crates_v1" "$crates_none"
+    st_expect_fail "a non-tree crates object must fail" \
+        assert_crates_tree_identity "$crates_repo" "$crates_blob" "$crates_v2"
+    st_expect_fail "an unknown revision must fail crates identity" \
+        assert_crates_tree_identity "$crates_repo" "$crates_v1" \
+        "0123456789abcdef0123456789abcdef01234567"
+    st_expect_fail "crates identity outside a repository must fail" \
+        assert_crates_tree_identity "$fixture_dir/clean" HEAD HEAD
+
     if test "$(cd "$fixture_dir" && canonical_existing_directory clean)" \
         != "$(canonical_existing_directory "$fixture_dir/clean")"; then
         printf 'self-test FAIL (relative path): staging canonicalization must be CWD-independent\n' >&2
@@ -968,6 +1064,7 @@ if test "$source_object" != "$SOURCE_SHA"; then
     fail "source commit $SOURCE_SHA is unavailable"
 fi
 assert_readme_pins_consistent "$repo_root/docs/graph/README.md"
+assert_crates_tree_identity "$repo_root" HEAD "$SOURCE_SHA"
 
 extractor_head=$(git -C "$extractor_repo" rev-parse HEAD 2>/dev/null)
 if test "$extractor_head" != "$EXTRACTOR_SHA"; then
