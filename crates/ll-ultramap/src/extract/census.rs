@@ -87,6 +87,60 @@
 //! OTHER node in the same census file stale too; conservative, never a
 //! false `Fresh`; [`AnchorId`] identity is unaffected, since it never
 //! depends on `content_digest`).
+//!
+//! # As-built amendment (P1 pattern step: the `SnapshotSource` seam bridge)
+//!
+//! [`CensusExtractor::extract`] and [`CensusExtractor::extract_committed`]
+//! now share one pure core, [`extract_census_core`], that differs only in
+//! which [`crate::extract::snapshot_source::SnapshotSource`] it reads
+//! through: [`crate::extract::snapshot_source::WorkTreeSource`] (working
+//! tree, fd-relative, `O_NOFOLLOW`) for `extract`, or
+//! [`crate::extract::snapshot_source::HeadSource`] (the pinned `HEAD`
+//! commit, via `git cat-file`) for `extract_committed`. Both the byte
+//! inventory AND the byte content now flow exclusively through that one
+//! `source` parameter — `repo: &`[`RepoAt`] is used only for
+//! `repo.root()` (to compute the repo-relative coordinate the seam
+//! requires) and, inside [`extract_census_bytes`], `repo.open_read_capability()`
+//! for `cap.head()`/`cap.derivation_token()` (`as_of` stamping and
+//! [`Anchor`] construction authority) — that second capability is never
+//! used to read [`CensusExtractor::graph_json`]'s content, so it stays
+//! orthogonal to `source` and cannot reintroduce a worktree read into the
+//! committed path.
+//!
+//! **Two disclosed, behavior-preserving-for-production deltas — both
+//! fail-closed (they only ever turn a previously-accepted odd input into a
+//! refusal, never the reverse):**
+//!
+//! 1. *Live path, absolute-out-of-repo:* the LIVE path previously read
+//!    `graph_json` through a raw, repo-independent `fdio` walk
+//!    (absolute-or-cwd-relative, symlink-safe but otherwise unscoped) — it
+//!    could read a census file anywhere on the filesystem, in or out of the
+//!    discovered repository. Routing `extract` through
+//!    [`crate::extract::snapshot_source::WorkTreeSource`] means the live
+//!    path now requires the same repo-root-relative coordinate the
+//!    committed path already required, so a `graph_json` outside the repo
+//!    root is now refused (an [`UltramapError::Io`], the same shape
+//!    `extract_committed` already returned for the same input) rather than
+//!    silently read via an ambient filesystem path.
+//!
+//! 2. *Committed path, already-relative input:* the COMMITTED path's
+//!    pre-reroute branch accepted an already-repo-relative `graph_json`
+//!    verbatim as a `git` pathspec, with no repo-root verification. Now
+//!    `extract_committed` — like `extract` — resolves `graph_json` through
+//!    [`repo_relative_string`] against `repo.root()`, so a `graph_json`
+//!    that is not an absolute path *under* the repo root (e.g. a bare
+//!    relative `"docs/graph/graph.json"`) is now refused with the same
+//!    [`UltramapError::Io`] rather than used unverified. This is the
+//!    symmetric half: after the reroute BOTH entry points demand an
+//!    absolute, in-repo coordinate, so the two paths can never disagree on
+//!    which file they resolve.
+//!
+//! Every production caller (`ll-cli`'s `root.join(DEFAULT_CENSUS_GRAPH_JSON)`)
+//! always supplies an absolute, in-repo path, so both deltas are
+//! unobservable in production. Delta 1 changes exactly one non-hermeticity
+//! test's expectation; delta 2 is pinned by
+//! [`tests::a_relative_graph_json_is_refused_by_both_paths_after_the_reroute`]
+//! (see this module's own test suite).
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -100,8 +154,8 @@ use crate::anchor::{
 use crate::edge::{CensusEdge, Provenance};
 use crate::error::UltramapError;
 use crate::extract::private::Sealed;
-use crate::extract::{map_fdio_err, Extraction, SurfaceExtractor};
-use crate::fdio;
+use crate::extract::snapshot_source::{HeadSource, SnapshotSource, WorkTreeSource};
+use crate::extract::{Extraction, SurfaceExtractor};
 use crate::repo::RepoAt;
 
 /// The Graph surface (R41) extractor: `docs/graph/graph.json` → Inferred
@@ -127,25 +181,20 @@ impl CensusExtractor {
         CensusExtractor { graph_json }
     }
 
-    /// Extracts the census exclusively from its blob in the pinned commit.
-    /// A missing committed census is an honest empty surface.
+    /// Extracts the census exclusively from its blob in the pinned commit
+    /// (via [`crate::extract::snapshot_source::HeadSource`] — see this
+    /// module's own "as-built amendment" doc). A missing committed census
+    /// is an honest empty surface. Immune to any subsequent working-tree
+    /// edit, deletion, or untracked-file injection at
+    /// [`CensusExtractor::graph_json`]'s coordinate — the committed path
+    /// never opens that path on disk at all.
     ///
     /// # Errors
     ///
     /// Returns [`UltramapError`] for an unsafe/out-of-repository path, Git
     /// object read failure, over-budget blob, or malformed census document.
     pub fn extract_committed(&self, repo: &RepoAt) -> Result<Extraction, UltramapError> {
-        let relative = if self.graph_json.is_absolute() {
-            repo_relative_string(&self.graph_json, repo.root())
-        } else {
-            Some(self.graph_json.to_string_lossy().replace('\\', "/"))
-        }
-        .ok_or_else(|| UltramapError::Io {
-            path: self.graph_json.display().to_string(),
-            reason: "committed census input must be inside the pinned repository root".to_string(),
-        })?;
-        let bytes = repo.read_blob_at_head(&relative)?;
-        extract_census_bytes(repo, &self.graph_json, bytes)
+        extract_census_core(repo, &self.graph_json, &HeadSource::new(repo))
     }
 }
 
@@ -195,34 +244,52 @@ impl SurfaceExtractor for CensusExtractor {
     /// not match the census shape (a node missing `id`/`label`/
     /// `source_file`, or a value of the wrong type). Returns
     /// [`UltramapError::Io`] for any other read failure (including the
-    /// content exceeding [`crate::fdio::DEFAULT_MAX_READ_BYTES`]). A
-    /// genuinely *missing* census (no parent directory, or the file itself
-    /// absent) is **not** an error: it yields [`Extraction::empty`],
-    /// stamped with `cap`'s pinned `HEAD`.
+    /// content exceeding [`crate::fdio::DEFAULT_MAX_READ_BYTES`]). Returns
+    /// [`UltramapError::Io`] if [`CensusExtractor::graph_json`] does not
+    /// resolve to a coordinate inside `repo`'s root (see
+    /// [`extract_census_core`]'s own doc). A genuinely *missing* census (no
+    /// parent directory, or the file itself absent) is **not** an error: it
+    /// yields [`Extraction::empty`], stamped with `cap`'s pinned `HEAD`.
     fn extract(&self, repo: &RepoAt) -> Result<Extraction, UltramapError> {
         let cap = repo.open_read_capability()?;
-        let dir = fdio::parent_dir_or_cwd(&self.graph_json);
-        let Some(filename) = self.graph_json.file_name() else {
-            return Err(UltramapError::Io {
-                path: self.graph_json.display().to_string(),
-                reason: "the census path has no file name component".to_string(),
-            });
-        };
-
-        let dir_fd = match fdio::open_existing_dir_chain(&dir) {
-            Ok(fd) => fd,
-            Err(err) if err.is_not_found() => return Ok(Extraction::empty(cap.head().clone())),
-            Err(err) => return Err(map_fdio_err(err)),
-        };
-
-        let bytes = match fdio::read_file_no_follow(&dir_fd, filename, &self.graph_json, fdio::DEFAULT_MAX_READ_BYTES) {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => return Ok(Extraction::empty(cap.head().clone())),
-            Err(err) => return Err(map_fdio_err(err)),
-        };
-
-        extract_census_bytes(repo, &self.graph_json, Some(bytes))
+        extract_census_core(repo, &self.graph_json, &WorkTreeSource::new(&cap))
     }
+}
+
+/// Shared core for both [`CensusExtractor::extract`] (working tree, via
+/// [`crate::extract::snapshot_source::WorkTreeSource`]) and
+/// [`CensusExtractor::extract_committed`] (pinned `HEAD`, via
+/// [`crate::extract::snapshot_source::HeadSource`]): resolves `graph_json`
+/// to a repository-root-relative coordinate, reads its bytes exclusively
+/// through `source`, and funnels the result into [`extract_census_bytes`].
+/// `source` is the ONLY thing that differs between the two call paths —
+/// see this module's own "as-built amendment" doc and
+/// [`crate::extract::snapshot_source`]'s doc for why `WorkTreeSource` and
+/// `HeadSource` legitimately disagree on a dirty tree and agree on a
+/// clean one.
+///
+/// [`extract_census_bytes`] independently re-opens a
+/// [`crate::repo::ReadCapability`] of its own (for `cap.head()`/
+/// `cap.derivation_token()` — `as_of` stamping and [`Anchor`] construction
+/// authority). That second capability is used only for those two calls,
+/// **never** to read `graph_json`'s content, so it stays orthogonal to
+/// `source` — repurposing it to read bytes on the committed path would
+/// silently reintroduce a worktree read into what must stay a `HEAD`-only
+/// derivation.
+///
+/// # Errors
+///
+/// Returns [`UltramapError::Io`] if `graph_json` does not resolve to a
+/// coordinate inside `repo`'s root (a raw filesystem path escape, absolute
+/// or otherwise, is refused rather than silently read); otherwise
+/// propagates whatever `source.read` or [`extract_census_bytes`] returns.
+fn extract_census_core(repo: &RepoAt, graph_json: &Path, source: &dyn SnapshotSource) -> Result<Extraction, UltramapError> {
+    let relative = repo_relative_string(graph_json, repo.root()).ok_or_else(|| UltramapError::Io {
+        path: graph_json.display().to_string(),
+        reason: "census input must be inside the pinned repository root".to_string(),
+    })?;
+    let bytes = source.read(&relative)?;
+    extract_census_bytes(repo, graph_json, bytes)
 }
 
 /// Shared parser/deriver for live and committed census bytes.
@@ -376,7 +443,7 @@ mod tests {
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{parse_source_location, repo_relative_string, CensusExtractor, CensusFile, CensusNodeRaw};
+    use super::{extract_census_bytes, parse_source_location, repo_relative_string, CensusExtractor, CensusFile, CensusNodeRaw};
     use crate::anchor::{AnchorKind, Confidence, Locator, Span, Surface, VersionedSurface};
     use crate::edge::Provenance;
     use crate::error::UltramapError;
@@ -880,17 +947,33 @@ mod tests {
     }
 
     #[test]
-    fn extract_anchor_derivation_path_falls_back_to_absolute_display_when_outside_repo_root() {
+    fn extract_refuses_a_census_path_outside_the_repo_root_consistently_with_extract_committed() {
+        // As-built amendment (`SnapshotSource` seam bridge): `extract` now
+        // routes exclusively through `WorkTreeSource`, which -- like
+        // `HeadSource` on the committed path -- refuses any coordinate that
+        // does not resolve inside the discovered repository's root, rather
+        // than falling back to an ambient, repo-independent filesystem
+        // read. This closes the prior live/committed asymmetry (the old
+        // fdio-based live read could reach any absolute path on the
+        // filesystem, in or out of the repo, while the committed path
+        // already refused an out-of-repo path). Zero production callers
+        // are affected: `ll-cli` always supplies an absolute, in-repo path.
         let (_repo, handle) = seeded_repo("derivation-path-outside-root");
         let outside = ScratchRepo::new("derivation-path-outside-root-graph");
         let path = outside.write_file(
             "graph.json",
             r#"{"nodes":[{"id":1,"label":"a","source_file":"a.rs","source_location":"L1"}],"links":[]}"#,
         );
-        let extraction = CensusExtractor::new(path.clone())
+        let err = CensusExtractor::new(path.clone())
             .extract(&handle)
-            .expect("extract succeeds even when the census lives outside the discovered repo's root");
-        assert_eq!(extraction.anchors()[0].derivation_path(), path.display().to_string());
+            .expect_err("a census path outside the discovered repo's root must now be refused, matching extract_committed");
+        match err {
+            UltramapError::Io { path: err_path, reason } => {
+                assert_eq!(err_path, path.display().to_string());
+                assert!(reason.contains("pinned repository root"), "unexpected reason: {reason}");
+            }
+            other => panic!("expected Io, got {other:?}"),
+        }
     }
 
     // ======================================================================
@@ -1395,6 +1478,227 @@ mod tests {
         let dyn_extractor: &dyn SurfaceExtractor = &extractor;
         let extraction = dyn_extractor.extract(&handle).expect("extract via trait object");
         assert_eq!(extraction.anchors().len(), 1);
+    }
+
+    // ======================================================================
+    // extract_committed(): committed-snapshot hermeticity — the seam-bridge
+    // pattern step's whole point (INV-1..INV-6). Every test in this section
+    // proves `extract_committed` derives inventory + bytes EXCLUSIVELY from
+    // the pinned commit, immune to any subsequent working-tree edit,
+    // deletion, or untracked-file injection at the same coordinate.
+    // ======================================================================
+
+    #[test]
+    fn extract_committed_reads_committed_bytes_not_worktree_after_edit() {
+        // INV-1: for a fixed RepoAt handle, extract_committed() must return
+        // a byte-identical Extraction regardless of any subsequent worktree
+        // edit to the census path.
+        let (repo, _handle) = seeded_repo("committed-reads-committed-not-worktree");
+        let json_v1 = r#"{"nodes":[{"id":1,"label":"v1","source_file":"a.rs","source_location":"L1"}],"links":[]}"#;
+        let path = repo.write_file("docs/graph/graph.json", json_v1);
+        repo.commit("add graph v1");
+        let handle = RepoAt::discover(repo.path()).expect("re-discover at v1 head");
+
+        // Overwrite the WORKTREE copy with v2 -- never committed.
+        let json_v2 = r#"{"nodes":[{"id":1,"label":"v2","source_file":"a.rs","source_location":"L1"}],"links":[]}"#;
+        std::fs::write(&path, json_v2).expect("dirty the worktree, never committed");
+
+        let extraction = CensusExtractor::new(path).extract_committed(&handle).expect("extract_committed succeeds");
+        assert_eq!(extraction.anchors().len(), 1);
+        assert_eq!(
+            extraction.anchors()[0].locator().normalized_name,
+            "v1",
+            "extract_committed must read the COMMITTED v1 label, never the dirty worktree v2"
+        );
+        let expected_digest = crate::anchor::content_digest_of_region(json_v1.as_bytes(), None);
+        assert_eq!(
+            *extraction.anchors()[0].content_digest(),
+            expected_digest,
+            "content_digest must be derived from the committed v1 bytes, never the worktree v2 bytes"
+        );
+    }
+
+    #[test]
+    fn extract_committed_ignores_untracked_census_injection() {
+        // INV-2: an untracked graph.json (never committed) contributes ZERO
+        // anchors to the committed extraction.
+        let (repo, handle) = seeded_repo("committed-ignores-untracked-injection");
+        let path = repo.write_file(
+            "docs/graph/graph.json",
+            r#"{"nodes":[{"id":1,"label":"injected","source_file":"a.rs","source_location":"L1"}],"links":[]}"#,
+        );
+        // Deliberately never committed -- `handle` was discovered before
+        // this file existed at all.
+        let extraction = CensusExtractor::new(path).extract_committed(&handle).expect("extract_committed succeeds");
+        assert!(
+            extraction.is_empty(),
+            "an untracked census injection must contribute zero anchors to the committed extraction"
+        );
+    }
+
+    #[test]
+    fn extract_committed_still_sees_census_after_worktree_deletion() {
+        // INV-3: a graph.json committed at HEAD but deleted from the
+        // worktree must still yield its committed anchors.
+        let (repo, _handle) = seeded_repo("committed-survives-worktree-deletion");
+        let json = r#"{"nodes":[{"id":1,"label":"a","source_file":"a.rs","source_location":"L1"}],"links":[]}"#;
+        let path = repo.write_file("docs/graph/graph.json", json);
+        repo.commit("add graph");
+        let handle = RepoAt::discover(repo.path()).expect("re-discover");
+
+        std::fs::remove_file(&path).expect("delete the worktree copy");
+
+        let extraction = CensusExtractor::new(path).extract_committed(&handle).expect("extract_committed must still succeed after the worktree file is deleted");
+        assert_eq!(extraction.anchors().len(), 1);
+    }
+
+    #[test]
+    fn extract_committed_never_touches_the_worktree_path() {
+        // INV-3 (stronger, poison variant): even when the worktree path is
+        // replaced with a SYMLINK that WorkTreeSource/fdio would hard-refuse,
+        // extract_committed must still succeed with the committed anchors --
+        // proof the committed path never opens the worktree path at all.
+        let (repo, _handle) = seeded_repo("committed-never-touches-worktree-poison");
+        let json = r#"{"nodes":[{"id":1,"label":"a","source_file":"a.rs","source_location":"L1"}],"links":[]}"#;
+        let path = repo.write_file("docs/graph/graph.json", json);
+        repo.commit("add graph");
+        let handle = RepoAt::discover(repo.path()).expect("re-discover");
+
+        std::fs::remove_file(&path).expect("remove the worktree copy");
+        let outside = ScratchRepo::new("committed-never-touches-worktree-poison-decoy");
+        let decoy = outside.write_file("decoy.json", r#"{"nodes":[{"id":99,"label":"decoy-must-never-appear","source_file":"decoy.rs"}],"links":[]}"#);
+        symlink(&decoy, &path).expect("poison the worktree path with a symlink WorkTreeSource would refuse");
+
+        let extraction = CensusExtractor::new(path)
+            .extract_committed(&handle)
+            .expect("extract_committed must succeed even though the worktree path is now a refused symlink -- it never opens it");
+        assert_eq!(extraction.anchors().len(), 1);
+        assert_eq!(extraction.anchors()[0].locator().normalized_name, "a", "must be the committed node, never the symlinked decoy's");
+    }
+
+    #[test]
+    fn extract_committed_via_head_source_equals_pre_reroute_golden() {
+        // INV-4: core(HeadSource) must equal a value obtained by reading
+        // the committed blob DIRECTLY through RepoAt (bypassing the
+        // SnapshotSource seam entirely), never trusting the extractor
+        // circularly.
+        let (repo, _handle) = seeded_repo("committed-golden-equals-direct-blob-read");
+        let json = r#"{"nodes":[{"id":1,"label":"golden","source_file":"a.rs","source_location":"L7"}],"links":[{"source":1,"target":1,"relation":"calls","weight":0.5}]}"#;
+        let path = repo.write_file("docs/graph/graph.json", json);
+        repo.commit("add graph");
+        let handle = RepoAt::discover(repo.path()).expect("re-discover");
+
+        let via_extractor = CensusExtractor::new(path.clone()).extract_committed(&handle).expect("extract_committed succeeds");
+
+        let direct_bytes = handle.read_blob_at_head("docs/graph/graph.json").expect("direct blob read").expect("blob present at head");
+        let expected = extract_census_bytes(&handle, &path, Some(direct_bytes)).expect("independent recompute succeeds");
+
+        assert_eq!(via_extractor, expected, "core(HeadSource) must be byte-identical to a direct RepoAt::read_blob_at_head recompute");
+    }
+
+    #[test]
+    fn census_extract_and_extract_committed_agree_on_a_clean_committed_tree() {
+        // INV-5 (part 1): on a fully-committed clean tree, live and
+        // committed extraction must agree.
+        let (repo, _handle) = seeded_repo("clean-tree-live-committed-agree");
+        let json = r#"{"nodes":[{"id":1,"label":"a","source_file":"a.rs","source_location":"L1"}],"links":[]}"#;
+        let path = repo.write_file("docs/graph/graph.json", json);
+        repo.commit("add graph");
+        let handle = RepoAt::discover(repo.path()).expect("re-discover");
+
+        let extractor = CensusExtractor::new(path);
+        let live = extractor.extract(&handle).expect("live extract succeeds");
+        let committed = extractor.extract_committed(&handle).expect("committed extract succeeds");
+        assert_eq!(live, committed, "on a clean, fully-committed tree the live and committed census paths must agree");
+    }
+
+    #[test]
+    fn census_sources_diverge_after_a_local_edit() {
+        // INV-5 (part 2): after a local, uncommitted edit, live and
+        // committed extraction must diverge -- the seam's whole point.
+        let (repo, _handle) = seeded_repo("dirty-tree-live-committed-diverge");
+        let json_v1 = r#"{"nodes":[{"id":1,"label":"v1","source_file":"a.rs","source_location":"L1"}],"links":[]}"#;
+        let path = repo.write_file("docs/graph/graph.json", json_v1);
+        repo.commit("add graph v1");
+        let handle = RepoAt::discover(repo.path()).expect("re-discover");
+
+        let json_v2 = r#"{"nodes":[{"id":1,"label":"v2","source_file":"a.rs","source_location":"L1"}],"links":[]}"#;
+        std::fs::write(&path, json_v2).expect("dirty the worktree, never committed");
+
+        let extractor = CensusExtractor::new(path);
+        let live = extractor.extract(&handle).expect("live extract succeeds");
+        let committed = extractor.extract_committed(&handle).expect("committed extract succeeds");
+        assert_ne!(live, committed, "a local edit must make the live and committed census extractions disagree -- this is the seam's whole point, not a defect");
+        assert_eq!(live.anchors()[0].locator().normalized_name, "v2");
+        assert_eq!(committed.anchors()[0].locator().normalized_name, "v1");
+    }
+
+    #[test]
+    fn extract_committed_refuses_outside_repo_census_path() {
+        // INV-6: extract_committed refuses an outside-repo census path.
+        let (_repo, handle) = seeded_repo("committed-refuses-outside-repo");
+        let outside = ScratchRepo::new("committed-refuses-outside-repo-graph");
+        let path = outside.write_file(
+            "graph.json",
+            r#"{"nodes":[{"id":1,"label":"a","source_file":"a.rs","source_location":"L1"}],"links":[]}"#,
+        );
+        let err = CensusExtractor::new(path).extract_committed(&handle).expect_err("an outside-repo committed census path must be refused");
+        match err {
+            UltramapError::Io { reason, .. } => assert!(reason.contains("pinned repository root"), "unexpected reason: {reason}"),
+            other => panic!("expected Io, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_relative_graph_json_is_refused_by_both_paths_after_the_reroute() {
+        // Disclosed delta 2 (see this module's own "as-built amendment" doc):
+        // a relative `graph_json` — not an absolute path UNDER the repo root —
+        // is now refused by BOTH extract and extract_committed with the same
+        // Io("pinned repository root") error. Pre-reroute, the committed branch
+        // accepted an already-relative pathspec verbatim; the reroute makes both
+        // entry points demand an absolute in-repo coordinate, so they can never
+        // resolve different files. Unobservable in production (ll-cli always
+        // supplies root.join(..), an absolute in-repo path); pinned here so the
+        // fail-closed delta is a tested invariant, not an accident.
+        let (_repo, handle) = seeded_repo("relative-graph-json-refused-both-paths");
+        let relative = std::path::PathBuf::from("docs/graph/graph.json");
+
+        let live = CensusExtractor::new(relative.clone())
+            .extract(&handle)
+            .expect_err("a relative graph_json must be refused by the live path");
+        match live {
+            UltramapError::Io { reason, .. } => assert!(reason.contains("pinned repository root"), "unexpected live reason: {reason}"),
+            other => panic!("expected Io from extract, got {other:?}"),
+        }
+
+        let committed = CensusExtractor::new(relative)
+            .extract_committed(&handle)
+            .expect_err("a relative graph_json must be refused by the committed path");
+        match committed {
+            UltramapError::Io { reason, .. } => assert!(reason.contains("pinned repository root"), "unexpected committed reason: {reason}"),
+            other => panic!("expected Io from extract_committed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extract_committed_missing_committed_file_yields_an_empty_extraction_not_an_error() {
+        let (repo, handle) = seeded_repo("committed-missing-file-empty");
+        std::fs::create_dir_all(repo.path().join("docs/graph")).expect("seed the parent dir only, no file, no commit");
+        let path = repo.path().join("docs/graph/graph.json");
+        let extraction = CensusExtractor::new(path).extract_committed(&handle).expect("a missing committed census must not error");
+        assert!(extraction.is_empty());
+    }
+
+    #[test]
+    fn census_extract_missing_in_repo_file_is_empty() {
+        // Pins the missing-file mapping through the new WorkTreeSource
+        // front-end: source.read Ok(None) => extract_census_bytes empty
+        // branch, exactly as the pre-reroute fdio-based read behaved for
+        // every in-repo path.
+        let (repo, handle) = seeded_repo("worktree-source-missing-in-repo-file-empty");
+        let path = repo.path().join("docs/graph/graph.json");
+        let extraction = CensusExtractor::new(path).extract(&handle).expect("a missing in-repo census must not error");
+        assert!(extraction.is_empty());
     }
 
     // ======================================================================
