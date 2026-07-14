@@ -2147,17 +2147,26 @@ fn parse_workspace_member_specs(manifest_text: &str, manifest_path: &Path) -> Re
         path: manifest_path.display().to_string(),
         reason: err.to_string(),
     })?;
-    let members = match (manifest.workspace, manifest.package) {
+    let (members, declared_member_count) = match (manifest.workspace, manifest.package) {
         // Cargo includes a non-virtual workspace root package as a member
         // even when `.` is not repeated in `[workspace].members`. Omitting it
-        // would silently shrink both live and committed Code extraction.
+        // would silently shrink both live and committed Code extraction. Keep
+        // the explicit count BEFORE adding that one implicit bookkeeping entry:
+        // an attacker-authored explicit `"."` is still a declared member and
+        // must consume the count budget like every other entry.
         (Some(workspace), Some(_)) => {
             let mut members = workspace.members;
+            let declared_member_count = members.len();
             members.push(".".to_string());
-            members
+            (members, declared_member_count)
         }
-        (Some(workspace), None) => workspace.members,
-        (None, Some(_)) => vec![".".to_string()],
+        (Some(workspace), None) => {
+            let declared_member_count = workspace.members.len();
+            (workspace.members, declared_member_count)
+        }
+        // The implicit single-package workspace contributes no entry to the
+        // authored `[workspace].members` list, so its declared count is zero.
+        (None, Some(_)) => (vec![".".to_string()], 0),
         (None, None) => {
             return Err(UltramapError::Parse {
                 surface: "workspace-manifest".to_string(),
@@ -2171,13 +2180,10 @@ fn parse_workspace_member_specs(manifest_text: &str, manifest_path: &Path) -> Re
     // member count only; it is NOT the DoS ceiling on its own (the true cost is
     // members x tracked-paths — see the `MAX_MEMBER_MATCH_OPS` work budget in
     // `read_committed_member_rs_blobs`, the hard bound that closes A4-confirm
-    // F2b). Counted over the DECLARED members, EXCLUDING the implicit `.` a
-    // hybrid `[workspace]`+`[package]` root pushes below: a manifest declaring
-    // exactly `MAX_WORKSPACE_MEMBERS` real members must not be tipped over the
-    // cap by that bookkeeping entry — and a member list containing `.` cannot
-    // drive the quadratic anyway, since `.` matches every path on the first
-    // probe (the `.any` short-circuits).
-    let declared_member_count = members.iter().filter(|member| member.as_str() != ".").count();
+    // F2b). The count was captured from the authored list before the one
+    // implicit `.` for a hybrid `[workspace]`+`[package]` root was appended:
+    // exactly `MAX_WORKSPACE_MEMBERS` authored entries remain valid, while
+    // duplicate explicit `"."` entries cannot bypass this cardinality guard.
     if declared_member_count > MAX_WORKSPACE_MEMBERS {
         return Err(UltramapError::Parse {
             surface: "workspace-manifest".to_string(),
@@ -3494,17 +3500,37 @@ pub fn build_payload(name: &str) -> String {
     #[test]
     fn parse_workspace_member_specs_counts_the_cap_over_declared_members_not_the_implicit_dot() {
         // A4-confirm regression (gpt-lens4 LOW): a hybrid `[workspace]`+`[package]`
-        // root pushes an implicit `.` member. A manifest declaring EXACTLY
-        // MAX_WORKSPACE_MEMBERS real members must not be tipped over the cap by
-        // that bookkeeping entry. (A member list containing `.` cannot drive the
-        // quadratic anyway — `.` matches every path on the first probe.)
+        // root pushes one implicit `.` member. A manifest declaring EXACTLY
+        // MAX_WORKSPACE_MEMBERS authored members must not be tipped over the cap
+        // by that implementation-generated bookkeeping entry.
         let mut manifest = workspace_manifest_with_member_count(MAX_WORKSPACE_MEMBERS);
         manifest.push_str("[package]\nname = \"root\"\nversion = \"0.0.0\"\n");
         let specs = parse_workspace_member_specs(&manifest, Path::new("Cargo.toml"))
             .expect("a hybrid manifest with exactly the cap in explicit members must still be admitted");
-        // MAX real members plus the implicit `.` the hybrid root contributes.
+        // MAX authored members plus the implicit `.` the hybrid root contributes.
         assert_eq!(specs.len(), MAX_WORKSPACE_MEMBERS + 1);
         assert!(specs.iter().any(|member| member == "."), "the hybrid root's implicit `.` must be present");
+    }
+
+    #[test]
+    fn parse_workspace_member_specs_counts_explicit_dot_entries_as_declared_members() {
+        // A4C-forgery MEDIUM: filtering by value (`member != "."`) excluded
+        // attacker-authored explicit dot entries as well as the single implicit
+        // hybrid-root dot. A 16 MiB manifest could therefore inflate the parsed
+        // Vec far beyond the 4096-entry cardinality guard. Record the authored
+        // length before appending the implicit dot so explicit duplicates fail.
+        let over = MAX_WORKSPACE_MEMBERS + 1;
+        let explicit_dots = std::iter::repeat_n("\".\"", over).collect::<Vec<_>>().join(", ");
+        let manifest = format!("[workspace]\nmembers = [{explicit_dots}]\n[package]\nname = \"root\"\nversion = \"0.0.0\"\n");
+        let err = parse_workspace_member_specs(&manifest, Path::new("Cargo.toml"))
+            .expect_err("explicit dot entries are authored members and must consume the cardinality budget");
+        match err {
+            UltramapError::Parse { reason, .. } => assert!(
+                reason.contains("member-count DoS guard") || reason.contains(&over.to_string()),
+                "expected the explicit-dot member-count refusal, got {reason:?}"
+            ),
+            other => panic!("expected a Parse refusal, got {other:?}"),
+        }
     }
 
     // A4-confirm F2b — the member-vs-path MATCH WORK is hard-bounded.

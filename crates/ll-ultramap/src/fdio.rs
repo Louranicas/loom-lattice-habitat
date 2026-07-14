@@ -122,30 +122,18 @@
 //! outcome this crate's derive-never-store discipline forbids elsewhere (a
 //! smaller result must never look like a clean one).
 //!
-//! [`read_dir_names`] itself is left completely unchanged --
-//! [`crate::repo::ReadCapability::read_dir`] (`repo.rs`, a separate
-//! fiber's frozen, out-of-lease surface for this hardening pass) still
-//! calls it internally and cannot be edited here to grow a `max_entries`
-//! parameter of its own. Every ll-ultramap directory enumeration over an
-//! attacker-influenced path instead reaches [`read_dir_names_capped`]
-//! DIRECTLY as its real security gate, in one of two shapes depending on
-//! the caller: `crate::extract::code`'s and `crate::extract::runbook`'s own
-//! fd-threaded listings use [`read_dir_names_capped`] as their ONLY listing
-//! (the A4 F1 fix folded `runbook`'s two live-branch listings onto the capped
-//! primitive; previously they were the ONE attacker-influenced ll-ultramap
-//! enumeration that still reached the uncapped [`read_dir_names`]) (a full bypass of
-//! `ReadCapability::read_dir`, mirroring that module's own pre-existing
-//! fd-relative-only design — see that module's own top-of-file doc);
-//! `crate::extract::receipt` instead runs [`read_dir_names_capped`] as a
-//! bounded PRE-CHECK ahead of an unchanged `ReadCapability::read_dir` call
-//! (a hostile, huge directory is refused at the pre-check, before
-//! `read_dir` is ever reached; a legitimate, bounded one falls through to
-//! `read_dir` for the actual listing, preserving that module's own
-//! invariant that every datum it admits is read through the ONE sealed
-//! `ReadCapability` surface — see that module's own "H5b-cardinality
-//! hardening" doc section for the full rationale). `fdio.rs` exposes no
-//! write path either way, so calling it directly carries no capability
-//! risk `ReadCapability` itself does not already carry.
+//! [`read_dir_names`] itself is left completely unchanged but has no
+//! production caller. [`crate::repo::ReadCapability::read_dir`] now takes an
+//! explicit `max_entries` and calls [`read_dir_names_capped`] directly, so the
+//! one listing a caller consumes is also the listing that enforces the cap —
+//! no discarded pre-check and no second unbounded read. Extractors reach the
+//! same bounded primitive in two shapes: `crate::extract::code`'s and
+//! `crate::extract::runbook`'s fd-threaded walkers call it directly (the A4 F1
+//! fix folded `runbook`'s last two live listings onto it), while capability-
+//! based extractors call [`crate::repo::ReadCapability::read_dir`] with their
+//! surface-specific ceiling. `fdio.rs` exposes no write path either way, so
+//! direct use carries no capability risk the sealed read capability does not
+//! already carry.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
