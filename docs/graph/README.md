@@ -13,12 +13,12 @@ The revisions have distinct roles and must not be conflated:
 |---|---|---|
 | Scanned `crates/` source | `Louranicas/loom-lattice-habitat` | `17570d5c3c1f6f867cdd3e81e3a17143565067cc` |
 | Extractor and redaction policy | `Louranicas/habitat-graph` | `4479bbd0a26812953d33101ba24587e464bbf104` |
-| Reproduction harness + generated artifacts | `Louranicas/loom-lattice-habitat` | `2051bbb0ba093059702b93a0b0234ede9c8ab2cd` |
+| Reproduction harness + generated artifacts | `Louranicas/loom-lattice-habitat` | `22521d38978df96c36ba03bfd076d337a909e70e` |
 | Machine receipt | this directory | `reproduction-receipt.json` |
 
 The reproduction revision is later than the source revision, but its `crates/` tree is byte-identical
 to source `17570d5…`. The harness verifies that fact with `git diff --quiet 17570d5… -- crates`
-before extracting.
+and rejects untracked files under `crates/` before extracting.
 
 ## Canonical reproduction
 
@@ -26,20 +26,26 @@ Start from clean clones or clean worktrees at the pinned revisions:
 
 ```bash
 git -C /path/to/loom-lattice-habitat checkout \
-  2051bbb0ba093059702b93a0b0234ede9c8ab2cd
+  22521d38978df96c36ba03bfd076d337a909e70e
 git -C /path/to/habitat-graph checkout \
   4479bbd0a26812953d33101ba24587e464bbf104
 
 cd /path/to/loom-lattice-habitat
 ./scripts/reproduce-habitat-graph.sh \
   --extractor-repo /path/to/habitat-graph \
-  --staging /path/to/a/new-or-empty-staging-directory
+  --staging /path/to/a/new-or-empty-staging-directory \
+  --verify-against docs/graph/reproduction-receipt.json
 ```
 
 The script does not overwrite this directory. It writes fresh outputs under
 `<staging>/full/docs`, an exact generated vault under `<staging>/full/vault`, an independent update
-under `<staging>/update`, and a machine-readable `<staging>/receipt.json`. Installation into a
-tracked branch is a separate reviewed operation.
+under `<staging>/update`, and a machine-readable `<staging>/receipt.json`. `--verify-against`
+compares the fresh receipt against the committed receipt as canonicalized JSON and fails closed on
+any drift; the comparison is read-only and rejects missing, non-regular-file, symlink, or invalid
+JSON receipt inputs. Omit `--verify-against` when intentionally regenerating the artifacts.
+`scripts/reproduce-habitat-graph.sh --self-test` runs bounded regressions of the harness's
+fail-closed guards without building or extracting anything. Installation into a tracked branch is
+a separate reviewed operation.
 
 ## Canonical receipt
 
