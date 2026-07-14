@@ -5,7 +5,7 @@
 # explicitly so a valid no-match from rg cannot terminate the run or be mistaken for success.
 
 SOURCE_SHA="17570d5c3c1f6f867cdd3e81e3a17143565067cc"
-EXTRACTOR_SHA="24ea7dabc5253af02d5d736f1a4867bcdcddf2ef"
+EXTRACTOR_SHA="4479bbd0a26812953d33101ba24587e464bbf104"
 EXPECTED_NODES=10636
 EXPECTED_EDGES=11606
 EXPECTED_COMMUNITIES=9484

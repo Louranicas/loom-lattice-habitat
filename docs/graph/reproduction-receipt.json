@@ -1,7 +1,7 @@
 {
   "schema": "loom-lattice.graph-reproduction.v1",
   "source_sha": "17570d5c3c1f6f867cdd3e81e3a17143565067cc",
-  "extractor_sha": "24ea7dabc5253af02d5d736f1a4867bcdcddf2ef",
+  "extractor_sha": "4479bbd0a26812953d33101ba24587e464bbf104",
   "counts": {
     "nodes": 10636,
     "edges": 11606,
