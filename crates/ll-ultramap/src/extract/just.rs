@@ -170,6 +170,92 @@
 //! `just --dump` output of the named justfile, not merely a plausible
 //! hand-crafted document naming real recipes) is the P-Live token
 //! substrate's job (r24), not this extractor's.
+//!
+//! # As-built amendment (P1 pattern step: the `SnapshotSource` seam bridge)
+//!
+//! [`JustExtractor::extract`] and [`JustExtractor::extract_committed`] now
+//! share one pure core, [`extract_dump_core`], that differs only in which
+//! [`crate::extract::snapshot_source::SnapshotSource`] it reads the dump
+//! ARTIFACT's raw bytes through: [`crate::extract::snapshot_source::WorkTreeSource`]
+//! (working tree, fd-relative, `O_NOFOLLOW`) for `extract`, or
+//! [`crate::extract::snapshot_source::HeadSource`] (the pinned `HEAD`
+//! commit, via `git cat-file`) for `extract_committed` — mirroring
+//! `census.rs`'s own `extract_census_core` bridge exactly. `repo: &`[`RepoAt`]
+//! is used only for `repo.root()` (to compute the repo-relative coordinate
+//! the seam requires) and, inside [`extract_dump`], `repo.open_read_capability()`
+//! for `cap.head()`/`cap.derivation_token()` (`as_of` stamping and
+//! [`crate::anchor::Anchor`] construction authority).
+//!
+//! **The generation-token machinery (RULING R-P0-2 r7/RB-4, above) is
+//! UNCHANGED and deliberately NOT routed through `source`.**
+//! [`generation_token_for`] still reads the committed justfile blob via
+//! [`crate::repo::RepoAt::read_blob_at_head`] directly, regardless of which
+//! `source` supplied the dump artifact's own bytes — this is an ORTHOGONAL
+//! `HEAD` read the token mechanism needs by definition (it binds whichever
+//! dump bytes were actually just read to the COMMITTED justfile, never to
+//! whatever snapshot the dump artifact's OWN bytes happened to come from),
+//! and repurposing it to flow through `source` would collapse `extract`'s
+//! token into a same-snapshot comparison against itself on a dirty tree,
+//! silently defeating the Q3 staleness detection this whole mechanism
+//! exists for
+//! (`tests/freshness_seed.rs::rb_quartet_q3_stale_dump_beside_edited_committed_justfile_changes_the_generation_token`).
+//!
+//! **Two disclosed, behavior-preserving-for-production deltas — both
+//! fail-closed (they only ever turn a previously-accepted odd input into a
+//! refusal, never the reverse), exactly mirroring `census.rs`'s own two
+//! deltas of the same shape:**
+//!
+//! 1. *Live path, unscoped-to-repo:* the LIVE path previously read
+//!    [`JustExtractor`]'s dump artifact through a raw, repo-independent
+//!    `fdio` walk (the now-removed `read_dump_bytes`) — an absolute path
+//!    was read verbatim, and a *relative* path was resolved against the
+//!    current process's working directory; neither was ever checked
+//!    against the discovered repository's root at all. Routing `extract`
+//!    through [`crate::extract::snapshot_source::WorkTreeSource`] means the
+//!    live path now requires the same repo-root-relative coordinate the
+//!    committed path already required for an absolute input, so a dump
+//!    artifact outside the repo root — or named only by a bare relative
+//!    path — is now refused ([`UltramapError::Io`]) rather than silently
+//!    read via an ambient filesystem or cwd-relative path.
+//! 2. *Committed path, already-relative input:* the COMMITTED path's
+//!    pre-reroute helper (the now-removed `committed_relative_path`)
+//!    accepted an already-repo-relative dump path verbatim as a `git`
+//!    pathspec, with no lexical repo-root verification at all (unlike its
+//!    own absolute-input branch). Now `extract_committed` — like `extract`
+//!    — resolves the dump path through [`repo_relative_string`] against
+//!    `repo.root()`, so a dump path that is not an absolute path *under*
+//!    the repo root is now refused with the same [`UltramapError::Io`]
+//!    rather than used unverified. This is the symmetric half: after the
+//!    reroute BOTH entry points demand an absolute, in-repo coordinate, so
+//!    the two paths can never disagree on which file they resolve.
+//!
+//! Every production caller (`ll-cli`'s `root.join(DEFAULT_JUST_DUMP_PATH)`)
+//! always supplies an absolute, in-repo path, so both deltas are
+//! unobservable in production.
+//!
+//! **A third, TEST-ONLY consequence, unique to this fiber** (`census.rs`'s
+//! own fixtures were already written directly inside their own scratch
+//! repos): this module's own test suite previously exercised
+//! [`JustExtractor::extract`] against real fixture files living in this
+//! crate's `tests/fixtures/f9/` directory, deliberately paired with
+//! disposable, UNRELATED scratch repositories used only for `RepoAt`/
+//! `as_of` bookkeeping. A `WorkTreeSource`/`HeadSource` can never resolve a
+//! path outside the repository root it is pinned to (an fd-relative
+//! capability structurally cannot open outside its own root file
+//! descriptor; [`crate::repo::RepoAt::read_blob_at_head`] structurally
+//! cannot name a blob outside its own tree), so every such test now routes
+//! its dump path through the test module's own `seeded_dump_path` helper —
+//! which copies a byte-identical copy of the fixture INTO the scratch
+//! repo's own root the first time it is asked for a path that does not
+//! already resolve there — rather than pointing at the external fixtures
+//! directory directly. This changes only the FILESYSTEM COORDINATE a
+//! test's dump artifact lives at during that test; every content-derived
+//! assertion (recipe counts, safety classes, digests, spans...) is
+//! unchanged, since the fixture's own bytes are copied verbatim. The
+//! `no-source-dump.json`/`vendored-dump.json` tests, which already exercise
+//! the real `workspace_root()` repository (a repository this crate's own
+//! `tests/fixtures/f9/` directory is legitimately nested inside), needed no
+//! such change.
 
 use std::path::{Path, PathBuf};
 
@@ -182,8 +268,8 @@ use crate::anchor::{
 use crate::edge::Provenance;
 use crate::error::UltramapError;
 use crate::extract::census::repo_relative_string;
-use crate::extract::map_fdio_err;
 use crate::extract::private::Sealed;
+use crate::extract::snapshot_source::{HeadSource, SnapshotSource, WorkTreeSource};
 use crate::fdio;
 use crate::repo::RepoAt;
 
@@ -214,17 +300,18 @@ impl JustExtractor {
     }
 
     /// Extracts the Just surface exclusively from the dump blob in the
-    /// pinned commit. Missing committed input is an honest empty surface;
-    /// mutable or untracked working-tree bytes are never consulted.
+    /// pinned commit (via [`crate::extract::snapshot_source::HeadSource`] —
+    /// see this module's own "as-built amendment (P1 pattern step..." doc).
+    /// Missing committed input is an honest empty surface; mutable or
+    /// untracked working-tree bytes are never consulted.
     ///
     /// # Errors
     ///
-    /// Returns [`UltramapError`] for an unsafe path, failed object-store
+    /// Returns [`UltramapError`] for a dump path that does not resolve to a
+    /// coordinate inside the pinned repository root, a failed object-store
     /// read, malformed UTF-8/JSON, or classifier refusal.
     pub fn extract_committed(&self, repo: &RepoAt) -> Result<Extraction, UltramapError> {
-        let relative = committed_relative_path(&self.dump_path, repo.root())?;
-        let raw = repo.read_blob_at_head(&relative)?;
-        extract_dump(repo, &self.dump_path, raw)
+        extract_dump_core(repo, &self.dump_path, &HeadSource::new(repo))
     }
 }
 
@@ -235,21 +322,64 @@ impl SurfaceExtractor for JustExtractor {
         Surface::Versioned(VersionedSurface::Just)
     }
 
-    /// Reads and classifies every recipe in this extractor's dump artifact.
+    /// Reads and classifies every recipe in this extractor's dump artifact,
+    /// exclusively through [`crate::extract::snapshot_source::WorkTreeSource`]
+    /// (see this module's own "as-built amendment (P1 pattern step..." doc).
     ///
     /// # Errors
     ///
-    /// Returns [`UltramapError::UnsafeTarget`] if the dump path (or any
-    /// ancestor directory) is a symlink, [`UltramapError::Io`] for any other
-    /// genuine read failure (including the content exceeding
-    /// [`crate::fdio::DEFAULT_MAX_READ_BYTES`]), or [`UltramapError::Parse`]
-    /// if the dump exists but is not valid UTF-8 or not a well-formed `just
-    /// --dump` document. A genuinely *missing* dump artifact (no parent
-    /// directory, or no leaf file) yields `Ok` with an empty [`Extraction`],
-    /// never an error.
+    /// Returns [`UltramapError::Io`] if this extractor's dump path does not
+    /// resolve to a coordinate inside the discovered repository's root (see
+    /// [`extract_dump_core`]'s own doc), [`UltramapError::UnsafeTarget`] if
+    /// the dump path (or any ancestor directory) is a symlink,
+    /// [`UltramapError::Io`] for any other genuine read failure (including
+    /// the content exceeding [`crate::fdio::DEFAULT_MAX_READ_BYTES`]), or
+    /// [`UltramapError::Parse`] if the dump exists but is not valid UTF-8 or
+    /// not a well-formed `just --dump` document. A genuinely *missing* dump
+    /// artifact (no parent directory, or no leaf file) yields `Ok` with an
+    /// empty [`Extraction`], never an error.
     fn extract(&self, repo: &RepoAt) -> Result<Extraction, UltramapError> {
-        extract_dump(repo, &self.dump_path, read_dump_bytes(&self.dump_path)?)
+        let cap = repo.open_read_capability()?;
+        extract_dump_core(repo, &self.dump_path, &WorkTreeSource::new(&cap))
     }
+}
+
+/// Shared core for both [`JustExtractor::extract`] (working tree, via
+/// [`crate::extract::snapshot_source::WorkTreeSource`]) and
+/// [`JustExtractor::extract_committed`] (pinned `HEAD`, via
+/// [`crate::extract::snapshot_source::HeadSource`]): resolves `dump_path`
+/// to a repository-root-relative coordinate, reads its bytes exclusively
+/// through `source`, and funnels the result into [`extract_dump`]. `source`
+/// is the ONLY thing that differs between the two call paths — see this
+/// module's own "as-built amendment (P1 pattern step..." doc and
+/// [`crate::extract::snapshot_source`]'s doc for why `WorkTreeSource` and
+/// `HeadSource` legitimately disagree on a dirty tree and agree on a clean
+/// one.
+///
+/// [`extract_dump`] independently reads the committed justfile blob (for
+/// [`generation_token_for`]'s two-frame token) directly via
+/// [`crate::repo::RepoAt::read_blob_at_head`] — an ORTHOGONAL `HEAD` read
+/// this core function never routes through `source`; see this module's own
+/// "as-built amendment (P1 pattern step..." doc for why that must stay
+/// true.
+///
+/// # Errors
+///
+/// Returns [`UltramapError::Io`] if `dump_path` does not resolve to a
+/// coordinate inside `repo`'s root (a raw filesystem path escape, absolute
+/// or otherwise, is refused rather than silently read); otherwise
+/// propagates whatever `source.read` or [`extract_dump`] returns.
+fn extract_dump_core(repo: &RepoAt, dump_path: &Path, source: &dyn SnapshotSource) -> Result<Extraction, UltramapError> {
+    let relative = repo_relative_string(dump_path, repo.root()).ok_or_else(|| UltramapError::Io {
+        path: dump_path.display().to_string(),
+        reason: format!(
+            "Just dump input must be inside the pinned repository root (its parent, {}, was never even a \
+             candidate to search under the pinned root)",
+            fdio::parent_dir_or_cwd(dump_path).display()
+        ),
+    })?;
+    let raw = source.read(&relative)?;
+    extract_dump(repo, dump_path, raw)
 }
 
 /// Shared parser/deriver for live and committed dump bytes.
@@ -540,19 +670,6 @@ fn compute_generation_token(justfile_blob_at_head: &[u8], dump_bytes: &[u8]) -> 
     hex_encode(&blake3_len_framed(&[justfile_blob_at_head, dump_bytes]))
 }
 
-/// Converts an extractor path to a safe repository-relative object path.
-fn committed_relative_path(path: &Path, repo_root: &Path) -> Result<String, UltramapError> {
-    let relative = if path.is_absolute() {
-        repo_relative_string(path, repo_root)
-    } else {
-        Some(path.to_string_lossy().replace('\\', "/"))
-    };
-    relative.ok_or_else(|| UltramapError::Io {
-        path: path.display().to_string(),
-        reason: "committed Just input must be inside the pinned repository root".to_string(),
-    })
-}
-
 // ============================================================================
 // map_recipe_class — the total, golden-table-pinned Class -> RecipeClass
 // mirror.
@@ -614,32 +731,6 @@ fn repo_relative_source_path(dump_source: Option<&str>, repo_root: &Path, dump_p
 }
 
 // ============================================================================
-// read_dump_bytes — fd-relative, O_NOFOLLOW-guarded dump read.
-// ============================================================================
-
-/// Reads `dump_path`'s raw bytes via fd-relative, `O_NOFOLLOW`-guarded I/O
-/// (never a path-based check-then-use — the P6/P7 TOCTOU scar this crate
-/// refuses to repeat). `Ok(None)` means the dump is genuinely absent —
-/// either its parent directory or the leaf file itself does not exist —
-/// which [`JustExtractor::extract`] treats as "nothing to derive here" (an
-/// empty [`Extraction`]), never a fabricated one.
-fn read_dump_bytes(dump_path: &Path) -> Result<Option<Vec<u8>>, UltramapError> {
-    let dir = fdio::parent_dir_or_cwd(dump_path);
-    let Some(filename) = dump_path.file_name() else {
-        return Err(UltramapError::Io {
-            path: dump_path.display().to_string(),
-            reason: "dump path has no file name component".to_string(),
-        });
-    };
-    let dir_fd = match fdio::open_existing_dir_chain(&dir) {
-        Ok(fd) => fd,
-        Err(err) if err.is_not_found() => return Ok(None),
-        Err(err) => return Err(map_fdio_err(err)),
-    };
-    fdio::read_file_no_follow(&dir_fd, filename, dump_path, fdio::DEFAULT_MAX_READ_BYTES).map_err(map_fdio_err)
-}
-
-// ============================================================================
 // Tests.
 // ============================================================================
 
@@ -653,13 +744,14 @@ mod tests {
     use ll_just::{Class, Classifier, JustDump};
 
     use super::{
-        compute_generation_token, every_recipe_name_has_a_header_line_in_justfile_blob, justfile_blob_at_head,
-        looks_repo_relative, map_recipe_class, read_dump_bytes, recipe_header_name, repo_relative_source_path,
-        source_path_is_justfile_shaped, JustExtractor,
+        compute_generation_token, every_recipe_name_has_a_header_line_in_justfile_blob, extract_dump, extract_dump_core,
+        justfile_blob_at_head, looks_repo_relative, map_recipe_class, recipe_header_name, repo_relative_source_path,
+        repo_relative_string, source_path_is_justfile_shaped, JustExtractor,
     };
     use crate::anchor::{blake3_len_framed, hex_encode, AnchorKind, Confidence, RecipeClass, Surface, VersionedSurface};
     use crate::edge::Provenance;
     use crate::error::UltramapError;
+    use crate::extract::snapshot_source::{HeadSource, SnapshotSource, WorkTreeSource};
     use crate::extract::{Extraction, SurfaceExtractor};
     use crate::repo::RepoAt;
 
@@ -741,16 +833,41 @@ mod tests {
         (repo, handle)
     }
 
+    /// Resolves `dump_path` to a coordinate [`JustExtractor::extract`] can
+    /// actually read now that it consumes bytes exclusively through
+    /// [`WorkTreeSource`] (repository-root-relative; see this module's own
+    /// "as-built amendment (P1 pattern step..." doc): returned unchanged
+    /// when it already resolves inside `handle`'s own repository root,
+    /// otherwise copied byte-for-byte into that root (same basename) first.
+    /// Lets every fixture-driven test below keep exercising a real fixture
+    /// file's exact CONTENT against a disposable, unrelated scratch
+    /// repository — exactly as before this fiber's reroute — without
+    /// individually relocating every fixture on disk or rewriting every
+    /// call site. Idempotent: a second call with the same external
+    /// `dump_path` simply re-copies the same bytes to the same target.
+    fn seeded_dump_path(handle: &RepoAt, dump_path: PathBuf) -> PathBuf {
+        if repo_relative_string(&dump_path, handle.root()).is_some() {
+            return dump_path;
+        }
+        let bytes = std::fs::read(&dump_path).unwrap_or_else(|e| panic!("read fixture {}: {e}", dump_path.display()));
+        let name = dump_path
+            .file_name()
+            .unwrap_or_else(|| panic!("dump path has no file name component: {}", dump_path.display()));
+        let target = handle.root().join(name);
+        std::fs::write(&target, &bytes).unwrap_or_else(|e| panic!("seed fixture {} into scratch repo: {e}", dump_path.display()));
+        target
+    }
+
     /// Runs `JustExtractor::new(dump_path).extract(handle)` — the one place
-    /// every test below funnels `extract()` through. `repo_root` is no
-    /// longer threaded to the extractor directly (it derives its own
-    /// repository root from `handle.root()` — see this module's own
-    /// "as-built amendment" doc); every call site below already passes a
-    /// `repo_root` equal to `handle`'s own root, so this parameter stays
-    /// only to avoid rewriting every call site below and is intentionally
-    /// unused.
+    /// every test below funnels `extract()` through, after routing
+    /// `dump_path` through [`seeded_dump_path`]. `repo_root` is no longer
+    /// threaded to the extractor directly (it derives its own repository
+    /// root from `handle.root()` — see this module's own "as-built
+    /// amendment" doc); every call site below already passes a `repo_root`
+    /// equal to `handle`'s own root, so this parameter stays only to avoid
+    /// rewriting every call site below and is intentionally unused.
     fn extract_over(handle: &RepoAt, dump_path: PathBuf, _repo_root: PathBuf) -> Result<Extraction, UltramapError> {
-        JustExtractor::new(dump_path).extract(handle)
+        JustExtractor::new(seeded_dump_path(handle, dump_path)).extract(handle)
     }
 
     /// Every class an extraction over `fixtures_dir().join("basic-dump.json")`
@@ -861,7 +978,7 @@ mod tests {
     #[test]
     fn used_as_a_surface_extractor_trait_object() {
         let (_repo, handle) = seeded_repo("trait-object");
-        let e = JustExtractor::new(fixtures_dir().join("basic-dump.json"));
+        let e = JustExtractor::new(seeded_dump_path(&handle, fixtures_dir().join("basic-dump.json")));
         let boxed: &dyn SurfaceExtractor = &e;
         let extraction = boxed.extract(&handle).expect("extract via trait object");
         assert!(!extraction.anchors().is_empty());
@@ -1256,10 +1373,12 @@ mod tests {
     #[test]
     fn extract_basic_dump_derivation_path_is_the_dump_artifact_not_the_justfile() {
         let (repo, handle) = seeded_repo("derivation-path-is-dump-artifact");
-        let dump_path = fixtures_dir().join("basic-dump.json");
-        let extraction = extract_over(&handle, dump_path.clone(), repo.path().to_path_buf()).expect("extracts");
+        let dump_path = seeded_dump_path(&handle, fixtures_dir().join("basic-dump.json"));
+        let expected_derivation_path =
+            repo_relative_string(&dump_path, handle.root()).expect("the seeded dump path resolves repo-relative");
+        let extraction = extract_over(&handle, dump_path, repo.path().to_path_buf()).expect("extracts");
         for anchor in extraction.anchors() {
-            assert_eq!(anchor.derivation_path(), dump_path.display().to_string());
+            assert_eq!(anchor.derivation_path(), expected_derivation_path);
             assert_ne!(
                 anchor.derivation_path(),
                 anchor.source_path(),
@@ -1314,7 +1433,7 @@ mod tests {
     #[test]
     fn extract_two_calls_on_the_same_extractor_are_identical() {
         let (_repo, handle) = seeded_repo("determinism-same-extractor");
-        let extractor = JustExtractor::new(fixtures_dir().join("basic-dump.json"));
+        let extractor = JustExtractor::new(seeded_dump_path(&handle, fixtures_dir().join("basic-dump.json")));
         let first = extractor.extract(&handle).expect("first extract");
         let second = extractor.extract(&handle).expect("second extract");
         assert_eq!(first, second);
@@ -1323,15 +1442,15 @@ mod tests {
     #[test]
     fn extract_two_independent_extractor_instances_agree() {
         let (_repo, handle) = seeded_repo("determinism-independent-instances");
-        let a = JustExtractor::new(fixtures_dir().join("basic-dump.json"));
-        let b = JustExtractor::new(fixtures_dir().join("basic-dump.json"));
+        let a = JustExtractor::new(seeded_dump_path(&handle, fixtures_dir().join("basic-dump.json")));
+        let b = JustExtractor::new(seeded_dump_path(&handle, fixtures_dir().join("basic-dump.json")));
         assert_eq!(a.extract(&handle).expect("a"), b.extract(&handle).expect("b"));
     }
 
     #[test]
     fn extract_of_a_cloned_extractor_matches_the_original() {
         let (_repo, handle) = seeded_repo("determinism-clone");
-        let original = JustExtractor::new(fixtures_dir().join("basic-dump.json"));
+        let original = JustExtractor::new(seeded_dump_path(&handle, fixtures_dir().join("basic-dump.json")));
         let cloned = original.clone();
         assert_eq!(original.extract(&handle).expect("original"), cloned.extract(&handle).expect("clone"));
     }
@@ -1467,26 +1586,324 @@ mod tests {
     }
 
     // ======================================================================
-    // read_dump_bytes: the private fd-relative read helper, exercised
-    // directly.
+    // extract_dump_core / SnapshotSource seam bridge: hermeticity
+    // (INV-1..INV-6, mirroring census.rs's own seam-bridge test section).
+    // Every test below proves extract_committed() derives its dump
+    // artifact's bytes EXCLUSIVELY from the pinned commit, immune to any
+    // subsequent working-tree edit, deletion, or untracked-file injection at
+    // the same coordinate -- distinct from generation_token_for's own
+    // ORTHOGONAL HEAD read of the justfile blob, exercised by its own
+    // dedicated section below and never routed through this seam.
     // ======================================================================
 
-    #[test]
-    fn read_dump_bytes_returns_none_for_a_genuinely_missing_file() {
-        let repo = ScratchRepo::new("read-dump-bytes-missing");
-        repo.init();
-        let result = read_dump_bytes(&repo.path().join("absent.json")).expect("no error for absent");
-        assert!(result.is_none());
+    /// A minimal `just --dump --dump-format json` document naming each of
+    /// `recipe_names`, with no `source` field at all -- irrelevant to these
+    /// pure byte-provenance tests (`dump.source` and the RM-2 generation
+    /// token are exercised by their own dedicated section further below).
+    fn minimal_dump_json(recipe_names: &[&str]) -> String {
+        let recipes: Vec<String> = recipe_names
+            .iter()
+            .map(|name| {
+                let name_json = serde_json::to_string(name).expect("serialize recipe name");
+                format!(
+                    r#"{name_json}: {{"name": {name_json}, "doc": null, "private": false, "parameters": [], "dependencies": [], "body": [["@echo hi"]]}}"#
+                )
+            })
+            .collect();
+        format!(r#"{{"recipes": {{{}}}}}"#, recipes.join(", "))
     }
 
     #[test]
-    fn read_dump_bytes_round_trips_a_real_file() {
-        let repo = ScratchRepo::new("read-dump-bytes-round-trip");
-        repo.init();
-        let path = repo.path().join("dump.json");
-        std::fs::write(&path, b"{\"recipes\": {}}").expect("seed file");
-        let bytes = read_dump_bytes(&path).expect("reads").expect("present");
-        assert_eq!(bytes, b"{\"recipes\": {}}");
+    fn extract_committed_reads_committed_bytes_not_worktree_after_edit() {
+        // INV-1: for a fixed RepoAt handle, extract_committed() must return
+        // a byte-identical Extraction regardless of any subsequent worktree
+        // edit to the dump path.
+        let (repo, _handle) = seeded_repo("committed-reads-committed-not-worktree");
+        let dump_v1 = minimal_dump_json(&["recipe-v1"]);
+        let dump_path = repo.path().join("dump.json");
+        std::fs::write(&dump_path, &dump_v1).expect("seed dump v1");
+        repo.commit("add dump v1");
+        let handle = RepoAt::discover(repo.path()).expect("re-discover at v1 head");
+
+        // Overwrite the WORKTREE copy with v2 -- never committed.
+        let dump_v2 = minimal_dump_json(&["recipe-v2"]);
+        std::fs::write(&dump_path, &dump_v2).expect("dirty the worktree, never committed");
+
+        let extraction = JustExtractor::new(dump_path).extract_committed(&handle).expect("extract_committed succeeds");
+        assert_eq!(extraction.anchors().len(), 1);
+        assert_eq!(
+            extraction.anchors()[0].locator().normalized_name,
+            "recipe-v1",
+            "extract_committed must read the COMMITTED v1 recipe name, never the dirty worktree v2"
+        );
+        let expected_digest = crate::anchor::content_digest_of_region(dump_v1.as_bytes(), None);
+        assert_eq!(
+            *extraction.anchors()[0].content_digest(),
+            expected_digest,
+            "content_digest must be derived from the committed v1 bytes, never the worktree v2 bytes"
+        );
+    }
+
+    #[test]
+    fn extract_committed_ignores_untracked_dump_injection() {
+        // INV-2: an untracked dump.json (never committed) contributes ZERO
+        // anchors to the committed extraction.
+        let (repo, handle) = seeded_repo("committed-ignores-untracked-injection");
+        let dump_path = repo.path().join("dump.json");
+        std::fs::write(&dump_path, minimal_dump_json(&["injected"])).expect("write untracked dump");
+        // Deliberately never committed -- `handle` was discovered before
+        // this file existed at all.
+        let extraction = JustExtractor::new(dump_path).extract_committed(&handle).expect("extract_committed succeeds");
+        assert!(extraction.is_empty(), "an untracked dump injection must contribute zero anchors to the committed extraction");
+    }
+
+    #[test]
+    fn extract_committed_still_sees_dump_after_worktree_deletion() {
+        // INV-3: a dump.json committed at HEAD but deleted from the
+        // worktree must still yield its committed anchors.
+        let (repo, _handle) = seeded_repo("committed-survives-worktree-deletion");
+        let dump_path = repo.path().join("dump.json");
+        std::fs::write(&dump_path, minimal_dump_json(&["recipe-a"])).expect("seed dump");
+        repo.commit("add dump");
+        let handle = RepoAt::discover(repo.path()).expect("re-discover");
+
+        std::fs::remove_file(&dump_path).expect("delete the worktree copy");
+
+        let extraction = JustExtractor::new(dump_path)
+            .extract_committed(&handle)
+            .expect("extract_committed must still succeed after the worktree file is deleted");
+        assert_eq!(extraction.anchors().len(), 1);
+    }
+
+    #[test]
+    fn extract_committed_never_touches_the_worktree_path() {
+        // INV-3 (stronger, poison variant): even when the worktree path is
+        // replaced with a SYMLINK that WorkTreeSource/fdio would hard-refuse,
+        // extract_committed must still succeed with the committed anchors --
+        // proof the committed path never opens the worktree path at all.
+        let (repo, _handle) = seeded_repo("committed-never-touches-worktree-poison");
+        let dump_path = repo.path().join("dump.json");
+        std::fs::write(&dump_path, minimal_dump_json(&["recipe-a"])).expect("seed dump");
+        repo.commit("add dump");
+        let handle = RepoAt::discover(repo.path()).expect("re-discover");
+
+        std::fs::remove_file(&dump_path).expect("remove the worktree copy");
+        let outside = ScratchRepo::new("committed-never-touches-worktree-poison-decoy");
+        let decoy = outside.path().join("decoy.json");
+        std::fs::write(&decoy, minimal_dump_json(&["decoy-should-never-appear"])).expect("seed decoy");
+        std::os::unix::fs::symlink(&decoy, &dump_path).expect("poison the worktree path with a symlink WorkTreeSource would refuse");
+
+        let extraction = JustExtractor::new(dump_path)
+            .extract_committed(&handle)
+            .expect("extract_committed must succeed even though the worktree path is now a refused symlink -- it never opens it");
+        assert_eq!(extraction.anchors().len(), 1);
+        assert_eq!(extraction.anchors()[0].locator().normalized_name, "recipe-a", "must be the committed recipe, never the symlinked decoy's");
+    }
+
+    #[test]
+    fn extract_committed_via_head_source_equals_pre_reroute_golden() {
+        // INV-4: extract_dump_core(HeadSource) must equal a value obtained
+        // by reading the committed blob DIRECTLY through RepoAt (bypassing
+        // the SnapshotSource seam entirely), never trusting the extractor
+        // circularly.
+        let (repo, _handle) = seeded_repo("committed-golden-equals-direct-blob-read");
+        let dump_json = minimal_dump_json(&["golden"]);
+        let dump_path = repo.path().join("dump.json");
+        std::fs::write(&dump_path, &dump_json).expect("seed dump");
+        repo.commit("add dump");
+        let handle = RepoAt::discover(repo.path()).expect("re-discover");
+
+        let via_extractor = JustExtractor::new(dump_path.clone()).extract_committed(&handle).expect("extract_committed succeeds");
+
+        let direct_bytes = handle.read_blob_at_head("dump.json").expect("direct blob read").expect("blob present at head");
+        let expected = extract_dump(&handle, &dump_path, Some(direct_bytes)).expect("independent recompute succeeds");
+
+        assert_eq!(via_extractor, expected, "extract_dump_core(HeadSource) must be byte-identical to a direct RepoAt::read_blob_at_head recompute");
+    }
+
+    #[test]
+    fn just_extract_and_extract_committed_agree_on_a_clean_committed_tree() {
+        // INV-5 (part 1): on a fully-committed clean tree, live and
+        // committed extraction must agree.
+        let (repo, _handle) = seeded_repo("clean-tree-live-committed-agree");
+        let dump_path = repo.path().join("dump.json");
+        std::fs::write(&dump_path, minimal_dump_json(&["recipe-a"])).expect("seed dump");
+        repo.commit("add dump");
+        let handle = RepoAt::discover(repo.path()).expect("re-discover");
+
+        let extractor = JustExtractor::new(dump_path);
+        let live = extractor.extract(&handle).expect("live extract succeeds");
+        let committed = extractor.extract_committed(&handle).expect("committed extract succeeds");
+        assert_eq!(live, committed, "on a clean, fully-committed tree the live and committed Just paths must agree");
+    }
+
+    #[test]
+    fn just_sources_diverge_after_a_local_edit() {
+        // INV-5 (part 2): after a local, uncommitted edit, live and
+        // committed extraction must diverge -- the seam's whole point.
+        let (repo, _handle) = seeded_repo("dirty-tree-live-committed-diverge");
+        let dump_path = repo.path().join("dump.json");
+        std::fs::write(&dump_path, minimal_dump_json(&["recipe-v1"])).expect("seed dump v1");
+        repo.commit("add dump v1");
+        let handle = RepoAt::discover(repo.path()).expect("re-discover");
+
+        std::fs::write(&dump_path, minimal_dump_json(&["recipe-v2"])).expect("dirty the worktree, never committed");
+
+        let extractor = JustExtractor::new(dump_path);
+        let live = extractor.extract(&handle).expect("live extract succeeds");
+        let committed = extractor.extract_committed(&handle).expect("committed extract succeeds");
+        assert_ne!(
+            live, committed,
+            "a local edit must make the live and committed Just extractions disagree -- this is the seam's whole point, not a defect"
+        );
+        assert_eq!(live.anchors()[0].locator().normalized_name, "recipe-v2");
+        assert_eq!(committed.anchors()[0].locator().normalized_name, "recipe-v1");
+    }
+
+    #[test]
+    fn extract_committed_refuses_outside_repo_dump_path() {
+        // INV-6: extract_committed refuses an outside-repo dump path.
+        let (_repo, handle) = seeded_repo("committed-refuses-outside-repo");
+        let outside = ScratchRepo::new("committed-refuses-outside-repo-dump");
+        let dump_path = outside.path().join("dump.json");
+        std::fs::write(&dump_path, minimal_dump_json(&["recipe-a"])).expect("seed dump outside any repo");
+        let err = JustExtractor::new(dump_path).extract_committed(&handle).expect_err("an outside-repo committed dump path must be refused");
+        match err {
+            UltramapError::Io { reason, .. } => assert!(reason.contains("pinned repository root"), "unexpected reason: {reason}"),
+            other => panic!("expected Io, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extract_refuses_a_dump_path_outside_the_repo_root_consistently_with_extract_committed() {
+        // Disclosed delta 1 (see this module's own "as-built amendment" doc):
+        // extract() now routes exclusively through WorkTreeSource, which --
+        // like HeadSource on the committed path -- refuses any coordinate
+        // that does not resolve inside the discovered repository's root,
+        // rather than falling back to an ambient, repo-independent
+        // filesystem/cwd-relative read. This closes the prior live/committed
+        // asymmetry. Zero production callers are affected: `ll-cli` always
+        // supplies an absolute, in-repo path.
+        let (_repo, handle) = seeded_repo("dump-path-outside-root");
+        let outside = ScratchRepo::new("dump-path-outside-root-dump");
+        let dump_path = outside.path().join("dump.json");
+        std::fs::write(&dump_path, minimal_dump_json(&["recipe-a"])).expect("seed dump outside any repo");
+        let err = JustExtractor::new(dump_path.clone())
+            .extract(&handle)
+            .expect_err("a dump path outside the discovered repo's root must now be refused, matching extract_committed");
+        match err {
+            UltramapError::Io { path: err_path, reason } => {
+                assert_eq!(err_path, dump_path.display().to_string());
+                assert!(reason.contains("pinned repository root"), "unexpected reason: {reason}");
+            }
+            other => panic!("expected Io, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_relative_dump_path_is_refused_by_both_paths_after_the_reroute() {
+        // Disclosed delta 2 (see this module's own "as-built amendment" doc):
+        // a relative `dump_path` -- not an absolute path UNDER the repo root
+        // -- is now refused by BOTH extract and extract_committed with the
+        // same Io("pinned repository root") error. Pre-reroute, the
+        // committed branch accepted an already-relative pathspec verbatim
+        // (and the live branch resolved a relative path against the process
+        // cwd); the reroute makes both entry points demand an absolute
+        // in-repo coordinate, so they can never resolve different files.
+        // Unobservable in production (ll-cli always supplies root.join(..),
+        // an absolute in-repo path); pinned here so the fail-closed delta is
+        // a tested invariant, not an accident.
+        let (repo, handle) = seeded_repo("relative-dump-path-refused-both-paths");
+        std::fs::write(repo.path().join("dump.json"), minimal_dump_json(&["recipe-a"])).expect("seed dump");
+        let relative = PathBuf::from("dump.json");
+
+        let live = JustExtractor::new(relative.clone()).extract(&handle).expect_err("a relative dump_path must be refused by the live path");
+        match live {
+            UltramapError::Io { reason, .. } => assert!(reason.contains("pinned repository root"), "unexpected live reason: {reason}"),
+            other => panic!("expected Io from extract, got {other:?}"),
+        }
+
+        let committed = JustExtractor::new(relative).extract_committed(&handle).expect_err("a relative dump_path must be refused by the committed path");
+        match committed {
+            UltramapError::Io { reason, .. } => assert!(reason.contains("pinned repository root"), "unexpected committed reason: {reason}"),
+            other => panic!("expected Io from extract_committed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extract_committed_missing_committed_file_yields_an_empty_extraction_not_an_error() {
+        let (repo, handle) = seeded_repo("committed-missing-file-empty");
+        let dump_path = repo.path().join("dump.json"); // never written, never committed
+        let extraction = JustExtractor::new(dump_path).extract_committed(&handle).expect("a missing committed dump must not error");
+        assert!(extraction.is_empty());
+    }
+
+    #[test]
+    fn just_extract_missing_in_repo_file_is_empty() {
+        // Pins the missing-file mapping through the new WorkTreeSource
+        // front-end: source.read Ok(None) => extract_dump's empty branch,
+        // exactly as the pre-reroute fdio-based read behaved for every
+        // in-repo path.
+        let (repo, handle) = seeded_repo("worktree-source-missing-in-repo-file-empty");
+        let dump_path = repo.path().join("dump.json");
+        let extraction = JustExtractor::new(dump_path).extract(&handle).expect("a missing in-repo dump must not error");
+        assert!(extraction.is_empty());
+    }
+
+    #[test]
+    fn extract_committed_generation_token_present_when_both_dump_and_justfile_are_committed() {
+        // Confirms the "PRESERVE the generation-token machinery" contract:
+        // generation_token_for's ORTHOGONAL HEAD read of the justfile blob
+        // stays intact and load-bearing even when the dump artifact's own
+        // bytes arrive via extract_committed's HeadSource, not just
+        // extract's WorkTreeSource.
+        let (repo, _handle) = seeded_repo("committed-token-present");
+        std::fs::write(repo.path().join("justfile"), "token-recipe:\n    @echo hi\n").expect("seed justfile");
+        let source_abs = repo.path().join("justfile").display().to_string();
+        let source_json = serde_json::to_string(&source_abs).expect("serialize source");
+        let dump_path = repo.path().join("dump.json");
+        std::fs::write(
+            &dump_path,
+            format!(
+                r#"{{"source": {source_json}, "recipes": {{"token-recipe": {{"name": "token-recipe", "doc": null, "private": false, "parameters": [], "dependencies": [], "body": [["@echo hi"]]}}}}}}"#
+            ),
+        )
+        .expect("seed dump");
+        repo.commit("add justfile and dump, both committed together");
+        let handle = RepoAt::discover(repo.path()).expect("re-discover");
+
+        let extraction = JustExtractor::new(dump_path).extract_committed(&handle).expect("extract_committed succeeds");
+        assert_eq!(extraction.anchors().len(), 1);
+        assert!(
+            extraction.anchors()[0].generation_token().is_some(),
+            "a committed dump naming a committed, real justfile must still mint a generation token via extract_committed"
+        );
+    }
+
+    #[test]
+    fn extract_dump_core_used_directly_with_a_work_tree_source() {
+        // Exercises the seam function itself (not just through
+        // JustExtractor) with an explicit WorkTreeSource, mirroring the
+        // trait-object usage style this crate's other seam tests use.
+        let (repo, handle) = seeded_repo("core-direct-worktree-source");
+        let dump_path = repo.path().join("dump.json");
+        std::fs::write(&dump_path, minimal_dump_json(&["recipe-a"])).expect("seed dump");
+        let cap = handle.open_read_capability().expect("open capability");
+        let source: &dyn SnapshotSource = &WorkTreeSource::new(&cap);
+        let extraction = extract_dump_core(&handle, &dump_path, source).expect("core succeeds directly");
+        assert_eq!(extraction.anchors().len(), 1);
+    }
+
+    #[test]
+    fn extract_dump_core_used_directly_with_a_head_source() {
+        let (repo, _handle) = seeded_repo("core-direct-head-source");
+        let dump_path = repo.path().join("dump.json");
+        std::fs::write(&dump_path, minimal_dump_json(&["recipe-a"])).expect("seed dump");
+        repo.commit("add dump");
+        let handle = RepoAt::discover(repo.path()).expect("re-discover");
+        let source: &dyn SnapshotSource = &HeadSource::new(&handle);
+        let extraction = extract_dump_core(&handle, &dump_path, source).expect("core succeeds directly");
+        assert_eq!(extraction.anchors().len(), 1);
     }
 
     // ======================================================================
