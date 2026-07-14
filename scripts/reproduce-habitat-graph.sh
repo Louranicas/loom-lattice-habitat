@@ -72,9 +72,13 @@ require_sha256() {
     fi
 }
 
+run_rg() {
+    RIPGREP_CONFIG_PATH='' rg --no-config "$@"
+}
+
 count_matches_in_file() {
     local count status
-    count=$(rg --count-matches -F -- "$1" "$2")
+    count=$(run_rg --count-matches -F -- "$1" "$2")
     status=$?
     case "$status" in
         0) printf '%s\n' "$count" ;;
@@ -85,7 +89,7 @@ count_matches_in_file() {
 
 count_lines_matching() {
     local count status
-    count=$(rg -c -- "$1")
+    count=$(run_rg -c -- "$1")
     status=$?
     case "$status" in
         0) printf '%s\n' "$count" ;;
@@ -97,7 +101,7 @@ count_lines_matching() {
 assert_label_absent_in_content() {
     local label=$1 status
     shift
-    rg -F -q --hidden --no-ignore --binary -- "$label" "$@"
+    run_rg -F -q --hidden --no-ignore --binary -- "$label" "$@"
     status=$?
     case "$status" in
         0) fail "raw secret-pattern label survived a public projection: $label" ;;
@@ -203,6 +207,33 @@ canonical_existing_directory() {
     CDPATH='' cd -- "$1" 2>/dev/null && pwd -P
 }
 
+assert_no_ambient_cargo_config() {
+    local build_root=$1 cargo_home=$2 dir candidate
+    if ! dir=$(canonical_existing_directory "$build_root"); then
+        fail "cannot canonicalize build root for ambient-config scan: $build_root"
+    fi
+    while test "$dir" != "/"; do
+        dir=$(dirname -- "$dir")
+        for candidate in .cargo/config .cargo/config.toml rust-toolchain rust-toolchain.toml; do
+            if test -e "$dir/$candidate"; then
+                fail "ambient build configuration would leak into the pinned build: $dir/$candidate"
+            fi
+        done
+    done
+    for candidate in config config.toml; do
+        if test -e "$cargo_home/$candidate"; then
+            fail "harness cargo home must not carry cargo configuration: $cargo_home/$candidate"
+        fi
+    done
+}
+
+assert_toolchain_free_of_directory_override() {
+    case "$1" in
+        *"directory override"*)
+            fail "a rustup directory override outranks the pinned build context: $1" ;;
+    esac
+}
+
 run_self_test() {
     local failures=0 fixture_dir line_count st_repo manifest_order expected_order
 
@@ -285,6 +316,20 @@ run_self_test() {
     printf '[build]\nrustflags = ["--cfg", "tampered"]\n' > "$fixture_dir/repo-ignored-control/.cargo/config.toml"
     printf 'artifact\n' > "$fixture_dir/repo-build-output/target/artifact.bin"
     printf '*\n' > "$fixture_dir/repo-selfhide/.gitignore"
+    printf -- '--glob=!*.md\n--glob=!*.txt\n--invert-match\n' > "$fixture_dir/hostile-rg-config"
+    if ! mkdir -p "$fixture_dir/ambient/parent-config/.cargo" "$fixture_dir/ambient/parent-config/repo" \
+        "$fixture_dir/ambient/parent-toolchain/repo" "$fixture_dir/ambient/cargo-home-toml" \
+        "$fixture_dir/ambient/cargo-home-legacy" "$fixture_dir/ambient/cargo-home-clean"; then
+        fail "cannot create ambient-config fixture tree"
+    fi
+    printf '[build]\nrustflags = ["--cfg", "tampered"]\n' \
+        > "$fixture_dir/ambient/parent-config/.cargo/config.toml"
+    printf '[toolchain]\nchannel = "1.0.0"\n' \
+        > "$fixture_dir/ambient/parent-toolchain/rust-toolchain.toml"
+    printf '[build]\nrustflags = ["--cfg", "tampered"]\n' \
+        > "$fixture_dir/ambient/cargo-home-toml/config.toml"
+    printf '[build]\nrustflags = ["--cfg", "tampered"]\n' \
+        > "$fixture_dir/ambient/cargo-home-legacy/config"
     printf '{"b":2,"a":1}\n' > "$fixture_dir/receipt-committed.json"
     printf '{\n  "a": 1,\n  "b": 2\n}\n' > "$fixture_dir/receipt-fresh.json"
     printf '{"a":1,"b":3}\n' > "$fixture_dir/receipt-drifted.json"
@@ -337,6 +382,25 @@ run_self_test() {
 
     st_expect_fail "raw label hidden behind a NUL byte must fail" \
         assert_label_absent_in_content leaky_raw_label "$fixture_dir/nul-leak"
+
+    RIPGREP_CONFIG_PATH="$fixture_dir/hostile-rg-config" st_expect_fail \
+        "hostile ripgrep config must not hide a markdown report leak" \
+        assert_label_absent_in_content leaky_raw_label "$fixture_dir/report-leak"
+    RIPGREP_CONFIG_PATH="$fixture_dir/hostile-rg-config" st_expect_fail \
+        "hostile ripgrep config must not hide a vault content leak" \
+        assert_label_absent_in_content leaky_raw_label "$fixture_dir/nul-leak"
+    RIPGREP_CONFIG_PATH="$fixture_dir/hostile-rg-config" st_expect_pass \
+        "clean tree content scan must pass under a hostile ripgrep config" \
+        assert_label_absent_in_content leaky_raw_label "$fixture_dir/clean"
+    RIPGREP_CONFIG_PATH="$fixture_dir/hostile-rg-config" st_expect_count \
+        "hostile ripgrep config must not alter marker counts" 2 \
+        count_matches_in_file '[REDACTED:api_key]' "$fixture_dir/clean/marked.txt"
+    if ! line_count=$(printf 'REDACTED_api_key_n1.md\nREDACTED_api_key_n2.md\n' \
+        | RIPGREP_CONFIG_PATH="$fixture_dir/hostile-rg-config" \
+            count_lines_matching '^REDACTED_api_key_n[0-9]+\.md$') || test "$line_count" != 2; then
+        printf 'self-test FAIL (guard fell open): hostile ripgrep config must not alter filename-line counts\n' >&2
+        failures=$((failures + 1))
+    fi
 
     st_expect_fail "raw label in a filename must fail" \
         assert_label_absent_in_filenames leaky_raw_label "$fixture_dir/name-leak"
@@ -391,6 +455,30 @@ run_self_test() {
         st_expect_pass "build-mutating Rust environment must be removed" \
         run_clean_build_env sh -c \
         "test -z \"\${RUSTFLAGS+x}\${CARGO_ENCODED_RUSTFLAGS+x}\${CARGO_BUILD_RUSTFLAGS+x}\${RUSTC_WRAPPER+x}\${RUSTC_WORKSPACE_WRAPPER+x}\${RUSTC+x}\${CARGO_BUILD_RUSTC+x}\${RUSTUP_TOOLCHAIN+x}\${RUSTC_BOOTSTRAP+x}\${CARGO_BUILD_TARGET+x}\${CARGO_PROFILE_RELEASE_LTO+x}\${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS+x}\${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER+x}\${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER+x}\""
+
+    st_expect_fail "hostile ancestor cargo config must fail" \
+        assert_no_ambient_cargo_config "$fixture_dir/ambient/parent-config/repo" \
+        "$fixture_dir/ambient/cargo-home-clean"
+    st_expect_fail "hostile ancestor toolchain pin must fail" \
+        assert_no_ambient_cargo_config "$fixture_dir/ambient/parent-toolchain/repo" \
+        "$fixture_dir/ambient/cargo-home-clean"
+    st_expect_fail "cargo home configuration must fail" \
+        assert_no_ambient_cargo_config "$fixture_dir/clean" "$fixture_dir/ambient/cargo-home-toml"
+    st_expect_fail "legacy cargo home configuration must fail" \
+        assert_no_ambient_cargo_config "$fixture_dir/clean" "$fixture_dir/ambient/cargo-home-legacy"
+    st_expect_fail "ambient-config scan of a missing build root must fail" \
+        assert_no_ambient_cargo_config "$fixture_dir/absent-dir" "$fixture_dir/ambient/cargo-home-clean"
+    st_expect_pass "clean staged build context must pass" \
+        assert_no_ambient_cargo_config "$fixture_dir/clean" "$fixture_dir/ambient/cargo-home-clean"
+
+    st_expect_fail "rustup directory override must fail" \
+        assert_toolchain_free_of_directory_override \
+        "1.95.0-x86_64-unknown-linux-gnu (directory override for '$fixture_dir')"
+    st_expect_pass "default toolchain resolution must pass" \
+        assert_toolchain_free_of_directory_override "stable-x86_64-unknown-linux-gnu (default)"
+    st_expect_pass "pinned in-tree toolchain file must pass" \
+        assert_toolchain_free_of_directory_override \
+        "1.95.0-x86_64-unknown-linux-gnu (overridden by '/tmp/repo/rust-toolchain.toml')"
 
     if test "$(cd "$fixture_dir" && canonical_existing_directory clean)" \
         != "$(canonical_existing_directory "$fixture_dir/clean")"; then
@@ -467,7 +555,7 @@ while test "$#" -gt 0; do
     esac
 done
 
-for required_tool in awk cargo cat cmp env find git jq ln ls mkdir mktemp rg rm sh sha256sum sort stat wc xargs; do
+for required_tool in awk cargo cat cmp dirname env find git jq ln ls mkdir mktemp rg rm sh sha256sum sort stat tar wc xargs; do
     if ! command -v "$required_tool" >/dev/null 2>&1; then
         fail "required tool is missing from PATH: $required_tool"
     fi
@@ -535,12 +623,35 @@ fi
 full_dir="$staging/full"
 update_dir="$staging/update"
 target_dir="$staging/cargo-target"
-if ! mkdir -p "$full_dir" "$update_dir"; then
+extractor_src="$staging/extractor-src"
+cargo_home="$staging/cargo-home"
+if ! mkdir -p "$full_dir" "$update_dir" "$extractor_src" "$cargo_home"; then
     fail "cannot create reproduction subdirectories"
 fi
 
+if ! (set -o pipefail; git -C "$extractor_repo" archive --format=tar "$EXTRACTOR_SHA" \
+    | tar -xf - -C "$extractor_src"); then
+    fail "cannot stage the pinned extractor source tree"
+fi
+ambient_cargo_home="${CARGO_HOME:-${HOME:+$HOME/.cargo}}"
+for cache_dir in registry git; do
+    if test -n "$ambient_cargo_home" && test -d "$ambient_cargo_home/$cache_dir"; then
+        if ! ln -s "$ambient_cargo_home/$cache_dir" "$cargo_home/$cache_dir"; then
+            fail "cannot seed the harness cargo cache: $cache_dir"
+        fi
+    fi
+done
+assert_no_ambient_cargo_config "$extractor_src" "$cargo_home"
+if command -v rustup >/dev/null 2>&1; then
+    if ! staged_toolchain=$(cd "$extractor_src" 2>/dev/null \
+        && run_clean_build_env rustup show active-toolchain 2>&1); then
+        fail "cannot resolve the active toolchain for the staged extractor build"
+    fi
+    assert_toolchain_free_of_directory_override "$staged_toolchain"
+fi
+
 printf 'building extractor %s\n' "$EXTRACTOR_SHA"
-if ! (cd "$extractor_repo" && CARGO_TARGET_DIR="$target_dir" run_clean_build_env \
+if ! (cd "$extractor_src" && CARGO_HOME="$cargo_home" CARGO_TARGET_DIR="$target_dir" run_clean_build_env \
     cargo build --locked --release -p habitat-graph-cli); then
     fail "extractor release build failed"
 fi
