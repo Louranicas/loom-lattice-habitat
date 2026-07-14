@@ -174,12 +174,33 @@ assert_receipts_match() {
 }
 
 run_clean_build_env() {
-    env -u RUSTFLAGS \
-        -u CARGO_ENCODED_RUSTFLAGS \
-        -u CARGO_BUILD_RUSTFLAGS \
-        -u RUSTC_WRAPPER \
-        -u RUSTC_WORKSPACE_WRAPPER \
-        "$@"
+    local name
+    local -a clean_env=(
+        env
+        -u RUSTFLAGS
+        -u CARGO_ENCODED_RUSTFLAGS
+        -u CARGO_BUILD_RUSTFLAGS
+        -u RUSTC_WRAPPER
+        -u RUSTC_WORKSPACE_WRAPPER
+        -u RUSTC
+        -u CARGO_BUILD_RUSTC
+        -u RUSTUP_TOOLCHAIN
+        -u RUSTC_BOOTSTRAP
+        -u CARGO_BUILD_TARGET
+    )
+    while IFS='=' read -r name _; do
+        case "$name" in
+            CARGO_PROFILE_RELEASE_* | CARGO_TARGET_*_RUSTFLAGS | \
+            CARGO_TARGET_*_LINKER | CARGO_TARGET_*_RUNNER)
+                clean_env+=(-u "$name")
+                ;;
+        esac
+    done < <(env)
+    "${clean_env[@]}" "$@"
+}
+
+canonical_existing_directory() {
+    CDPATH='' cd -- "$1" 2>/dev/null && pwd -P
 }
 
 run_self_test() {
@@ -358,9 +379,26 @@ run_self_test() {
         CARGO_BUILD_RUSTFLAGS=injected \
         RUSTC_WRAPPER=injected \
         RUSTC_WORKSPACE_WRAPPER=injected \
+        RUSTC=injected \
+        CARGO_BUILD_RUSTC=injected \
+        RUSTUP_TOOLCHAIN=injected \
+        RUSTC_BOOTSTRAP=injected \
+        CARGO_BUILD_TARGET=injected \
+        CARGO_PROFILE_RELEASE_LTO=injected \
+        CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=injected \
+        CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=injected \
+        CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=injected \
         st_expect_pass "build-mutating Rust environment must be removed" \
         run_clean_build_env sh -c \
-        "test -z \"\${RUSTFLAGS+x}\${CARGO_ENCODED_RUSTFLAGS+x}\${CARGO_BUILD_RUSTFLAGS+x}\${RUSTC_WRAPPER+x}\${RUSTC_WORKSPACE_WRAPPER+x}\""
+        "test -z \"\${RUSTFLAGS+x}\${CARGO_ENCODED_RUSTFLAGS+x}\${CARGO_BUILD_RUSTFLAGS+x}\${RUSTC_WRAPPER+x}\${RUSTC_WORKSPACE_WRAPPER+x}\${RUSTC+x}\${CARGO_BUILD_RUSTC+x}\${RUSTUP_TOOLCHAIN+x}\${RUSTC_BOOTSTRAP+x}\${CARGO_BUILD_TARGET+x}\${CARGO_PROFILE_RELEASE_LTO+x}\${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS+x}\${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER+x}\${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER+x}\""
+
+    if test "$(cd "$fixture_dir" && canonical_existing_directory clean)" \
+        != "$(canonical_existing_directory "$fixture_dir/clean")"; then
+        printf 'self-test FAIL (relative path): staging canonicalization must be CWD-independent\n' >&2
+        failures=$((failures + 1))
+    fi
+    st_expect_fail "missing staging directory must not canonicalize" \
+        canonical_existing_directory "$fixture_dir/absent-dir"
 
     st_expect_fail "missing receipt must be rejected" \
         validate_receipt_input "$fixture_dir/receipt-absent.json"
@@ -458,6 +496,10 @@ fi
 if ! git -C "$repo_root" diff --quiet "$SOURCE_SHA" -- crates; then
     fail "current crates/ tree differs from source commit $SOURCE_SHA"
 fi
+if ! git -C "$repo_root" diff --quiet -- .gitignore crates \
+    || ! git -C "$repo_root" diff --cached --quiet -- .gitignore crates; then
+    fail "source traversal inputs or tracked ignore controls differ from HEAD"
+fi
 assert_no_untracked "$repo_root" "crates/ tree pinned to source commit $SOURCE_SHA" crates
 
 extractor_head=$(git -C "$extractor_repo" rev-parse HEAD 2>/dev/null)
@@ -485,6 +527,9 @@ else
     if ! mkdir -p "$staging"; then
         fail "cannot create staging directory: $staging"
     fi
+fi
+if ! staging=$(canonical_existing_directory "$staging"); then
+    fail "cannot canonicalize staging directory"
 fi
 
 full_dir="$staging/full"
