@@ -24,27 +24,34 @@ configuration such as `.cargo/config.toml`) are all rejected before the pinned b
 Untracked classification honors only in-tree `.gitignore` rules — never the verifier's global
 excludes or `.git/info/exclude` — and untracked build- or ignore-control files
 (`.cargo/config*`, `rust-toolchain*`, `.gitignore`) are rejected even when an ignore rule
-covers them. The pinned build itself compiles a staged copy containing only the tracked bytes of
-extractor commit `4479bbd…`, so extractor worktree state cannot reach the compiler even if a
-worktree guard were bypassed.
+covers them. The pinned build itself compiles a configuration-isolated clone of extractor commit
+`4479bbd…`, checked out detached inside the staging area and verified to hash to that commit's
+exact tree, so extractor worktree state, repository-local attribute files, and verifier git
+configuration cannot reach the compiler even if a worktree guard were bypassed.
 
 The harness pin advances by a two-commit convention: the named reproduction revision is the commit
 that last changed the harness script, generated artifacts, or receipt bytes, and the immediately
 following documentation-only commit rewrites this table to name it. A pinned revision's own copy of
 this README therefore always names the previous harness commit; resolve the pin from the newest
 README on the branch, and expect the named commit to own script, artifact, or receipt bytes rather
-than this file.
+than this file. The checkout command below always names the same revision as the table's harness
+pin; the harness and its self-test fail closed if the two disagree.
 
 ## Canonical reproduction
 
-Requirements: Linux with Bash and GNU coreutils/findutils/tar, plus Git, jq, ripgrep, and the
-repository-pinned Rust/Cargo toolchain. The extractor is compiled from a staged copy of the pinned
-commit's tracked bytes inside the staging area, under a harness-owned `CARGO_HOME` (its `registry/`
-and `git/` caches are seeded from the ambient cargo home) and the harness-owned absolute target
-directory. Build-mutating Rust flag/wrapper environment variables are removed, and the harness fails
-closed before `cargo build` runs if `.cargo/config*` or `rust-toolchain*` files exist in any
-ancestor of the staged build root, if configuration files exist inside the harness cargo home, or if
-a rustup directory override governs the staged build root. Every ripgrep scan disables user
+Requirements: Linux with Bash and GNU coreutils/findutils, plus Git, jq, ripgrep, and the
+repository-pinned Rust/Cargo toolchain. The extractor is staged as a configuration-isolated local
+clone of the pinned commit, checked out detached inside the staging area: git runs with system and
+global configuration disabled (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`), a neutral
+attributes file, and no hooks, so verifier git configuration and origin-repository attribute files
+cannot alter staged bytes, and the staged checkout must hash to the pinned commit's exact tree
+before the build runs. The build uses a harness-owned `CARGO_HOME` (its `registry/` and `git/`
+caches are seeded from the ambient cargo home) and the harness-owned absolute target directory.
+Build-mutating Rust flag/wrapper environment variables are removed, and the harness fails closed
+before `cargo build` runs if `.cargo/config*` or `rust-toolchain*` files exist in any ancestor of
+the staged build root, if configuration files exist inside the harness cargo home, or if a rustup
+directory override enumerated structurally from `rustup override list` governs the staged build
+root (unparseable override output also fails closed). Every ripgrep scan disables user
 configuration (`--no-config` with `RIPGREP_CONFIG_PATH` cleared), so verifier-level ripgrep
 configuration cannot exclude files from the leak guards. Unsupported platforms and missing tools
 fail closed.
@@ -53,7 +60,7 @@ Start from clean clones or clean worktrees at the pinned revisions:
 
 ```bash
 git -C /path/to/loom-lattice-habitat checkout \
-  595c2dc438ac7428bc201ce8c2a2f842526cd804
+  b2c1cb2f85e9a83adfc1f9ad264b2f26757930cd
 git -C /path/to/habitat-graph checkout \
   4479bbd0a26812953d33101ba24587e464bbf104
 

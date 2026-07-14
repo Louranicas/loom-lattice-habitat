@@ -227,15 +227,152 @@ assert_no_ambient_cargo_config() {
     done
 }
 
-assert_toolchain_free_of_directory_override() {
-    case "$1" in
-        *"directory override"*)
-            fail "a rustup directory override outranks the pinned build context: $1" ;;
+assert_no_rustup_override_governs() {
+    local build_root_arg=$1 override_list=$2 build_root line toolchain override_path canonical_override
+    if ! build_root=$(canonical_existing_directory "$build_root_arg"); then
+        fail "cannot canonicalize build root for rustup override validation: $build_root_arg"
+    fi
+    if test "$override_list" = "no overrides"; then
+        return 0
+    fi
+    if test -z "$override_list"; then
+        fail "rustup override enumeration produced no parseable output"
+    fi
+    while IFS= read -r line; do
+        case "$line" in
+            *[![:space:]]*) ;;
+            *) continue ;;
+        esac
+        toolchain=${line##*[[:space:]]}
+        override_path=${line%"$toolchain"}
+        while true; do
+            case "$override_path" in
+                *[[:space:]]) override_path=${override_path%?} ;;
+                *) break ;;
+            esac
+        done
+        if test -z "$toolchain" || test -z "$override_path"; then
+            fail "cannot parse rustup override entry: $line"
+        fi
+        case "$override_path" in
+            /*) ;;
+            *) fail "cannot parse rustup override entry: $line" ;;
+        esac
+        if canonical_override=$(canonical_existing_directory "$override_path"); then
+            case "$build_root" in
+                "$canonical_override" | "$canonical_override"/*)
+                    fail "a rustup directory override governs the staged build root: $line" ;;
+            esac
+        fi
+        case "$build_root" in
+            "$override_path" | "$override_path"/*)
+                fail "a rustup directory override governs the staged build root: $line" ;;
+        esac
+    done <<< "$override_list"
+}
+
+run_isolated_git() {
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+        git -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null "$@"
+}
+
+assert_staged_tree_matches() {
+    local staged_repo=$1 pinned_commit=$2 tree_desc=$3
+    local staged_head expected_tree staged_tree verify_index
+    staged_head=$(run_isolated_git -C "$staged_repo" rev-parse HEAD 2>/dev/null)
+    if test "$staged_head" != "$pinned_commit"; then
+        fail "$tree_desc is at ${staged_head:-an unresolvable commit}; expected $pinned_commit"
+    fi
+    if ! run_isolated_git -C "$staged_repo" diff --quiet \
+        || ! run_isolated_git -C "$staged_repo" diff --cached --quiet; then
+        fail "$tree_desc has tracked modifications after the pinned checkout"
+    fi
+    if ! expected_tree=$(run_isolated_git -C "$staged_repo" rev-parse "$pinned_commit^{tree}" 2>/dev/null); then
+        fail "cannot resolve the pinned tree object for $tree_desc"
+    fi
+    verify_index="$staged_repo/.git/pinned-tree-verify-index"
+    if ! rm -f -- "$verify_index"; then
+        fail "cannot reset the verification index for $tree_desc"
+    fi
+    if ! GIT_INDEX_FILE="$verify_index" run_isolated_git -C "$staged_repo" add -A; then
+        fail "cannot index $tree_desc for verification"
+    fi
+    if ! staged_tree=$(GIT_INDEX_FILE="$verify_index" run_isolated_git -C "$staged_repo" write-tree 2>/dev/null); then
+        fail "cannot hash $tree_desc"
+    fi
+    if test "$staged_tree" != "$expected_tree"; then
+        fail "$tree_desc content $staged_tree does not match pinned tree $expected_tree"
+    fi
+}
+
+stage_pinned_extractor_source() {
+    local origin_repo=$1 dest=$2 pinned_commit=$3 tree_desc=$4
+    if ! run_isolated_git clone -q --no-checkout --no-local --template= -- "$origin_repo" "$dest"; then
+        fail "cannot clone the pinned extractor repository into the staging area"
+    fi
+    if ! run_isolated_git -C "$dest" checkout -q --detach "$pinned_commit" 2>/dev/null; then
+        fail "cannot check out pinned extractor commit $pinned_commit in the staging area"
+    fi
+    assert_staged_tree_matches "$dest" "$pinned_commit" "$tree_desc"
+    assert_no_untracked "$dest" "$tree_desc"
+}
+
+# shellcheck disable=SC2016
+extract_single_sha40() {
+    local file=$1 pattern=$2 sha
+    sha=$(run_rg -U -o -e "$pattern" -r '$1' -- "$file") || return 1
+    test -n "$sha" || return 1
+    test "$(printf '%s\n' "$sha" | wc -l)" -eq 1 || return 1
+    case "$sha" in
+        *[!0-9a-f]*) return 1 ;;
     esac
+    test "${#sha}" -eq 40 || return 1
+    printf '%s\n' "$sha"
+}
+
+# shellcheck disable=SC2016
+assert_readme_pins_consistent() {
+    local readme=$1 table_source table_extractor table_harness checkout_harness checkout_extractor
+    if test ! -f "$readme"; then
+        fail "provenance README is missing: $readme"
+    fi
+    if ! table_source=$(extract_single_sha40 "$readme" \
+        '(?m)^\| Scanned[^|]*\|[^|]*\| `([0-9a-f]{40})` \|$'); then
+        fail "cannot parse a single scanned-source pin from $readme"
+    fi
+    if ! table_extractor=$(extract_single_sha40 "$readme" \
+        '(?m)^\| Extractor[^|]*\|[^|]*\| `([0-9a-f]{40})` \|$'); then
+        fail "cannot parse a single extractor pin from $readme"
+    fi
+    if ! table_harness=$(extract_single_sha40 "$readme" \
+        '(?m)^\| Reproduction harness[^|]*\|[^|]*\| `([0-9a-f]{40})` \|$'); then
+        fail "cannot parse a single harness pin from $readme"
+    fi
+    if ! checkout_harness=$(extract_single_sha40 "$readme" \
+        'git -C /path/to/loom-lattice-habitat checkout \\\n\s+([0-9a-f]{40})\b'); then
+        fail "cannot parse a single harness checkout revision from $readme"
+    fi
+    if ! checkout_extractor=$(extract_single_sha40 "$readme" \
+        'git -C /path/to/habitat-graph checkout \\\n\s+([0-9a-f]{40})\b'); then
+        fail "cannot parse a single extractor checkout revision from $readme"
+    fi
+    if test "$table_source" != "$SOURCE_SHA"; then
+        fail "README scanned-source pin $table_source does not match harness constant $SOURCE_SHA"
+    fi
+    if test "$table_extractor" != "$EXTRACTOR_SHA"; then
+        fail "README extractor pin $table_extractor does not match harness constant $EXTRACTOR_SHA"
+    fi
+    if test "$checkout_extractor" != "$EXTRACTOR_SHA"; then
+        fail "README extractor checkout $checkout_extractor does not match harness constant $EXTRACTOR_SHA"
+    fi
+    if test "$checkout_harness" != "$table_harness"; then
+        fail "README checkout revision $checkout_harness does not match the pinned harness revision $table_harness"
+    fi
 }
 
 run_self_test() {
     local failures=0 fixture_dir line_count st_repo manifest_order expected_order
+    local stage_src stage_prev stage_head stage_detached sha_a sha_b
 
     st_expect_fail() {
         local description=$1
@@ -330,6 +467,80 @@ run_self_test() {
         > "$fixture_dir/ambient/cargo-home-toml/config.toml"
     printf '[build]\nrustflags = ["--cfg", "tampered"]\n' \
         > "$fixture_dir/ambient/cargo-home-legacy/config"
+    stage_src="$fixture_dir/stage/src-repo"
+    if ! mkdir -p "$stage_src/sub" "$fixture_dir/stage/hostile-xdg/git"; then
+        fail "cannot create staging fixture tree"
+    fi
+    if ! git -C "$stage_src" init -q \
+        || ! printf 'tracked\n' > "$stage_src/tracked.txt" \
+        || ! printf 'nested\n' > "$stage_src/sub/nested.txt" \
+        || ! git -C "$stage_src" add -A \
+        || ! git -C "$stage_src" -c user.name=selftest -c user.email=selftest@invalid \
+            -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm stage-one; then
+        fail "cannot create staging source fixture"
+    fi
+    if ! stage_prev=$(git -C "$stage_src" rev-parse HEAD); then
+        fail "cannot resolve first staging fixture commit"
+    fi
+    if ! printf 'tracked v2\n' > "$stage_src/tracked.txt" \
+        || ! git -C "$stage_src" add tracked.txt \
+        || ! git -C "$stage_src" -c user.name=selftest -c user.email=selftest@invalid \
+            -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm stage-two; then
+        fail "cannot advance staging source fixture"
+    fi
+    if ! stage_head=$(git -C "$stage_src" rev-parse HEAD); then
+        fail "cannot resolve second staging fixture commit"
+    fi
+    if ! git -C "$stage_src" checkout -q --detach \
+        || ! printf 'detached\n' > "$stage_src/tracked.txt" \
+        || ! git -C "$stage_src" add tracked.txt \
+        || ! git -C "$stage_src" -c user.name=selftest -c user.email=selftest@invalid \
+            -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm stage-detached; then
+        fail "cannot create detached staging fixture"
+    fi
+    if ! stage_detached=$(git -C "$stage_src" rev-parse HEAD); then
+        fail "cannot resolve detached staging fixture commit"
+    fi
+    if ! printf 'tracked.txt export-ignore\n* eol=crlf\n' > "$stage_src/.git/info/attributes"; then
+        fail "cannot plant hostile origin attributes fixture"
+    fi
+    printf 'tracked v2\n' > "$fixture_dir/stage/expected-tracked.txt"
+    printf '* eol=crlf\ntracked.txt export-ignore\n' > "$fixture_dir/stage/hostile-attributes"
+    printf '[core]\n\tattributesFile = %s\n' "$fixture_dir/stage/hostile-attributes" \
+        > "$fixture_dir/stage/hostile-gitconfig"
+    printf '* eol=crlf\n' > "$fixture_dir/stage/hostile-xdg/git/attributes"
+    if ! ln -s "$fixture_dir/clean" "$fixture_dir/clean-link"; then
+        fail "cannot create self-test directory symlink fixture"
+    fi
+    sha_a="1111111111111111111111111111111111111111"
+    sha_b="2222222222222222222222222222222222222222"
+
+    # shellcheck disable=SC2016
+    st_write_readme_fixture() {
+        {
+            printf '| Scanned `crates/` source | `repo` | `%s` |\n' "$2"
+            printf '| Extractor and redaction policy | `repo` | `%s` |\n' "$3"
+            printf '| Reproduction harness + generated artifacts | `repo` | `%s` |\n' "$4"
+            printf 'git -C /path/to/loom-lattice-habitat checkout \\\n  %s\n' "$5"
+            printf 'git -C /path/to/habitat-graph checkout \\\n  %s\n' "$6"
+        } > "$1"
+    }
+
+    st_write_readme_fixture "$fixture_dir/stage/readme-consistent.md" \
+        "$SOURCE_SHA" "$EXTRACTOR_SHA" "$sha_a" "$sha_a" "$EXTRACTOR_SHA"
+    st_write_readme_fixture "$fixture_dir/stage/readme-stale-checkout.md" \
+        "$SOURCE_SHA" "$EXTRACTOR_SHA" "$sha_a" "$sha_b" "$EXTRACTOR_SHA"
+    st_write_readme_fixture "$fixture_dir/stage/readme-wrong-source.md" \
+        "$sha_b" "$EXTRACTOR_SHA" "$sha_a" "$sha_a" "$EXTRACTOR_SHA"
+    st_write_readme_fixture "$fixture_dir/stage/readme-wrong-extractor-checkout.md" \
+        "$SOURCE_SHA" "$EXTRACTOR_SHA" "$sha_a" "$sha_a" "$sha_b"
+    st_write_readme_fixture "$fixture_dir/stage/readme-missing-checkout.md" \
+        "$SOURCE_SHA" "$EXTRACTOR_SHA" "$sha_a" "" "$EXTRACTOR_SHA"
+    st_write_readme_fixture "$fixture_dir/stage/readme-ambiguous.md" \
+        "$SOURCE_SHA" "$EXTRACTOR_SHA" "$sha_a" "$sha_a" "$EXTRACTOR_SHA"
+    # shellcheck disable=SC2016
+    printf '| Reproduction harness + generated artifacts | `repo` | `%s` |\n' "$sha_b" \
+        >> "$fixture_dir/stage/readme-ambiguous.md"
     printf '{"b":2,"a":1}\n' > "$fixture_dir/receipt-committed.json"
     printf '{\n  "a": 1,\n  "b": 2\n}\n' > "$fixture_dir/receipt-fresh.json"
     printf '{"a":1,"b":3}\n' > "$fixture_dir/receipt-drifted.json"
@@ -471,14 +682,91 @@ run_self_test() {
     st_expect_pass "clean staged build context must pass" \
         assert_no_ambient_cargo_config "$fixture_dir/clean" "$fixture_dir/ambient/cargo-home-clean"
 
-    st_expect_fail "rustup directory override must fail" \
-        assert_toolchain_free_of_directory_override \
-        "1.95.0-x86_64-unknown-linux-gnu (directory override for '$fixture_dir')"
-    st_expect_pass "default toolchain resolution must pass" \
-        assert_toolchain_free_of_directory_override "stable-x86_64-unknown-linux-gnu (default)"
-    st_expect_pass "pinned in-tree toolchain file must pass" \
-        assert_toolchain_free_of_directory_override \
-        "1.95.0-x86_64-unknown-linux-gnu (overridden by '/tmp/repo/rust-toolchain.toml')"
+    st_expect_pass "no rustup overrides must pass" \
+        assert_no_rustup_override_governs "$fixture_dir/clean" "no overrides"
+    st_expect_fail "empty rustup override output must fail closed" \
+        assert_no_rustup_override_governs "$fixture_dir/clean" ""
+    st_expect_fail "unstructured rustup override output must fail closed" \
+        assert_no_rustup_override_governs "$fixture_dir/clean" "overrides are listed elsewhere now"
+    st_expect_fail "rustup override on an ancestor of the build root must fail" \
+        assert_no_rustup_override_governs "$fixture_dir/clean" \
+        "$(printf '%s\t%s' "$fixture_dir" '1.95.0-x86_64-unknown-linux-gnu')"
+    st_expect_fail "padded rustup override on the build root itself must fail" \
+        assert_no_rustup_override_governs "$fixture_dir/clean" \
+        "$(printf '%-60s\t%s' "$fixture_dir/clean" '1.95.0-x86_64-unknown-linux-gnu')"
+    st_expect_fail "rustup override reaching the build root through a symlink must fail" \
+        assert_no_rustup_override_governs "$fixture_dir/clean" \
+        "$(printf '%s\t%s' "$fixture_dir/clean-link" 'stable-x86_64-unknown-linux-gnu')"
+    st_expect_fail "a governing rustup override among unrelated entries must fail" \
+        assert_no_rustup_override_governs "$fixture_dir/clean" \
+        "$(printf '%s\t%s\n%s\t%s' "$fixture_dir/collate" 'stable-x86_64-unknown-linux-gnu' \
+            "$fixture_dir" 'stable-x86_64-unknown-linux-gnu')"
+    st_expect_pass "rustup override on an unrelated directory must pass" \
+        assert_no_rustup_override_governs "$fixture_dir/clean" \
+        "$(printf '%s\t%s' "$fixture_dir/collate" 'stable-x86_64-unknown-linux-gnu')"
+    st_expect_pass "rustup override on a nonexistent directory must pass" \
+        assert_no_rustup_override_governs "$fixture_dir/clean" \
+        "$(printf '%s\t%s' "$fixture_dir/absent-dir" 'stable-x86_64-unknown-linux-gnu')"
+    st_expect_fail "rustup override validation of a missing build root must fail" \
+        assert_no_rustup_override_governs "$fixture_dir/absent-dir" "no overrides"
+
+    st_expect_pass "hostile origin info/attributes must not alter staged bytes" \
+        stage_pinned_extractor_source "$stage_src" "$fixture_dir/stage/dest-info" "$stage_head" \
+        "fixture staged tree"
+    if ! cmp -s "$fixture_dir/stage/dest-info/tracked.txt" "$fixture_dir/stage/expected-tracked.txt"; then
+        printf 'self-test FAIL (staging drift): origin info/attributes altered staged bytes\n' >&2
+        failures=$((failures + 1))
+    fi
+    GIT_CONFIG_GLOBAL="$fixture_dir/stage/hostile-gitconfig" \
+        XDG_CONFIG_HOME="$fixture_dir/stage/hostile-xdg" \
+        st_expect_pass "hostile global git attributes must not alter staged bytes" \
+        stage_pinned_extractor_source "$stage_src" "$fixture_dir/stage/dest-global" "$stage_head" \
+        "fixture staged tree"
+    if ! cmp -s "$fixture_dir/stage/dest-global/tracked.txt" "$fixture_dir/stage/expected-tracked.txt"; then
+        printf 'self-test FAIL (staging drift): global git attributes altered staged bytes\n' >&2
+        failures=$((failures + 1))
+    fi
+    st_expect_pass "staging a commit reachable only from a detached origin HEAD must pass" \
+        stage_pinned_extractor_source "$stage_src" "$fixture_dir/stage/dest-detached" \
+        "$stage_detached" "fixture staged tree"
+    st_expect_fail "staged HEAD drift must fail" \
+        assert_staged_tree_matches "$fixture_dir/stage/dest-info" "$stage_prev" "fixture staged tree"
+    if ! printf 'tampered\n' > "$fixture_dir/stage/dest-info/tracked.txt"; then
+        fail "cannot tamper the staged fixture tree"
+    fi
+    st_expect_fail "staged content tampering must fail" \
+        assert_staged_tree_matches "$fixture_dir/stage/dest-info" "$stage_head" "fixture staged tree"
+    if ! printf 'injected\n' > "$fixture_dir/stage/dest-global/injected.txt"; then
+        fail "cannot inject an untracked file into the staged fixture tree"
+    fi
+    st_expect_fail "an untracked file injected into the staged tree must fail" \
+        assert_staged_tree_matches "$fixture_dir/stage/dest-global" "$stage_head" "fixture staged tree"
+    st_expect_fail "staging an unknown commit must fail" \
+        stage_pinned_extractor_source "$stage_src" "$fixture_dir/stage/dest-unknown" \
+        "0123456789abcdef0123456789abcdef01234567" "fixture staged tree"
+    st_expect_fail "staging into a non-empty destination must fail" \
+        stage_pinned_extractor_source "$stage_src" "$fixture_dir/clean" "$stage_head" \
+        "fixture staged tree"
+    st_expect_fail "staging from a non-repository must fail" \
+        stage_pinned_extractor_source "$fixture_dir/collate" "$fixture_dir/stage/dest-norepo" \
+        "$stage_head" "fixture staged tree"
+
+    st_expect_pass "consistent README pins must pass" \
+        assert_readme_pins_consistent "$fixture_dir/stage/readme-consistent.md"
+    st_expect_fail "stale README checkout pin must fail" \
+        assert_readme_pins_consistent "$fixture_dir/stage/readme-stale-checkout.md"
+    st_expect_fail "README source pin drift must fail" \
+        assert_readme_pins_consistent "$fixture_dir/stage/readme-wrong-source.md"
+    st_expect_fail "README extractor checkout drift must fail" \
+        assert_readme_pins_consistent "$fixture_dir/stage/readme-wrong-extractor-checkout.md"
+    st_expect_fail "README without a parseable harness checkout must fail" \
+        assert_readme_pins_consistent "$fixture_dir/stage/readme-missing-checkout.md"
+    st_expect_fail "ambiguous README harness pins must fail" \
+        assert_readme_pins_consistent "$fixture_dir/stage/readme-ambiguous.md"
+    st_expect_fail "missing README must fail" \
+        assert_readme_pins_consistent "$fixture_dir/stage/readme-absent.md"
+    st_expect_pass "repository README pins must be internally consistent" \
+        assert_readme_pins_consistent "$repo_root/docs/graph/README.md"
 
     if test "$(cd "$fixture_dir" && canonical_existing_directory clean)" \
         != "$(canonical_existing_directory "$fixture_dir/clean")"; then
@@ -555,7 +843,7 @@ while test "$#" -gt 0; do
     esac
 done
 
-for required_tool in awk cargo cat cmp dirname env find git jq ln ls mkdir mktemp rg rm sh sha256sum sort stat tar wc xargs; do
+for required_tool in awk cargo cat cmp dirname env find git jq ln ls mkdir mktemp rg rm sh sha256sum sort stat wc xargs; do
     if ! command -v "$required_tool" >/dev/null 2>&1; then
         fail "required tool is missing from PATH: $required_tool"
     fi
@@ -589,6 +877,7 @@ if ! git -C "$repo_root" diff --quiet -- .gitignore crates \
     fail "source traversal inputs or tracked ignore controls differ from HEAD"
 fi
 assert_no_untracked "$repo_root" "crates/ tree pinned to source commit $SOURCE_SHA" crates
+assert_readme_pins_consistent "$repo_root/docs/graph/README.md"
 
 extractor_head=$(git -C "$extractor_repo" rev-parse HEAD 2>/dev/null)
 if test "$extractor_head" != "$EXTRACTOR_SHA"; then
@@ -629,10 +918,8 @@ if ! mkdir -p "$full_dir" "$update_dir" "$extractor_src" "$cargo_home"; then
     fail "cannot create reproduction subdirectories"
 fi
 
-if ! (set -o pipefail; git -C "$extractor_repo" archive --format=tar "$EXTRACTOR_SHA" \
-    | tar -xf - -C "$extractor_src"); then
-    fail "cannot stage the pinned extractor source tree"
-fi
+stage_pinned_extractor_source "$extractor_repo" "$extractor_src" "$EXTRACTOR_SHA" \
+    "staged extractor tree pinned to $EXTRACTOR_SHA"
 ambient_cargo_home="${CARGO_HOME:-${HOME:+$HOME/.cargo}}"
 for cache_dir in registry git; do
     if test -n "$ambient_cargo_home" && test -d "$ambient_cargo_home/$cache_dir"; then
@@ -643,11 +930,14 @@ for cache_dir in registry git; do
 done
 assert_no_ambient_cargo_config "$extractor_src" "$cargo_home"
 if command -v rustup >/dev/null 2>&1; then
-    if ! staged_toolchain=$(cd "$extractor_src" 2>/dev/null \
-        && run_clean_build_env rustup show active-toolchain 2>&1); then
+    if ! rustup_override_list=$(run_clean_build_env rustup override list 2>/dev/null); then
+        fail "cannot enumerate rustup directory overrides"
+    fi
+    assert_no_rustup_override_governs "$extractor_src" "$rustup_override_list"
+    if ! (cd "$extractor_src" 2>/dev/null \
+        && run_clean_build_env rustup show active-toolchain >/dev/null 2>&1); then
         fail "cannot resolve the active toolchain for the staged extractor build"
     fi
-    assert_toolchain_free_of_directory_override "$staged_toolchain"
 fi
 
 printf 'building extractor %s\n' "$EXTRACTOR_SHA"
