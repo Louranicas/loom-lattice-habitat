@@ -103,6 +103,7 @@ mint_receipt() {
                 {kind: "assert_1_zero_dangling", value: "evaluated"},
                 {kind: "assert_2_reciprocity", value: "evaluated"},
                 {kind: "assert_6_churn_break", value: "evaluated"},
+                {kind: "assert_7_wire_vocabulary", value: "evaluated (NG-1: no undifferentiated all-clear in the emittable freshness wire vocabulary)"},
                 {kind: "assert_3_drift_sla", value: "not_evaluated (no drift model at P0 — lands P2)"},
                 {kind: "assert_4_cache_coherence", value: "not_evaluated (no cache at P0 — lands P1)"},
                 {kind: "assert_5_no_ml_actuation", value: "not_evaluated (no ML at P0 — lands P3)"},
@@ -151,6 +152,26 @@ fi
 if [ "$kill_test_md5" != "$KILL_TEST_MD5_FROZEN" ]; then
     fail_blocked "frozen kill-test oracle drifted: md5($KILL_TEST_FILE)=$kill_test_md5, pinned=$KILL_TEST_MD5_FROZEN — an unadjudicated edit to the grader invalidates the kill-test (Goodhart guard)"
 fi
+
+# ── assert 7 · NG-1: no bare "fresh" in the emittable wire vocabulary (grill r23) ──
+# Ratified by Luke @ 0.A (S1009378-B, mechanism M2 of the ratification package). The
+# property is compile-time-static — the crate's own red-proof test IS the check, so this
+# gate runs it: a deleted / renamed / #[ignore]'d test ⇒ BLOCKED (rc=2), never a silent
+# pass. The module path is verified to select all four ng1_* tests (a substring filter,
+# NOT --exact, which would select zero).
+ng1_out="$(mktemp)"
+if ! cargo test --quiet -p ll-ultramap --lib \
+        resolve::tests::freshness::ng1_wire_vocabulary -- --nocapture \
+        >"$ng1_out" 2>&1; then
+    ng1_err="$(head -c 2000 "$ng1_out")"
+    rm -f "$ng1_out"
+    fail_blocked "NG-1 wire-vocabulary assertion did not pass (grill r23): $ng1_err"
+fi
+if ! grep -Eq 'test result: ok\. [1-9]' "$ng1_out"; then
+    rm -f "$ng1_out"
+    fail_blocked "NG-1 wire-vocabulary test matched 0 cases (renamed/ignored/removed?) — an empty run is NOT a pass"
+fi
+rm -f "$ng1_out"
 
 mkdir -p "$SNAPSHOT_DIR"
 
