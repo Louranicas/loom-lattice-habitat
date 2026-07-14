@@ -361,6 +361,47 @@ pub enum Freshness {
     },
 }
 
+/// The exact serde wire tag (externally-tagged variant name) a [`Freshness`]
+/// value serializes to — the SAME token an organ receives on the emitted frame.
+/// The match is deliberately wildcard-free: a newly added variant will not
+/// compile until its wire tag is named here, so the wire vocabulary can never
+/// silently grow (NG-1's "sequencing law → checked invariant", grill r23). The
+/// regression test `ng1_wire_tag_equals_the_serde_serialization` pins each arm
+/// to serde's own output so the two authorities can never drift.
+///
+/// No production caller lands until the P1 emit-frame does — this is the
+/// primitive the P1-E GATE-ULTRAMAP "no bare `fresh` in the wire vocabulary"
+/// assertion will call. Retained + fully tested now as the ratifiable
+/// foundation (see this module's `ng1_wire_vocabulary` tests).
+#[cfg_attr(not(test), allow(dead_code))]
+#[must_use]
+pub(crate) fn freshness_wire_tag(freshness: &Freshness) -> &'static str {
+    match freshness {
+        Freshness::FreshAtHead => "FreshAtHead",
+        Freshness::FreshInWorkTree => "FreshInWorkTree",
+        Freshness::StaleButAudited { .. } => "StaleButAudited",
+        Freshness::Unversioned { .. } => "Unversioned",
+        Freshness::InFlight => "InFlight",
+        Freshness::Dangling => "Dangling",
+        Freshness::SurfaceUnavailable => "SurfaceUnavailable",
+        Freshness::Tombstoned { .. } => "Tombstoned",
+    }
+}
+
+/// NG-1 predicate (grill r23): is `tag` an *undifferentiated* all-clear — the
+/// legacy bare `Fresh`/`fresh` stamp the source-mode split abolished, which an
+/// organ could mistake a working-tree-only agreement for committed authority?
+/// The P1-E gate asserts this is `false` for every tag the crate can emit; the
+/// two live all-clears ([`Freshness::FreshAtHead`], [`Freshness::FreshInWorkTree`])
+/// each carry their source IN the tag and are therefore NOT undifferentiated.
+///
+/// See [`freshness_wire_tag`] for why there is no production caller yet.
+#[cfg_attr(not(test), allow(dead_code))]
+#[must_use]
+pub(crate) fn is_undifferentiated_all_clear_wire_tag(tag: &str) -> bool {
+    tag.eq_ignore_ascii_case("fresh")
+}
+
 // ============================================================================
 // Resolution / AttestingEdge / InferredRef / ResolveResult.
 // ============================================================================
@@ -2797,6 +2838,97 @@ mod tests {
                     head_json, wt_json,
                     "FreshAtHead and FreshInWorkTree must never share one wire representation"
                 );
+            }
+        }
+
+        // ==================================================================
+        // freshness::ng1_wire_vocabulary — NG-1 (grill r23) at the wire level.
+        // Part (a) of NG-1 ("legacy stamps are type-unrepresentable") is
+        // enforced by `Freshness` having no bare `Fresh` variant at all. These
+        // pin part (b): the emitted WIRE vocabulary carries the SOURCE of every
+        // all-clear in the tag, so no organ can read a working-tree-only
+        // agreement as committed authority — and they are the red-proof the
+        // P1-E GATE-ULTRAMAP "no bare `fresh` in the wire vocabulary" assertion
+        // ratifies. `cargo test -p ll-ultramap freshness::ng1_wire_vocabulary`.
+        // ==================================================================
+        mod ng1_wire_vocabulary {
+            use super::super::commit_id;
+            use crate::resolve::{freshness_wire_tag, is_undifferentiated_all_clear_wire_tag, Freshness};
+
+            const HEX_A: &str = "0123456789abcdef0123456789abcdef01234567";
+            const HEX_B: &str = "fedcba9876543210fedcba9876543210fedcba98";
+
+            /// One representative of EVERY `Freshness` variant — the complete
+            /// vocabulary the crate can emit. `freshness_wire_tag`'s wildcard-free
+            /// match guarantees this list stays exhaustive: add a variant and the
+            /// helper stops compiling until it is named, at which point this test
+            /// battery covers it too.
+            fn every_emittable_variant() -> Vec<Freshness> {
+                vec![
+                    Freshness::FreshAtHead,
+                    Freshness::FreshInWorkTree,
+                    Freshness::StaleButAudited { as_of: commit_id(HEX_A) },
+                    Freshness::Unversioned { resolved_at: "at-HEAD".to_string(), token: String::new() },
+                    Freshness::InFlight,
+                    Freshness::Dangling,
+                    Freshness::SurfaceUnavailable,
+                    Freshness::Tombstoned { deleted_in: commit_id(HEX_B) },
+                ]
+            }
+
+            #[test]
+            fn ng1_no_emittable_variant_is_an_undifferentiated_all_clear() {
+                // THE invariant NG-1 asserts: nothing the crate can put on the
+                // wire is a bare, undifferentiated `Fresh`.
+                for variant in every_emittable_variant() {
+                    let tag = freshness_wire_tag(&variant);
+                    assert!(
+                        !is_undifferentiated_all_clear_wire_tag(tag),
+                        "wire tag {tag:?} is an undifferentiated all-clear — the bare `Fresh` NG-1 abolished"
+                    );
+                }
+            }
+
+            #[test]
+            fn ng1_wire_tag_equals_the_serde_serialization() {
+                // The gate-facing helper and serde must name the SAME token, or
+                // the gate would assert an invariant over bytes the organ never
+                // actually receives. Unit variants serialize as `"Tag"`; struct
+                // variants as `{"Tag":{...}}` — in both, `Tag` is the wire tag.
+                for variant in every_emittable_variant() {
+                    let helper_tag = freshness_wire_tag(&variant);
+                    let json = serde_json::to_string(&variant).expect("serialize freshness");
+                    let unit_form = format!("\"{helper_tag}\"");
+                    let struct_form = format!("{{\"{helper_tag}\":");
+                    assert!(
+                        json == unit_form || json.starts_with(&struct_form),
+                        "wire tag {helper_tag:?} does not match serde output {json:?} — the two authorities drifted"
+                    );
+                }
+            }
+
+            #[test]
+            fn ng1_the_two_all_clears_carry_their_source_and_are_distinct() {
+                // The only two all-clears are source-qualified and distinguishable.
+                let head = freshness_wire_tag(&Freshness::FreshAtHead);
+                let work = freshness_wire_tag(&Freshness::FreshInWorkTree);
+                assert_ne!(head, work, "the two all-clears must be distinct on the wire");
+                assert!(!is_undifferentiated_all_clear_wire_tag(head));
+                assert!(!is_undifferentiated_all_clear_wire_tag(work));
+                assert!(head.contains("Head") && work.contains("WorkTree"), "each all-clear must name its source");
+            }
+
+            #[test]
+            fn ng1_the_predicate_flags_the_legacy_bare_fresh_a_reintroduction_would_emit() {
+                // The mutation guard: were a bare `Fresh` variant reintroduced,
+                // it would serialize to `"Fresh"` — and the predicate MUST flag
+                // it (any case), while never flagging the source-qualified tags.
+                assert!(is_undifferentiated_all_clear_wire_tag("Fresh"), "the legacy bare stamp must be caught");
+                assert!(is_undifferentiated_all_clear_wire_tag("fresh"), "lower-case bare stamp must be caught");
+                assert!(is_undifferentiated_all_clear_wire_tag("FRESH"), "upper-case bare stamp must be caught");
+                assert!(!is_undifferentiated_all_clear_wire_tag("FreshAtHead"));
+                assert!(!is_undifferentiated_all_clear_wire_tag("FreshInWorkTree"));
+                assert!(!is_undifferentiated_all_clear_wire_tag("StaleButAudited"));
             }
         }
 
