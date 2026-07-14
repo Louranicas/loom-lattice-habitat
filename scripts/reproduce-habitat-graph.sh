@@ -2,7 +2,8 @@
 # Reproduce the canonical Loom Lattice graph from exact source and extractor revisions.
 #
 # This script is intentionally fail-closed without `set -e`: every fallible command is checked
-# explicitly so a valid no-match from rg cannot terminate the run or be mistaken for success.
+# explicitly, every counted value is validated as an integer before comparison, and a valid
+# rg no-match is distinguished from a missing tool or scan error so neither can pass as success.
 
 SOURCE_SHA="17570d5c3c1f6f867cdd3e81e3a17143565067cc"
 EXTRACTOR_SHA="4479bbd0a26812953d33101ba24587e464bbf104"
@@ -11,6 +12,7 @@ EXPECTED_EDGES=11606
 EXPECTED_COMMUNITIES=9484
 EXPECTED_INPUTS=334
 EXPECTED_REDACTIONS=6
+EXPECTED_VAULT_FILES=10638
 EXPECTED_VAULT_LOCK=".habitat-graph-vault.output-lock"
 EXPECTED_VAULT_LOCK_SIGNATURE="habitat-graph.generated-directory-lock.v1"
 
@@ -22,14 +24,239 @@ fi
 repo_root=$(CDPATH='' cd -- "$script_dir/.." 2>/dev/null && pwd)
 extractor_repo="${HABITAT_GRAPH_REPO:-$repo_root/../habitat-graph}"
 staging=""
+verify_receipt=""
+self_test=0
 
 usage() {
     printf '%s\n' \
         "usage: scripts/reproduce-habitat-graph.sh [--extractor-repo PATH] [--staging PATH]" \
+        "                                          [--verify-against RECEIPT] [--self-test]" \
         "" \
         "Defaults:" \
         "  --extractor-repo  ../habitat-graph (or HABITAT_GRAPH_REPO)" \
-        "  --staging         fresh /tmp directory"
+        "  --staging         fresh /tmp directory" \
+        "" \
+        "Options:" \
+        "  --verify-against  after reproduction, compare the fresh receipt against RECEIPT" \
+        "                    as canonicalized JSON; read-only, neither file is written" \
+        "  --self-test       run bounded regressions for the fail-closed guards and exit"
+}
+
+fail() {
+    printf 'error: %s\n' "$1" >&2
+    exit 1
+}
+
+is_uint() {
+    case "$1" in
+        '' | *[!0-9]*) return 1 ;;
+    esac
+    return 0
+}
+
+check_count() {
+    if ! is_uint "$2"; then
+        fail "$1 is not a non-negative integer: '$2'"
+    fi
+    if test "$2" -ne "$3"; then
+        fail "$1 $2 != $3"
+    fi
+}
+
+require_sha256() {
+    case "$2" in
+        '' | *[!0-9a-f]*) fail "$1 is not a lowercase sha256 digest: '$2'" ;;
+    esac
+    if test "${#2}" -ne 64; then
+        fail "$1 is not a lowercase sha256 digest: '$2'"
+    fi
+}
+
+count_matches_in_file() {
+    local count status
+    count=$(rg --count-matches -F -- "$1" "$2")
+    status=$?
+    case "$status" in
+        0) printf '%s\n' "$count" ;;
+        1) printf '0\n' ;;
+        *) return 1 ;;
+    esac
+}
+
+count_lines_matching() {
+    local count status
+    count=$(rg -c -- "$1")
+    status=$?
+    case "$status" in
+        0) printf '%s\n' "$count" ;;
+        1) printf '0\n' ;;
+        *) return 1 ;;
+    esac
+}
+
+assert_label_absent_in_content() {
+    local label=$1 status
+    shift
+    rg -F -q --hidden --no-ignore -- "$label" "$@"
+    status=$?
+    case "$status" in
+        0) fail "raw secret-pattern label survived a public projection: $label" ;;
+        1) ;;
+        *) fail "raw-label content scan failed with rg exit $status: $label" ;;
+    esac
+}
+
+assert_label_absent_in_filenames() {
+    local label=$1 dir=$2 hits
+    if ! hits=$(/usr/bin/find "$dir" -name "*${label}*" -print); then
+        fail "raw-label filename scan failed under $dir: $label"
+    fi
+    if test -n "$hits"; then
+        fail "raw secret-pattern label survived in a vault filename: $label"
+    fi
+}
+
+validate_receipt_input() {
+    if test -L "$1"; then
+        fail "verification receipt must not be a symlink: $1"
+    fi
+    if test ! -f "$1"; then
+        fail "verification receipt is missing or not a regular file: $1"
+    fi
+    if ! jq -e 'type == "object"' "$1" >/dev/null 2>&1; then
+        fail "verification receipt is not a valid JSON object: $1"
+    fi
+}
+
+assert_receipts_match() {
+    local committed_canon fresh_canon
+    if ! committed_canon=$(jq -cS '.' "$1"); then
+        fail "cannot canonicalize verification receipt: $1"
+    fi
+    if ! fresh_canon=$(jq -cS '.' "$2"); then
+        fail "cannot canonicalize fresh receipt: $2"
+    fi
+    if test "$committed_canon" != "$fresh_canon"; then
+        fail "fresh receipt $2 does not match verification receipt $1"
+    fi
+}
+
+run_self_test() {
+    local failures=0 fixture_dir line_count
+
+    st_expect_fail() {
+        local description=$1
+        shift
+        if ("$@") >/dev/null 2>&1; then
+            printf 'self-test FAIL (guard fell open): %s\n' "$description" >&2
+            failures=$((failures + 1))
+        fi
+    }
+
+    st_expect_pass() {
+        local description=$1
+        shift
+        if ! ("$@") >/dev/null 2>&1; then
+            printf 'self-test FAIL (guard rejected a valid state): %s\n' "$description" >&2
+            failures=$((failures + 1))
+        fi
+    }
+
+    st_expect_count() {
+        local description=$1 expected=$2 actual
+        shift 2
+        if ! actual=$("$@" 2>/dev/null) || test "$actual" != "$expected"; then
+            printf 'self-test FAIL (wrong count): %s\n' "$description" >&2
+            failures=$((failures + 1))
+        fi
+    }
+
+    if ! fixture_dir=$(mktemp -d /tmp/loom-lattice-graph-selftest-XXXXXX); then
+        fail "cannot create self-test fixture directory"
+    fi
+    if ! mkdir -p "$fixture_dir/content-leak" "$fixture_dir/name-leak" "$fixture_dir/clean"; then
+        fail "cannot create self-test fixture tree"
+    fi
+    printf 'alpha [REDACTED:api_key] beta [REDACTED:api_key]\n' > "$fixture_dir/clean/marked.txt"
+    printf 'clean body\n' > "$fixture_dir/clean/note.md"
+    printf 'leaky_raw_label body\n' > "$fixture_dir/content-leak/.hidden-note"
+    printf 'clean body\n' > "$fixture_dir/name-leak/leaky_raw_label.md"
+    printf '{"b":2,"a":1}\n' > "$fixture_dir/receipt-committed.json"
+    printf '{\n  "a": 1,\n  "b": 2\n}\n' > "$fixture_dir/receipt-fresh.json"
+    printf '{"a":1,"b":3}\n' > "$fixture_dir/receipt-drifted.json"
+    printf 'not json\n' > "$fixture_dir/receipt-invalid.json"
+    printf '42\n' > "$fixture_dir/receipt-scalar.json"
+    if ! ln -s receipt-committed.json "$fixture_dir/receipt-symlink.json"; then
+        fail "cannot create self-test symlink fixture"
+    fi
+
+    st_expect_fail "empty count comparison must fail closed" check_count "fixture count" "" 6
+    st_expect_fail "non-numeric count comparison must fail closed" check_count "fixture count" "10a" 6
+    st_expect_fail "negative count comparison must fail closed" check_count "fixture count" "-6" 6
+    st_expect_fail "mismatched count must fail" check_count "fixture count" 5 6
+    st_expect_pass "matching count must pass" check_count "fixture count" 6 6
+
+    st_expect_fail "empty digest must fail closed" require_sha256 "fixture digest" ""
+    st_expect_fail "malformed digest must fail closed" require_sha256 "fixture digest" "zz15c8f4"
+    st_expect_fail "truncated digest must fail closed" require_sha256 "fixture digest" "ae15c8f4"
+    st_expect_pass "valid digest must pass" require_sha256 "fixture digest" \
+        "ae15c8f4b33f0b93f87bc63bd5b770f4a206af7c1fc9371aae5fbca9add3c1e5"
+
+    st_expect_count "marker occurrences count per match, not per line" 2 \
+        count_matches_in_file '[REDACTED:api_key]' "$fixture_dir/clean/marked.txt"
+    st_expect_count "zero marker occurrences count as 0" 0 \
+        count_matches_in_file '[REDACTED:api_key]' "$fixture_dir/clean/note.md"
+    st_expect_fail "marker scan on a missing file must fail" \
+        count_matches_in_file '[REDACTED:api_key]' "$fixture_dir/absent.txt"
+
+    if ! line_count=$(printf 'REDACTED_api_key_n1.md\nREDACTED_api_key_n2.md\n' \
+        | count_lines_matching '^REDACTED_api_key_n[0-9]+\.md$') || test "$line_count" != 2; then
+        printf 'self-test FAIL (wrong count): matching filename lines must be counted\n' >&2
+        failures=$((failures + 1))
+    fi
+    if ! line_count=$(printf 'other.md\n' \
+        | count_lines_matching '^REDACTED_api_key_n[0-9]+\.md$') || test "$line_count" != 0; then
+        printf 'self-test FAIL (guard fell open): zero matching filename lines must count as 0\n' >&2
+        failures=$((failures + 1))
+    fi
+
+    st_expect_fail "raw label in hidden file content must fail" \
+        assert_label_absent_in_content leaky_raw_label "$fixture_dir/content-leak"
+    st_expect_pass "clean tree content scan must pass" \
+        assert_label_absent_in_content leaky_raw_label "$fixture_dir/clean"
+    st_expect_fail "content scan of a missing path must fail" \
+        assert_label_absent_in_content leaky_raw_label "$fixture_dir/absent-dir"
+
+    st_expect_fail "raw label in a filename must fail" \
+        assert_label_absent_in_filenames leaky_raw_label "$fixture_dir/name-leak"
+    st_expect_pass "clean tree filename scan must pass" \
+        assert_label_absent_in_filenames leaky_raw_label "$fixture_dir/clean"
+    st_expect_fail "filename scan of a missing path must fail" \
+        assert_label_absent_in_filenames leaky_raw_label "$fixture_dir/absent-dir"
+
+    st_expect_fail "missing receipt must be rejected" \
+        validate_receipt_input "$fixture_dir/receipt-absent.json"
+    st_expect_fail "directory receipt must be rejected" \
+        validate_receipt_input "$fixture_dir"
+    st_expect_fail "symlink receipt must be rejected" \
+        validate_receipt_input "$fixture_dir/receipt-symlink.json"
+    st_expect_fail "invalid JSON receipt must be rejected" \
+        validate_receipt_input "$fixture_dir/receipt-invalid.json"
+    st_expect_fail "non-object JSON receipt must be rejected" \
+        validate_receipt_input "$fixture_dir/receipt-scalar.json"
+    st_expect_pass "regular JSON object receipt must be accepted" \
+        validate_receipt_input "$fixture_dir/receipt-committed.json"
+    st_expect_pass "receipt comparison must canonicalize key order and whitespace" \
+        assert_receipts_match "$fixture_dir/receipt-committed.json" "$fixture_dir/receipt-fresh.json"
+    st_expect_fail "drifted receipt values must be rejected" \
+        assert_receipts_match "$fixture_dir/receipt-committed.json" "$fixture_dir/receipt-drifted.json"
+
+    rm -rf -- "$fixture_dir"
+
+    if test "$failures" -ne 0; then
+        fail "self-test found $failures fail-open regression(s)"
+    fi
+    printf 'self-test: all fail-closed guard regressions passed\n'
 }
 
 while test "$#" -gt 0; do
@@ -50,6 +277,18 @@ while test "$#" -gt 0; do
             staging=$2
             shift 2
             ;;
+        --verify-against)
+            if test "$#" -lt 2; then
+                printf '%s\n' "error: --verify-against requires a receipt path" >&2
+                exit 2
+            fi
+            verify_receipt=$2
+            shift 2
+            ;;
+        --self-test)
+            self_test=1
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -62,10 +301,23 @@ while test "$#" -gt 0; do
     esac
 done
 
-fail() {
-    printf 'error: %s\n' "$1" >&2
-    exit 1
-}
+for required_tool in awk cargo cat cmp git jq ln ls mkdir mktemp rg rm sha256sum sort stat wc xargs; do
+    if ! command -v "$required_tool" >/dev/null 2>&1; then
+        fail "required tool is missing from PATH: $required_tool"
+    fi
+done
+if test ! -x /usr/bin/find; then
+    fail "required tool is missing: /usr/bin/find"
+fi
+
+if test "$self_test" -eq 1; then
+    run_self_test
+    exit 0
+fi
+
+if test -n "$verify_receipt"; then
+    validate_receipt_input "$verify_receipt"
+fi
 
 if test ! -d "$repo_root/.git" && test ! -f "$repo_root/.git"; then
     fail "Loom repository metadata not found at $repo_root"
@@ -80,6 +332,12 @@ if test "$source_object" != "$SOURCE_SHA"; then
 fi
 if ! git -C "$repo_root" diff --quiet "$SOURCE_SHA" -- crates; then
     fail "current crates/ tree differs from source commit $SOURCE_SHA"
+fi
+if ! untracked_crates=$(git -C "$repo_root" ls-files --others --exclude-standard -- crates); then
+    fail "cannot enumerate untracked files under crates/"
+fi
+if test -n "$untracked_crates"; then
+    fail "crates/ tree contains untracked files absent from source commit $SOURCE_SHA"
 fi
 
 extractor_head=$(git -C "$extractor_repo" rev-parse HEAD 2>/dev/null)
@@ -144,11 +402,11 @@ communities=$(jq '[.nodes[].community | select(. != null)] | unique | length' "$
 inputs=$(jq '.manifest.inputs | length' "$update_dir/docs/.habitat-graph-state.json")
 redactions=$(jq '[.nodes[] | select(.label == "[REDACTED:api_key]")] | length' "$full_dir/docs/graph.json")
 
-if test "$nodes" -ne "$EXPECTED_NODES"; then fail "node count $nodes != $EXPECTED_NODES"; fi
-if test "$edges" -ne "$EXPECTED_EDGES"; then fail "edge count $edges != $EXPECTED_EDGES"; fi
-if test "$communities" -ne "$EXPECTED_COMMUNITIES"; then fail "community count $communities != $EXPECTED_COMMUNITIES"; fi
-if test "$inputs" -ne "$EXPECTED_INPUTS"; then fail "input count $inputs != $EXPECTED_INPUTS"; fi
-if test "$redactions" -ne "$EXPECTED_REDACTIONS"; then fail "redaction count $redactions != $EXPECTED_REDACTIONS"; fi
+check_count "node count" "$nodes" "$EXPECTED_NODES"
+check_count "edge count" "$edges" "$EXPECTED_EDGES"
+check_count "community count" "$communities" "$EXPECTED_COMMUNITIES"
+check_count "input count" "$inputs" "$EXPECTED_INPUTS"
+check_count "redaction count" "$redactions" "$EXPECTED_REDACTIONS"
 
 if ! jq -e '
   ([.nodes[] | select(.label == "run_scan_cli")][0]) as $run |
@@ -170,19 +428,22 @@ raw_labels=(
     "secrets_scan_flags_raw_api_key_literal"
 )
 for raw_label in "${raw_labels[@]}"; do
-    if rg -F -q -- "$raw_label" "$full_dir/docs/graph.json" "$full_dir/docs/graph.html" "$full_dir/docs/graph.svg" "$full_dir/vault"; then
-        fail "raw secret-pattern label survived a public projection: $raw_label"
-    fi
+    assert_label_absent_in_content "$raw_label" \
+        "$full_dir/docs/graph.json" "$full_dir/docs/graph.html" "$full_dir/docs/graph.svg" \
+        "$full_dir/vault"
+    assert_label_absent_in_filenames "$raw_label" "$full_dir/vault"
 done
 
-svg_redactions=$(rg -o -F '[REDACTED:api_key]' "$full_dir/docs/graph.svg" | wc -l)
-vault_redaction_files=$(/usr/bin/find "$full_dir/vault" -maxdepth 1 -type f -printf '%f\n' | rg -c '^REDACTED_api_key_n[0-9]+\.md$')
-if test "$svg_redactions" -ne "$EXPECTED_REDACTIONS"; then
-    fail "SVG redaction count $svg_redactions != $EXPECTED_REDACTIONS"
+if ! svg_redactions=$(count_matches_in_file '[REDACTED:api_key]' "$full_dir/docs/graph.svg"); then
+    fail "SVG redaction scan failed"
 fi
-if test "$vault_redaction_files" -ne "$EXPECTED_REDACTIONS"; then
-    fail "vault redaction filename count $vault_redaction_files != $EXPECTED_REDACTIONS"
+check_count "SVG redaction count" "$svg_redactions" "$EXPECTED_REDACTIONS"
+
+if ! vault_redaction_files=$(/usr/bin/find "$full_dir/vault" -maxdepth 1 -type f -printf '%f\n' \
+    | count_lines_matching '^REDACTED_api_key_n[0-9]+\.md$'); then
+    fail "vault redaction filename scan failed"
 fi
+check_count "vault redaction filename count" "$vault_redaction_files" "$EXPECTED_REDACTIONS"
 
 vault_lock="$full_dir/vault/$EXPECTED_VAULT_LOCK"
 if test ! -f "$vault_lock"; then
@@ -198,33 +459,41 @@ fi
 
 # The lock serializes writers but is not a generated public artifact. Hash only the manifest-owned
 # vault projection so a fresh extractor process and a checked-in artifact have the same tree.
-(
+if ! (
     cd "$full_dir/vault" || exit 1
-    /usr/bin/find . -type f ! -path "./$EXPECTED_VAULT_LOCK" -print0 | sort -z | xargs -0 sha256sum
-) > "$full_dir/vault.sha256"
-if test "$?" -ne 0; then
+    set -o pipefail
+    /usr/bin/find . -type f ! -path "./$EXPECTED_VAULT_LOCK" -print0 | sort -z | xargs -0 -r sha256sum
+) > "$full_dir/vault.sha256"; then
     fail "vault tree hash generation failed"
 fi
 vault_files=$(wc -l < "$full_dir/vault.sha256")
-if test "$vault_files" -ne 10638; then
-    fail "public vault file count $vault_files != 10638"
-fi
+check_count "public vault file count" "$vault_files" "$EXPECTED_VAULT_FILES"
 
-(
+if ! (
     cd "$full_dir/docs" || exit 1
     sha256sum graph.json GRAPH_REPORT.md graph.html graph.svg
-) > "$full_dir/artifacts.sha256"
-if test "$?" -ne 0; then
+) > "$full_dir/artifacts.sha256"; then
     fail "artifact hash generation failed"
 fi
-manifest_fingerprint=$(jq -cS '.manifest' "$update_dir/docs/.habitat-graph-state.json" | sha256sum | awk '{print $1}')
-vault_fingerprint=$(sha256sum "$full_dir/vault.sha256" | awk '{print $1}')
+if ! manifest_fingerprint=$(jq -ceS '.manifest' "$update_dir/docs/.habitat-graph-state.json" \
+    | sha256sum | awk '{print $1}'; exit "${PIPESTATUS[0]}"); then
+    fail "manifest fingerprint extraction failed"
+fi
+require_sha256 "manifest fingerprint" "$manifest_fingerprint"
+if ! vault_fingerprint=$(sha256sum "$full_dir/vault.sha256" \
+    | awk '{print $1}'; exit "${PIPESTATUS[0]}"); then
+    fail "vault fingerprint computation failed"
+fi
+require_sha256 "vault fingerprint" "$vault_fingerprint"
 sidecar_mode=$(stat -c '%a' "$update_dir/docs/.habitat-graph-state.json")
 if test "$sidecar_mode" != "600"; then
     fail "incremental sidecar mode $sidecar_mode != 600"
 fi
 
-artifact_json=$(awk '{printf "%s\"%s\":\"%s\"", sep, $2, $1; sep=","}' "$full_dir/artifacts.sha256")
+if ! artifact_json=$(awk '{printf "%s\"%s\":\"%s\"", sep, $2, $1; sep=","}' "$full_dir/artifacts.sha256") \
+    || test -z "$artifact_json"; then
+    fail "artifact hash table extraction failed"
+fi
 if ! jq -n \
     --arg source_sha "$SOURCE_SHA" \
     --arg extractor_sha "$EXTRACTOR_SHA" \
@@ -250,6 +519,11 @@ if ! jq -n \
       verdict: "PASS"
     }' > "$staging/receipt.json"; then
     fail "receipt generation failed"
+fi
+
+if test -n "$verify_receipt"; then
+    assert_receipts_match "$verify_receipt" "$staging/receipt.json"
+    printf 'receipt-verified: fresh receipt matches %s\n' "$verify_receipt"
 fi
 
 printf 'PASS: %s nodes / %s edges / %s communities; %s inputs; %s redactions\n' \
