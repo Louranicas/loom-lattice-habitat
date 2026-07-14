@@ -251,15 +251,92 @@
 //! running total of ADMITTED `.rs` files across the whole walk), both
 //! refusing DURING their respective operation rather than after.
 //!
-//! [`MAX_TOTAL_CODE_FILES`] is deliberately a plain `usize` threaded as an
-//! explicit parameter through [`collect_rs_files_via_fd`]/
-//! [`collect_rs_file_bytes`]'s own internal `_capped` variant, rather than
-//! hard-coded at the call site — this crate's own test suite injects a far
-//! smaller value directly to prove the refusal fires at a real,
-//! small-scale boundary without needing to materialize the real ceiling's
-//! worth of scratch files on disk (see this module's own H7 test group).
-//! [`CodeExtractor::extract`]'s own production call site always passes the
-//! real [`MAX_TOTAL_CODE_FILES`] constant.
+//! [`MAX_TOTAL_CODE_FILES`] is the running file-COUNT ceiling
+//! [`collect_member_rs_files_capped`] enforces across the whole discovered
+//! file set (see that function's own doc for the P1-A seam-routed
+//! enforcement point, which superseded the fd-walk this paragraph
+//! originally described).
+//!
+//! # P1-A amendment — the `.rs`-discovery walk now routes through the
+//! # `SnapshotSource` seam; three disclosed fail-closed deltas
+//!
+//! [`CodeExtractor::extract`]'s own `.rs`-discovery walk (H1/L1#3/L4#5/H5a/
+//! H7 above all originally described a hand-rolled, fd-threaded recursive
+//! descent this module owned outright) now delegates to
+//! [`crate::extract::snapshot_source::WorkTreeSource::enumerate_pruned`]
+//! (via [`collect_member_rs_files_capped`]) — the seam every other
+//! extractor in this crate (`census`/`just`/`runbook`/`receipt`) already
+//! routes through. [`crate::extract::committed`] — this extractor's own
+//! [`CodeExtractor::extract_committed`] — is deliberately UNCHANGED (see
+//! that method's own doc for why [`crate::extract::snapshot_source::
+//! HeadSource`] is never wired to it this tranche). The pre-seam and
+//! seam-routed walks agree on every OBSERVABLE outcome for any real habitat
+//! tree (the seam's own pruning happens at the same point in the descent,
+//! before ever touching a pruned entry — see [`crate::extract::
+//! snapshot_source`]'s own "P1-A worktree seam conversion" doc amendment),
+//! but three fail-closed CEILINGS/behaviors legitimately moved, all in the
+//! SAFER (refuse-more) direction, all honestly disclosed here rather than
+//! silently inherited:
+//!
+//! 1. **Directory-descent depth ceiling: 256 (the former `MAX_CODE_DIR_DEPTH`)
+//!    → 64** (`crate::extract::snapshot_source::MAX_ENUMERATE_DEPTH`, the
+//!    seam's own shared ceiling for every source it enumerates). Real
+//!    habitat trees nest roughly 20 directories deep — comfortably under
+//!    both ceilings — so this narrowing is unobservable for any legitimate
+//!    tree; only a deliberately pathological, 65-plus-level-deep chain
+//!    would now be refused where it previously was not.
+//! 2. **Breadth ceiling: 1,000,000 directories (the former `MAX_CODE_DIRS`)
+//!    → 200,000 TOTAL admitted paths** (`crate::extract::snapshot_source::
+//!    MAX_ENUMERATE_TOTAL_PATHS` — a differently-shaped ceiling: a count of
+//!    every path the walk admits, not merely the directories it descends
+//!    into). Real habitat trees hold a few thousand directories and a few
+//!    hundred thousand paths at most, well under both ceilings.
+//! 3. **A symlinked subdirectory NOT named by [`should_skip_dir_name`]:
+//!    silently skipped (pre-seam) → a hard [`UltramapError::UnsafeTarget`]
+//!    refusal of the WHOLE extraction (seam-routed).** The pre-seam walk's
+//!    own dir-or-leaf probe (`open_dir_at` failing for any reason —
+//!    symlink, or an ordinary non-`.rs` file blocking the directory
+//!    component) silently moved on to the next sibling with no recursion
+//!    and no admission; [`crate::extract::snapshot_source::
+//!    enumerate_worktree_dir`]'s own probe instead distinguishes a
+//!    symlink specifically and propagates [`UltramapError::UnsafeTarget`]
+//!    for it, matching every other [`crate::extract::snapshot_source::
+//!    SnapshotSource`]-routed surface in this crate. A workspace member
+//!    root containing a stray, non-pruned symlinked directory (never a
+//!    legitimate shape for real Rust source) now refuses extraction
+//!    outright instead of silently omitting that one subtree's `.rs`
+//!    files from the graph.
+//!
+//! Separately (not a ceiling delta, a budget ENFORCEMENT-POINT delta): the
+//! per-file [`MAX_CODE_FILE_BYTES`] check now runs AFTER
+//! [`crate::extract::snapshot_source::SnapshotSource::read`] returns (bounded
+//! to the looser, generic 16 MiB [`crate::fdio::DEFAULT_MAX_READ_BYTES`]
+//! ceiling), rather than at the `read(2)` syscall boundary itself — a file
+//! between 1 MiB and 16 MiB is now fully buffered before being refused,
+//! where the pre-seam fd-walk refused mid-read. The fail-CLOSED guarantee is
+//! identical either way (a file exceeding [`MAX_CODE_FILE_BYTES`] is never
+//! admitted into the extraction); only the amount of I/O performed before
+//! that refusal fires changed. See [`collect_member_rs_files_capped`]'s own
+//! doc for where this check now runs.
+//!
+//! The pre-seam fd-walk's own TOCTOU hardening (L1#3 above: threading one
+//! already-open directory fd through the ENTIRE recursive descent, so an
+//! already-visited ancestor's name is never re-resolved from a pathname a
+//! concurrent local writer could have swapped in the interim) is NOT
+//! reproduced by the seam-routed walk: [`crate::repo::ReadCapability`]'s own
+//! `read_dir`/`read_file` each independently re-resolve every path
+//! component from this capability's pinned root on every call, rather than
+//! threading a single fd forward across the whole recursion. This is not a
+//! NEW regression introduced by this amendment — every other
+//! `SnapshotSource`-routed extractor in this crate (`census`/`just`/
+//! `runbook`/`receipt`) already accepted this same seam-level property in
+//! earlier P1-A steps; this extractor's own live `.rs` walk now joins them,
+//! rather than remaining the one hold-out still carrying its own
+//! independent, stronger-but-unshared hardening. The dedicated regression
+//! this property motivated (`collect_rs_files_via_fd_is_immune_to_a_post_
+//! listing_directory_swap`) exercised a mechanism that no longer exists on
+//! this path and has been removed rather than left asserting on dead code —
+//! disclosed here, not silently dropped.
 //!
 //! # R-P0-2 r12/FC-5 amendment — the mechanical self-inclusion gate (D-SELF)
 //!
@@ -379,16 +456,25 @@
 //!
 //! # Read-only
 //!
-//! Every `.rs` file this extractor reads is opened via
-//! [`crate::fdio::read_file_no_follow`] (fd-relative, `O_NOFOLLOW`) after a
-//! fully fd-threaded directory descent (never a re-resolved pathname) — a
-//! symlinked source file or directory is refused
-//! ([`crate::error::UltramapError::UnsafeTarget`]), never followed. This
-//! extractor never opens a file for writing; `fdio.rs` exposes no write
-//! path at all (`DESIGN_ULTRAMAP_P0.md` §8's write-impossibility law).
+//! Every `.rs` file [`CodeExtractor::extract`] reads is opened via
+//! [`crate::extract::snapshot_source::WorkTreeSource::read`] (a fd-relative,
+//! `O_NOFOLLOW` pass-through to [`crate::repo::ReadCapability::read_file`] —
+//! see the P1-A amendment above for exactly how this differs from the
+//! pre-seam fd-walk this paragraph originally described); every `.rs` file
+//! [`CodeExtractor::extract_committed`] reads comes from a `git`
+//! object-store blob via [`crate::repo::RepoAt::read_regular_blobs_at_head_matching`],
+//! never the filesystem at all. Either way, a symlinked source is refused,
+//! never followed or dereferenced: on the LIVE (worktree) path as
+//! [`crate::error::UltramapError::UnsafeTarget`]; on the COMMITTED path, a
+//! tracked symlink is its own distinct `git` tree-entry mode (`120000`),
+//! and [`crate::repo::RepoAt::read_regular_blobs_at_head_matching`]'s own
+//! `is_regular_blob` check refuses any non-`100644`/`100755` entry as
+//! [`crate::error::UltramapError::Git`] before its content is ever read.
+//! This extractor never opens a file for writing; `fdio.rs` exposes no
+//! write path at all (`DESIGN_ULTRAMAP_P0.md` §8's write-impossibility
+//! law).
 
 use std::collections::BTreeMap;
-use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -397,8 +483,9 @@ use serde_json::Value;
 use crate::anchor::{content_digest_of_region, Anchor, AnchorId, AnchorKind, Confidence, Locator, Span, Surface, VersionedSurface};
 use crate::edge::{Edge, Provenance, Relation};
 use crate::error::UltramapError;
+use crate::extract::snapshot_source::{SnapshotSource, WorkTreeSource};
 use crate::extract::{Extraction, SurfaceExtractor};
-use crate::fdio::{open_dir_at, open_existing_dir_chain, read_dir_names_capped, read_file_no_follow, FdIoError, DEFAULT_MAX_READ_BYTES};
+use crate::fdio::{open_existing_dir_chain, read_dir_names_capped, read_file_no_follow, FdIoError, DEFAULT_MAX_READ_BYTES};
 use crate::repo::{CommitId, DerivationToken, RepoAt};
 
 /// Directory component names this extractor never walks into: build
@@ -480,24 +567,6 @@ const MAX_TOTAL_CODE_BYTES: u64 = 512 * 1024 * 1024;
 /// (never a silently truncated file set — a SMALLER graph has FEWER
 /// dangling edges, which would be a silent, false "clean" result).
 const MAX_TOTAL_CODE_FILES: usize = 100_000;
-
-/// Ceiling on the DEPTH of the `.rs`-discovery directory recursion
-/// (`collect_rs_files_via_fd`). Unlike `syn::parse_file` (run on a dedicated
-/// bounded-stack thread, H6), this filesystem descent runs on the caller's
-/// own stack, so a hostile repo that is a deep chain of nested directories —
-/// none containing any `.rs` file, so neither [`MAX_TOTAL_CODE_FILES`] nor the
-/// byte budget ever fires — would overflow it. Real habitat trees nest ~20
-/// deep; 256 is generous headroom. Exceeding it is a typed
-/// [`crate::error::UltramapError::Parse`] refusal, never a truncated walk.
-const MAX_CODE_DIR_DEPTH: usize = 256;
-
-/// Ceiling on the TOTAL number of directories the `.rs`-discovery recursion
-/// will descend into across the whole walk. Bounds a repo that is BROAD
-/// rather than deep — millions of empty sibling directories consume unbounded
-/// work while never growing the file set, so the file-count/byte budgets stay
-/// silent. Real habitat trees hold a few thousand directories; 1,000,000 is
-/// far above that. Exceeding it is a typed refusal, never a truncated walk.
-const MAX_CODE_DIRS: usize = 1_000_000;
 
 /// Ceiling on the number of workspace MEMBERS a single `Cargo.toml`'s
 /// `[workspace].members` may declare (A4 F2 fix). The member list is
@@ -992,19 +1061,138 @@ impl SurfaceExtractor for CodeExtractor {
         })?;
         let member_roots = discover_member_roots(&canonical_workspace_root)?;
 
+        // P1-A worktree seam conversion: every member root's `.rs` file set
+        // is now discovered through `WorkTreeSource::enumerate_pruned`
+        // rather than this module's own former fd-threaded walk (see this
+        // module's own "P1-A worktree seam conversion" doc amendment). Each
+        // member root is rendered repo-relative BEFORE the seam call (the
+        // seam's own `enumerate`/`enumerate_pruned` contract takes a
+        // repository-root-relative directory, never an absolute path) —
+        // `enumerate_pruned` already returns repo-relative strings, so
+        // there is no repo-relative remap left to apply to the FILES this
+        // loop accumulates (contrast the pre-seam walk, which discovered
+        // absolute paths and remapped them to repo-relative form only
+        // after the fact).
+        let source = WorkTreeSource::new(&cap);
         let mut files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
         let mut total_bytes: u64 = 0;
         for member_root in &member_roots {
-            collect_rs_file_bytes(member_root, &mut files, &mut total_bytes)?;
+            let member_rel = repo_relative(&canonical_workspace_root, member_root);
+            collect_member_rs_files_capped(&source, &member_rel, &mut files, &mut total_bytes, MAX_TOTAL_CODE_FILES)?;
         }
         files.sort_by(|left, right| left.0.cmp(&right.0));
 
-        let files = files
-            .into_iter()
-            .map(|(abs_path, bytes)| (PathBuf::from(repo_relative(&canonical_workspace_root, &abs_path)), bytes))
-            .collect();
         extract_files_structural(files, &cap, self_inclusion)
     }
+}
+
+/// `true` iff `rel_path` names a Rust source file (a case-insensitive `.rs`
+/// extension) — the post-hoc admissibility filter
+/// [`collect_member_rs_files_capped`] applies to every path
+/// [`SnapshotSource::enumerate_pruned`] returns, mirroring the pre-seam
+/// fd-walk's own `.rs`-suffix test (`extension().eq_ignore_ascii_case
+/// ("rs")`). [`SnapshotSource::enumerate_pruned`] itself has no concept of
+/// file extensions — it prunes whole DIRECTORY subtrees by name, never
+/// individual leaf files by suffix — so this filter runs entirely in-memory,
+/// after the seam call, over the (already directory-pruned) path list.
+fn is_admissible_rs_path(rel_path: &str) -> bool {
+    Path::new(rel_path).extension().is_some_and(|extension| extension.eq_ignore_ascii_case("rs"))
+}
+
+/// Enumerates `member_rel`'s pruned `.rs` file set through the
+/// [`SnapshotSource`] seam (`source.enumerate_pruned(member_rel,
+/// &should_skip_dir_name)` — restoring the pre-seam "prune `target`/
+/// `node_modules`/dotdirs BEFORE ever descending into them" discipline, see
+/// this module's own "P1-A worktree seam conversion" doc amendment) and
+/// reads each admitted file's bytes, enforcing the SAME three budgets the
+/// pre-seam fd-walk enforced: [`MAX_TOTAL_CODE_FILES`] (the running
+/// file-COUNT across every call this extraction makes — H7), [`MAX_CODE_FILE_BYTES`]
+/// (any ONE file's own size — L4#5), and [`MAX_TOTAL_CODE_BYTES`] (the
+/// running aggregate byte SUM across every call — H5a). `out`/`total_bytes`
+/// are threaded by mutable reference so [`CodeExtractor::extract`]'s own
+/// caller loop accumulates ONE running budget across every member root it
+/// visits, exactly mirroring the pre-seam fd-walk's own cross-member
+/// accumulation.
+///
+/// `max_files` is threaded as an explicit parameter (rather than hard-coding
+/// [`MAX_TOTAL_CODE_FILES`] directly) purely so this crate's own test suite
+/// can inject a far smaller value to prove the H7 refusal fires at a real,
+/// small-scale boundary without materializing the real ceiling's worth of
+/// scratch files on disk — mirroring the pre-seam fd-walk's own documented
+/// rationale for the same parameterization. [`CodeExtractor::extract`]'s
+/// own production call site always passes the real
+/// [`MAX_TOTAL_CODE_FILES`] constant.
+///
+/// # Errors
+///
+/// Returns whatever [`SnapshotSource::enumerate_pruned`]/[`SnapshotSource::
+/// read`] return for a genuine read failure (an unsafe path, a symlink
+/// outside a pruned directory, or an underlying I/O failure —
+/// [`UltramapError::UnsafeTarget`]/[`UltramapError::Io`]); returns
+/// [`UltramapError::Parse`] (`surface = "code"`) the instant admitting the
+/// NEXT file would cross `max_files` (H7), a file's own size exceeds
+/// [`MAX_CODE_FILE_BYTES`] (L4#5), or admitting a file would cross
+/// [`MAX_TOTAL_CODE_BYTES`] in aggregate (H5a) — never a silently truncated
+/// file set (a smaller graph has fewer dangling edges, a false "clean"
+/// result).
+fn collect_member_rs_files_capped(source: &dyn SnapshotSource, member_rel: &str, out: &mut Vec<(PathBuf, Vec<u8>)>, total_bytes: &mut u64, max_files: usize) -> Result<(), UltramapError> {
+    let mut listed = source.enumerate_pruned(member_rel, &should_skip_dir_name)?;
+    listed.retain(|rel_path| is_admissible_rs_path(rel_path));
+
+    for rel_path in listed {
+        // H7: the aggregate file-COUNT budget is enforced BEFORE this
+        // file's bytes are ever read (never merely before they are
+        // admitted into `out`) -- a flood of tiny/empty files is refused
+        // before the read, the parse, or the dedicated parse-thread spawn
+        // (H6) it would otherwise trigger one level up. See this module's
+        // own "H7 amendment" doc.
+        if out.len() >= max_files {
+            return Err(UltramapError::Parse {
+                surface: "code".to_string(),
+                path: rel_path,
+                reason: format!(
+                    "discovered .rs file count would reach {}, exceeding the maximum supported file-count budget of {max_files} files (H7 aggregate file-count budget)",
+                    out.len().saturating_add(1)
+                ),
+            });
+        }
+        let Some(bytes) = source.read(&rel_path)? else {
+            continue; // vanished between listing and reading: a benign race, not an error
+        };
+        // L4#5: a single file's own size budget. `SnapshotSource::read` is
+        // itself bounded to the generic `DEFAULT_MAX_READ_BYTES` ceiling
+        // (16 MiB), looser than `MAX_CODE_FILE_BYTES` (1 MiB) -- so this
+        // check, applied to the bytes actually read rather than at the
+        // read syscall boundary itself, is the enforcement point for this
+        // seam-routed path (a disclosed fail-closed-timing delta from the
+        // pre-seam fd-walk, which refused mid-read; see this module's own
+        // "P1-A worktree seam conversion" doc amendment).
+        let file_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if file_len > MAX_CODE_FILE_BYTES {
+            return Err(UltramapError::Parse {
+                surface: "code".to_string(),
+                path: rel_path,
+                reason: format!("source file exceeds the maximum supported size of {MAX_CODE_FILE_BYTES} bytes (L4#5 source-byte budget)"),
+            });
+        }
+        // H5a: the aggregate byte budget is enforced HERE, before `bytes`
+        // is ever admitted into `out` -- a refusal at this point never
+        // leaves a partially-large file set silently truncated (see this
+        // module's own "H5a amendment" doc).
+        let new_total = total_bytes.saturating_add(file_len);
+        if new_total > MAX_TOTAL_CODE_BYTES {
+            return Err(UltramapError::Parse {
+                surface: "code".to_string(),
+                path: rel_path,
+                reason: format!(
+                    "cumulative .rs source bytes across the discovered file set would reach {new_total}, exceeding the maximum supported aggregate budget of {MAX_TOTAL_CODE_BYTES} bytes (H5a aggregate byte budget)"
+                ),
+            });
+        }
+        *total_bytes = new_total;
+        out.push((PathBuf::from(rel_path), bytes));
+    }
+    Ok(())
 }
 
 /// Shared in-memory half of live and committed extraction. Every path is
@@ -2373,201 +2561,6 @@ fn discover_member_roots(workspace_root: &Path) -> Result<Vec<PathBuf>, Ultramap
     Ok(outermost)
 }
 
-/// Recursively collects every `.rs` file's bytes under `dir_path`, bounded
-/// to the real, production [`MAX_TOTAL_CODE_FILES`] file-count ceiling —
-/// a thin, fixed-cap wrapper over [`collect_rs_file_bytes_capped`] (H7; see
-/// this module's own "H7 amendment" doc section for why the ceiling is
-/// threaded as an explicit parameter one level down rather than hard-coded
-/// there directly). [`CodeExtractor::extract`]'s own production call site
-/// always reaches the file-set walk through THIS function.
-///
-/// # Errors
-///
-/// Returns [`UltramapError::UnsafeTarget`] if `dir_path` itself is a
-/// symlink, or [`UltramapError::Io`]/[`UltramapError::Parse`] for any
-/// other genuine failure reading `dir_path` or the files beneath it —
-/// never silently dropped.
-fn collect_rs_file_bytes(dir_path: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>, total_bytes: &mut u64) -> Result<(), UltramapError> {
-    collect_rs_file_bytes_capped(dir_path, out, total_bytes, MAX_TOTAL_CODE_FILES)
-}
-
-/// [`collect_rs_file_bytes`]'s own implementation, parameterized on the
-/// file-count ceiling (H7) rather than hard-coding [`MAX_TOTAL_CODE_FILES`]
-/// — this crate's own test suite calls this directly with a far smaller
-/// injected `max_files` to prove the refusal fires at a real boundary
-/// without materializing the real ceiling's worth of scratch files on
-/// disk. Pins exactly ONE directory fd for `dir_path` itself via
-/// [`open_existing_dir_chain`] (fd-relative, `O_NOFOLLOW`), then delegates
-/// the ENTIRE remaining walk to [`collect_rs_files_via_fd`], which recurses
-/// by threading that fd forward — never by reconstructing or reopening a
-/// pathname (L1#3). A missing `dir_path` (a member root that vanished
-/// between workspace-manifest discovery and this call — a benign race,
-/// never expected against the extractor's own checked-out repo) is treated
-/// as already-empty rather than an error. `total_bytes` is the running
-/// aggregate byte counter [`collect_rs_files_via_fd`] enforces
-/// [`MAX_TOTAL_CODE_BYTES`] against (H5a) — threaded by mutable reference
-/// so the SAME counter accumulates across every member root
-/// [`CodeExtractor::extract`]'s caller loop visits, not merely within one;
-/// `out.len()` itself is the running file-count this same call chain
-/// enforces `max_files` against (H7), needing no separate counter.
-///
-/// # Errors
-///
-/// Returns [`UltramapError::UnsafeTarget`] if `dir_path` itself is a
-/// symlink, or [`UltramapError::Io`]/[`UltramapError::Parse`] for any
-/// other genuine failure reading `dir_path` or the files beneath it —
-/// never silently dropped.
-fn collect_rs_file_bytes_capped(dir_path: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>, total_bytes: &mut u64, max_files: usize) -> Result<(), UltramapError> {
-    let dir_fd = match open_existing_dir_chain(dir_path) {
-        Ok(fd) => fd,
-        Err(FdIoError::Io {
-            kind: std::io::ErrorKind::NotFound,
-            ..
-        }) => return Ok(()),
-        Err(err) => return Err(map_fd_err(err)),
-    };
-    collect_rs_files_via_fd(&dir_fd, dir_path, out, total_bytes, max_files)
-}
-
-/// The fd-threaded recursive descent [`collect_rs_file_bytes_capped`]
-/// delegates to once it has pinned `dir_fd`. Lists `dir_fd`'s entries via
-/// the BOUNDED [`crate::fdio::read_dir_names_capped`] primitive (H7 — a
-/// single directory's raw entry COUNT is refused DURING listing itself,
-/// bounded to `max_files`, never after [`crate::fdio::read_dir_names`]
-/// would have fully materialized an unbounded `Vec<OsString>` first — see
-/// this module's own "H7 amendment" doc section), reads every
-/// `.rs`-suffixed leaf via [`read_file_no_follow`] (bounded to
-/// [`MAX_CODE_FILE_BYTES`], L4#5) directly against `dir_fd`, and for every
-/// other name that is NOT `.rs`-suffixed, attempts to open it as a
-/// subdirectory via [`open_dir_at`] **against `dir_fd` itself** — never by
-/// reconstructing a `PathBuf` and re-walking it from `/` (the L1#3 fix: an
-/// already-pinned directory fd is immune to a post-listing rename/replace
-/// of that SAME directory happening one level up, because descent from
-/// this point on never re-resolves that ancestor's name again). A refused
-/// symlink, a plain non-directory file, and any other open failure for the
-/// "is this a directory" probe are all indistinguishable and all mean
-/// "never read, never traversed" — treating all of them as "skip, don't
-/// recurse" is therefore safe (this branch only ever decides whether to
-/// recurse, never whether to admit bytes).
-///
-/// Two independent ceilings guard every admitted `.rs` file, both checked
-/// BEFORE the file's bytes are admitted into `out`: `out.len() >=
-/// max_files` refuses the instant the NEXT file would cross the file-COUNT
-/// budget (H7 — closes the gap a byte-only budget leaves open against a
-/// flood of tiny/empty files, see this module's own "H7 amendment" doc);
-/// separately, `*total_bytes` is added to BEFORE the bytes are admitted —
-/// if doing so would cross [`MAX_TOTAL_CODE_BYTES`], this function refuses
-/// immediately (H5a's aggregate byte budget). Neither cap ever silently
-/// truncates the file set — a refusal is always a real, disclosed
-/// [`UltramapError::Parse`].
-///
-/// # Errors
-///
-/// Returns [`UltramapError::UnsafeTarget`] if a `.rs`-named leaf is a
-/// symlink, [`UltramapError::Parse`] if a `.rs`-named leaf exceeds
-/// [`MAX_CODE_FILE_BYTES`], if admitting it would cross
-/// [`MAX_TOTAL_CODE_BYTES`] in aggregate (H5a), or if admitting it would
-/// cross `max_files` in count (H7), or [`UltramapError::Io`] for any other
-/// genuine read failure (permission denied, ...) reading a `.rs` file, or
-/// if `dir_fd`'s own raw entry count exceeds `max_files` (H7) — never
-/// silently dropped.
-fn collect_rs_files_via_fd(dir_fd: &OwnedFd, dir_display: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>, total_bytes: &mut u64, max_files: usize) -> Result<(), UltramapError> {
-    // Round-5 SHO L4 (dir cardinality/depth): initialize the descent's
-    // depth (0) and its shared visited-directory counter, then delegate to
-    // the bounded recursion. The public signature is unchanged so every
-    // caller and test keeps compiling untouched.
-    let mut dirs_visited = 0usize;
-    collect_rs_files_via_fd_bounded(dir_fd, dir_display, out, total_bytes, max_files, 0, &mut dirs_visited)
-}
-
-fn collect_rs_files_via_fd_bounded(
-    dir_fd: &OwnedFd,
-    dir_display: &Path,
-    out: &mut Vec<(PathBuf, Vec<u8>)>,
-    total_bytes: &mut u64,
-    max_files: usize,
-    depth: usize,
-    dirs_visited: &mut usize,
-) -> Result<(), UltramapError> {
-    // Bound BOTH descent dimensions before doing any work at this level. A
-    // deep chain would overflow this (non-bounded-stack) recursion; a broad
-    // tree of empty directories would consume unbounded work while never
-    // growing `out`, so neither the file-count nor the byte budget fires.
-    // Both are typed refusals, never a silently-truncated walk (a smaller
-    // graph has fewer dangling edges — a false "clean" result).
-    if depth > MAX_CODE_DIR_DEPTH {
-        return Err(UltramapError::Parse {
-            surface: "code".to_string(),
-            path: dir_display.to_string_lossy().into_owned(),
-            reason: format!("directory recursion reached depth {depth}, exceeding the maximum supported {MAX_CODE_DIR_DEPTH} (L4 directory-depth budget)"),
-        });
-    }
-    *dirs_visited = dirs_visited.saturating_add(1);
-    if *dirs_visited > MAX_CODE_DIRS {
-        return Err(UltramapError::Parse {
-            surface: "code".to_string(),
-            path: dir_display.to_string_lossy().into_owned(),
-            reason: format!("total directories visited reached {}, exceeding the maximum supported {MAX_CODE_DIRS} (L4 directory-count budget)", *dirs_visited),
-        });
-    }
-    let mut names = read_dir_names_capped(dir_fd, dir_display, max_files).map_err(map_fd_err)?;
-    names.sort();
-
-    for name in names {
-        let name_str = name.to_string_lossy().into_owned();
-        if should_skip_dir_name(&name_str) {
-            continue;
-        }
-        let child_display = dir_display.join(&name);
-        let is_rs_file = child_display.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rs"));
-        if is_rs_file {
-            // H7: the aggregate file-COUNT budget is enforced HERE, before
-            // this file's bytes are ever read (never merely before they
-            // are admitted into `out`) -- a flood of tiny/empty files is
-            // refused before the read, the parse, or the dedicated
-            // parse-thread spawn (H6) it would otherwise trigger one level
-            // up. See this module's own "H7 amendment" doc.
-            if out.len() >= max_files {
-                return Err(UltramapError::Parse {
-                    surface: "code".to_string(),
-                    path: child_display.to_string_lossy().into_owned(),
-                    reason: format!(
-                        "discovered .rs file count would reach {}, exceeding the maximum supported file-count budget of {max_files} files (H7 aggregate file-count budget)",
-                        out.len().saturating_add(1)
-                    ),
-                });
-            }
-            match read_file_no_follow(dir_fd, &name, &child_display, MAX_CODE_FILE_BYTES) {
-                Ok(Some(bytes)) => {
-                    // H5a: the aggregate byte budget is enforced HERE,
-                    // before `bytes` is ever admitted into `out` — a
-                    // refusal at this point never leaves a partially-large
-                    // file set silently truncated (see this module's own
-                    // "H5a amendment" doc).
-                    let increment = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-                    let new_total = total_bytes.saturating_add(increment);
-                    if new_total > MAX_TOTAL_CODE_BYTES {
-                        return Err(UltramapError::Parse {
-                            surface: "code".to_string(),
-                            path: child_display.to_string_lossy().into_owned(),
-                            reason: format!(
-                                "cumulative .rs source bytes across the discovered file set would reach {new_total}, exceeding the maximum supported aggregate budget of {MAX_TOTAL_CODE_BYTES} bytes (H5a aggregate byte budget)"
-                            ),
-                        });
-                    }
-                    *total_bytes = new_total;
-                    out.push((child_display, bytes));
-                }
-                Ok(None) => {} // vanished between listing and reading: benign
-                Err(err) => return Err(map_fd_err(err)),
-            }
-        } else if let Ok(child_fd) = open_dir_at(dir_fd, &name, &child_display) {
-            collect_rs_files_via_fd_bounded(&child_fd, &child_display, out, total_bytes, max_files, depth + 1, dirs_visited)?;
-        }
-    }
-    Ok(())
-}
-
 // ============================================================================
 // Tests.
 // ============================================================================
@@ -2575,22 +2568,20 @@ fn collect_rs_files_via_fd_bounded(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        collect_rs_file_bytes, collect_rs_file_bytes_capped, collect_rs_files_via_fd, discover_member_roots, extract_file_structural, map_fd_err, open_dir_at,
-        open_existing_dir_chain, parse_char_escape, prescan_bracket_depth, qualify, repo_relative, run_on_bounded_stack, should_skip_dir_name,
-        parse_workspace_member_specs, read_committed_member_rs_blobs, skip_char_or_lifetime, try_raw_string_open, type_base_name,
-        validate_member_root, CodeExtractor, MAX_CODE_FILE_BYTES, MAX_MOD_NESTING_DEPTH,
-        MAX_CODE_DIR_DEPTH, MAX_MEMBER_MATCH_OPS, MAX_RAW_NESTING_DEPTH, MAX_RAW_STRING_HASHES, MAX_TOTAL_CODE_BYTES, MAX_TOTAL_CODE_FILES,
-        MAX_WORKSPACE_MEMBERS,
+        collect_member_rs_files_capped, discover_member_roots, extract_file_structural, is_admissible_rs_path, map_fd_err, parse_char_escape, prescan_bracket_depth,
+        qualify, repo_relative, run_on_bounded_stack, should_skip_dir_name, parse_workspace_member_specs, read_committed_member_rs_blobs, skip_char_or_lifetime,
+        try_raw_string_open, type_base_name, validate_member_root, CodeExtractor, MAX_CODE_FILE_BYTES, MAX_MOD_NESTING_DEPTH, MAX_MEMBER_MATCH_OPS,
+        MAX_RAW_NESTING_DEPTH, MAX_RAW_STRING_HASHES, MAX_TOTAL_CODE_BYTES, MAX_TOTAL_CODE_FILES, MAX_WORKSPACE_MEMBERS,
     };
-    use crate::anchor::{AnchorKind, Confidence, Surface, VersionedSurface};
+    use crate::anchor::{content_digest_of_region, AnchorKind, Confidence, Surface, VersionedSurface};
     use crate::edge::Relation;
     use crate::error::UltramapError;
+    use crate::extract::snapshot_source::WorkTreeSource;
     use crate::extract::SurfaceExtractor;
     use crate::fdio::FdIoError;
     use crate::repo::{CommitId, DerivationToken, RepoAt};
@@ -4079,304 +4070,6 @@ pub fn build_payload(name: &str) -> String {
         assert!(matches!(result, Err(UltramapError::Io { .. })));
     }
 
-    #[test]
-    fn collect_rs_file_bytes_finds_every_rs_file_under_a_directory() {
-        let repo = ScratchRepo::new("collect-basic");
-        repo.init();
-        repo.write_file("src/lib.rs", "pub fn a() {}\n");
-        repo.write_file("src/inner/more.rs", "pub fn b() {}\n");
-        repo.write_file("src/notes.txt", "not rust\n");
-        repo.commit("seed collect fixture");
-        let mut out = Vec::new();
-        let mut total_bytes: u64 = 0;
-        collect_rs_file_bytes(&repo.path().join("src"), &mut out, &mut total_bytes).expect("collects");
-        let names: BTreeSet<String> = out.iter().map(|(p, _)| p.file_name().expect("has a name").to_string_lossy().into_owned()).collect();
-        assert_eq!(names, BTreeSet::from(["lib.rs".to_string(), "more.rs".to_string()]));
-        assert!(total_bytes > 0, "the aggregate byte counter must accumulate real file sizes");
-    }
-
-    #[test]
-    fn collect_rs_file_bytes_over_a_missing_directory_yields_no_files_and_no_error() {
-        let repo = ScratchRepo::new("collect-missing");
-        repo.init();
-        repo.write_file("README.md", "hi\n");
-        repo.commit("seed");
-        let mut out = Vec::new();
-        let mut total_bytes: u64 = 0;
-        let result = collect_rs_file_bytes(&repo.path().join("does-not-exist"), &mut out, &mut total_bytes);
-        assert!(result.is_ok());
-        assert!(out.is_empty());
-        assert_eq!(total_bytes, 0);
-    }
-
-    // ======================================================================
-    // H5a -- aggregate byte budget across the whole discovered file set.
-    // ======================================================================
-
-    #[test]
-    fn collect_rs_file_bytes_refuses_once_the_aggregate_budget_is_crossed() {
-        let repo = ScratchRepo::new("collect-aggregate-budget");
-        repo.init();
-        repo.write_file("src/a.rs", "pub fn a() {}\n");
-        repo.write_file("src/b.rs", "pub fn b() {}\n");
-        repo.commit("seed two small files");
-        let mut out = Vec::new();
-        // Seed the running total just below the ceiling so admitting
-        // EITHER file (however small) must cross it -- proves the check
-        // fires on the SUM, not on any one file's own size.
-        let mut total_bytes: u64 = MAX_TOTAL_CODE_BYTES - 4;
-        let result = collect_rs_file_bytes(&repo.path().join("src"), &mut out, &mut total_bytes);
-        assert!(matches!(result, Err(UltramapError::Parse { .. })), "got {result:?}");
-    }
-
-    #[test]
-    fn collect_rs_file_bytes_aggregate_refusal_names_the_code_surface() {
-        let repo = ScratchRepo::new("collect-aggregate-budget-surface");
-        repo.init();
-        repo.write_file("src/a.rs", "pub fn a() {}\n");
-        repo.commit("seed one small file");
-        let mut out = Vec::new();
-        let mut total_bytes: u64 = MAX_TOTAL_CODE_BYTES;
-        let result = collect_rs_file_bytes(&repo.path().join("src"), &mut out, &mut total_bytes);
-        match result {
-            Err(UltramapError::Parse { surface, reason, .. }) => {
-                assert_eq!(surface, "code");
-                assert!(reason.contains("aggregate"), "expected an aggregate-budget reason, got {reason:?}");
-            }
-            other => panic!("expected Parse, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn collect_rs_file_bytes_comfortably_under_the_aggregate_budget_still_collects_normally() {
-        let repo = ScratchRepo::new("collect-aggregate-budget-under");
-        repo.init();
-        repo.write_file("src/a.rs", "pub fn a() {}\n");
-        repo.commit("seed one small file");
-        let mut out = Vec::new();
-        let mut total_bytes: u64 = 0;
-        let result = collect_rs_file_bytes(&repo.path().join("src"), &mut out, &mut total_bytes);
-        assert!(result.is_ok());
-        assert_eq!(out.len(), 1);
-        assert!(total_bytes > 0 && total_bytes < MAX_TOTAL_CODE_BYTES);
-    }
-
-    #[test]
-    fn collect_rs_file_bytes_aggregate_budget_accumulates_across_two_files_in_one_directory() {
-        // Neither file alone crosses the budget, but the recursive walk
-        // visits BOTH within one `collect_rs_file_bytes` call over a
-        // directory containing two files -- proves the running counter
-        // genuinely accumulates ACROSS files within a single collection
-        // pass, not merely per-call.
-        let repo = ScratchRepo::new("collect-aggregate-two-files-accumulate");
-        repo.init();
-        repo.write_file("src/a.rs", "pub fn a() {}\n");
-        repo.write_file("src/b.rs", "pub fn b() {}\n");
-        repo.commit("seed two small files");
-        let mut out = Vec::new();
-        let mut total_bytes: u64 = 0;
-        collect_rs_file_bytes(&repo.path().join("src"), &mut out, &mut total_bytes).expect("collects");
-        assert_eq!(out.len(), 2);
-        let a_len = out.iter().find(|(p, _)| p.ends_with("a.rs")).map(|(_, b)| b.len()).expect("a.rs present");
-        let b_len = out.iter().find(|(p, _)| p.ends_with("b.rs")).map(|(_, b)| b.len()).expect("b.rs present");
-        let expected = u64::try_from(a_len + b_len).unwrap_or(u64::MAX);
-        assert_eq!(total_bytes, expected, "the running total must be the SUM of every file's own length");
-    }
-
-    // ======================================================================
-    // H7 — the file-COUNT ceiling (MAX_TOTAL_CODE_FILES), independent of
-    // the byte budget above, plus the bounded per-directory listing it
-    // shares one primitive with. Uses `collect_rs_file_bytes_capped`
-    // directly with a small INJECTED cap so the boundary is proven without
-    // materializing the real 100_000-file ceiling's worth of scratch files
-    // on disk (see this module's own "H7 amendment" doc section).
-    // ======================================================================
-
-    #[test]
-    fn collect_rs_file_bytes_capped_refuses_once_the_file_count_budget_is_crossed_by_a_flood_of_empty_files() {
-        // The precise gap H7 closes: every file is EMPTY (zero bytes), so
-        // the byte budget (MAX_TOTAL_CODE_BYTES) never advances at all --
-        // only an independent file-COUNT ceiling can refuse this flood.
-        //
-        // The six files are spread across TWO separate directories (five
-        // then one), each individually called via its own
-        // `collect_rs_file_bytes_capped` invocation threading the SAME
-        // `out`/`total_bytes` forward -- exactly mirroring how
-        // `CodeExtractor::extract`'s own caller loop visits multiple
-        // member roots. Neither directory's own RAW entry count ever
-        // exceeds the cap (5, then 1) -- this isolates the AGGREGATE
-        // cross-directory file-count check from the separate per-directory
-        // raw-listing cap (see `collect_rs_file_bytes_capped_directory_
-        // entry_listing_itself_is_bounded_independent_of_rs_suffix` for
-        // that other, sibling mechanism).
-        let repo = ScratchRepo::new("h7-empty-file-flood");
-        repo.init();
-        for i in 0..5 {
-            repo.write_file(&format!("dir-a/f{i}.rs"), "");
-        }
-        repo.write_file("dir-b/f5.rs", "");
-        repo.commit("seed six empty files across two directories");
-        let mut out = Vec::new();
-        let mut total_bytes: u64 = 0;
-        collect_rs_file_bytes_capped(&repo.path().join("dir-a"), &mut out, &mut total_bytes, 5).expect("the first five (exactly at the cap) must be accepted");
-        assert_eq!(out.len(), 5);
-        let result = collect_rs_file_bytes_capped(&repo.path().join("dir-b"), &mut out, &mut total_bytes, 5);
-        assert!(matches!(result, Err(UltramapError::Parse { .. })), "got {result:?}");
-        assert_eq!(total_bytes, 0, "every file was empty -- the byte budget never advanced, proving the file-count cap is what refused this");
-    }
-
-    #[test]
-    fn collect_rs_file_bytes_capped_refusal_names_the_code_surface_and_h7() {
-        // Same cross-directory shape as the flood test above, scaled down
-        // to a cap of 1: each directory's own raw entry count (1) never
-        // exceeds the cap, isolating the aggregate file-count check.
-        let repo = ScratchRepo::new("h7-refusal-names-surface");
-        repo.init();
-        repo.write_file("dir-a/a.rs", "pub fn a() {}\n");
-        repo.write_file("dir-b/b.rs", "pub fn b() {}\n");
-        repo.commit("seed two small files in two directories");
-        let mut out = Vec::new();
-        let mut total_bytes: u64 = 0;
-        collect_rs_file_bytes_capped(&repo.path().join("dir-a"), &mut out, &mut total_bytes, 1).expect("the first file, exactly at the cap, must be accepted");
-        let result = collect_rs_file_bytes_capped(&repo.path().join("dir-b"), &mut out, &mut total_bytes, 1);
-        match result {
-            Err(UltramapError::Parse { surface, reason, .. }) => {
-                assert_eq!(surface, "code");
-                assert!(reason.contains("file-count"), "expected a file-count-budget reason, got {reason:?}");
-            }
-            other => panic!("expected Parse, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn collect_rs_file_bytes_capped_accepts_exactly_the_injected_cap() {
-        let repo = ScratchRepo::new("h7-exact-cap");
-        repo.init();
-        for i in 0..4 {
-            repo.write_file(&format!("src/f{i}.rs"), "pub fn f() {}\n");
-        }
-        repo.commit("seed four small files");
-        let mut out = Vec::new();
-        let mut total_bytes: u64 = 0;
-        let result = collect_rs_file_bytes_capped(&repo.path().join("src"), &mut out, &mut total_bytes, 4);
-        assert!(result.is_ok(), "exactly the cap's worth of files must be accepted (never an off-by-one refusal), got {result:?}");
-        assert_eq!(out.len(), 4);
-    }
-
-    #[test]
-    fn collect_rs_file_bytes_capped_comfortably_under_the_cap_still_collects_normally() {
-        let repo = ScratchRepo::new("h7-comfortably-under");
-        repo.init();
-        repo.write_file("src/a.rs", "pub fn a() {}\n");
-        repo.commit("seed one small file");
-        let mut out = Vec::new();
-        let mut total_bytes: u64 = 0;
-        let result = collect_rs_file_bytes_capped(&repo.path().join("src"), &mut out, &mut total_bytes, MAX_TOTAL_CODE_FILES);
-        assert!(result.is_ok());
-        assert_eq!(out.len(), 1);
-    }
-
-    #[test]
-    fn collect_rs_file_bytes_capped_budget_accumulates_across_nested_subdirectories() {
-        // Proves the running `out.len()` count genuinely accumulates
-        // across the WHOLE recursive descent, not merely within one
-        // directory level.
-        let repo = ScratchRepo::new("h7-accumulates-across-subdirs");
-        repo.init();
-        repo.write_file("src/a.rs", "pub fn a() {}\n");
-        repo.write_file("src/nested/b.rs", "pub fn b() {}\n");
-        repo.write_file("src/nested/deeper/c.rs", "pub fn c() {}\n");
-        repo.commit("seed three files across three levels");
-        let mut out = Vec::new();
-        let mut total_bytes: u64 = 0;
-        let result = collect_rs_file_bytes_capped(&repo.path().join("src"), &mut out, &mut total_bytes, 2);
-        assert!(matches!(result, Err(UltramapError::Parse { .. })), "the third file, however deeply nested, must still trip a cap of 2, got {result:?}");
-    }
-
-    #[test]
-    fn collect_rs_file_bytes_capped_a_zero_cap_refuses_a_single_file() {
-        // With a zero cap, ANY nonempty directory (whatever it contains)
-        // trips the RAW per-directory listing check before a single file
-        // is even read -- refused as `Io`, not `Parse` (the aggregate
-        // file-count check is never reached; see this module's own H7
-        // amendment doc for why both are legitimate, complementary
-        // enforcement points).
-        let repo = ScratchRepo::new("h7-zero-cap");
-        repo.init();
-        repo.write_file("src/a.rs", "pub fn a() {}\n");
-        repo.commit("seed one file");
-        let mut out = Vec::new();
-        let mut total_bytes: u64 = 0;
-        let result = collect_rs_file_bytes_capped(&repo.path().join("src"), &mut out, &mut total_bytes, 0);
-        assert!(matches!(result, Err(UltramapError::Io { .. })), "got {result:?}");
-        assert!(out.is_empty());
-    }
-
-    #[test]
-    fn collect_rs_file_bytes_capped_a_zero_cap_over_a_genuinely_empty_directory_still_succeeds() {
-        // A directory with ZERO raw entries at all (not merely zero `.rs`
-        // files) never trips even a zero cap -- `read_dir_names_capped`'s
-        // own `names.len() >= max_entries` check is only ever reached
-        // once at least one real entry is observed.
-        let repo = ScratchRepo::new("h7-zero-cap-empty-dir");
-        repo.init();
-        repo.write_file("README.md", "no rust files here\n");
-        repo.commit("seed a non-rust file at the repo root");
-        std::fs::create_dir_all(repo.path().join("truly-empty")).expect("mkdir a genuinely empty directory");
-        let mut out = Vec::new();
-        let mut total_bytes: u64 = 0;
-        let result = collect_rs_file_bytes_capped(&repo.path().join("truly-empty"), &mut out, &mut total_bytes, 0);
-        assert!(result.is_ok(), "a directory with zero raw entries must never trip even a zero file-count cap, got {result:?}");
-        assert!(out.is_empty());
-    }
-
-    #[test]
-    fn collect_rs_file_bytes_capped_directory_entry_listing_itself_is_bounded_independent_of_rs_suffix() {
-        // H7's SECOND enforcement point: the raw directory listing itself
-        // (via read_dir_names_capped) is bounded, regardless of how many
-        // of those entries turn out to be `.rs`-suffixed. A directory
-        // carrying MORE raw entries than the cap must refuse even if only
-        // a few of those entries are actually `.rs` files.
-        let repo = ScratchRepo::new("h7-raw-listing-bounded");
-        repo.init();
-        repo.write_file("src/a.rs", "pub fn a() {}\n");
-        for i in 0..5 {
-            repo.write_file(&format!("src/note{i}.txt"), "not rust");
-        }
-        repo.commit("seed one rust file plus five non-rust siblings");
-        let mut out = Vec::new();
-        let mut total_bytes: u64 = 0;
-        // 6 raw entries (1 .rs + 5 .txt) in `src/`, cap of 3 -- must
-        // refuse during the raw listing itself (a real, disclosed `Io`
-        // refusal, mirroring `read_dir_names_capped`'s own error shape),
-        // well before the single .rs file's own count would ever trip the
-        // SEPARATE aggregate file-count check.
-        let result = collect_rs_file_bytes_capped(&repo.path().join("src"), &mut out, &mut total_bytes, 3);
-        assert!(matches!(result, Err(UltramapError::Io { .. })), "got {result:?}");
-        assert!(out.is_empty(), "the raw-listing refusal must fire before a single file is ever read");
-    }
-
-    #[test]
-    fn collect_rs_file_bytes_default_wrapper_uses_the_real_max_total_code_files_ceiling() {
-        // `collect_rs_file_bytes` (the production entry point) must behave
-        // identically to `collect_rs_file_bytes_capped` invoked with the
-        // real constant -- proves the thin wrapper never silently narrows
-        // or widens the production ceiling.
-        let repo = ScratchRepo::new("h7-default-wrapper-matches-real-cap");
-        repo.init();
-        repo.write_file("src/a.rs", "pub fn a() {}\n");
-        repo.write_file("src/b.rs", "pub fn b() {}\n");
-        repo.commit("seed two small files");
-        let mut out_default = Vec::new();
-        let mut total_default: u64 = 0;
-        collect_rs_file_bytes(&repo.path().join("src"), &mut out_default, &mut total_default).expect("collects via the default wrapper");
-        let mut out_explicit = Vec::new();
-        let mut total_explicit: u64 = 0;
-        collect_rs_file_bytes_capped(&repo.path().join("src"), &mut out_explicit, &mut total_explicit, MAX_TOTAL_CODE_FILES).expect("collects via the explicit real-cap call");
-        assert_eq!(out_default.len(), out_explicit.len());
-        assert_eq!(total_default, total_explicit);
-    }
-
     /// Recursively counts every `.rs` file under `dir` via plain
     /// `std::fs`, skipping `target`/`node_modules` -- a pure test-only
     /// ground-truth counter, independent of this module's own fd-relative
@@ -4539,130 +4232,6 @@ pub fn build_payload(name: &str) -> String {
             }
             other => panic!("expected Parse, got {other:?}"),
         }
-    }
-
-    // ======================================================================
-    // L1#3 marquee — collect_rs_files_via_fd is immune to a post-listing
-    // directory swap of an already-visited ancestor. Mirrors `fdio.rs`'s
-    // own `open_dir_at_is_immune_to_a_post_open_swap_of_a_previously_
-    // visited_ancestor`, but through THIS module's own recursive
-    // collector.
-    // ======================================================================
-
-    #[test]
-    fn collect_rs_files_via_fd_is_immune_to_a_post_listing_directory_swap() {
-        let dir = std::env::temp_dir().join(format!("ll-ultramap-code-test-swap-{}", std::process::id()));
-        let outside = std::env::temp_dir().join(format!("ll-ultramap-code-test-swap-outside-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&outside);
-        std::fs::create_dir_all(dir.join("a").join("b")).expect("seed original a/b");
-        std::fs::write(dir.join("a").join("b").join("real.rs"), b"pub fn real_marker() {}\n").expect("seed real file");
-        std::fs::create_dir_all(outside.join("b")).expect("seed decoy outside/b");
-        std::fs::write(outside.join("b").join("decoy.rs"), b"pub fn decoy_marker() {}\n").expect("seed decoy file");
-
-        let root_fd = open_existing_dir_chain(&dir).expect("pins the scratch root");
-        let a_fd = open_dir_at(&root_fd, OsStr::new("a"), &dir.join("a")).expect("pins the original 'a'");
-
-        // Attacker swap: the original "a" (and its real "b" child) is
-        // RENAMED out of the way rather than deleted -- a_fd's inode stays
-        // fully intact and reachable regardless of what path now refers to
-        // it -- then "a" is replaced with a symlink to "outside" (an
-        // ordinary directory tree with its own decoy "b").
-        let moved_original = dir.join("a-moved-original");
-        std::fs::rename(dir.join("a"), &moved_original).expect("attacker moves the original 'a' aside");
-        std::os::unix::fs::symlink(&outside, dir.join("a")).expect("attacker swaps 'a' for a symlink to 'outside'");
-
-        let mut out: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-        let mut total_bytes: u64 = 0;
-        collect_rs_files_via_fd(&a_fd, &dir.join("a"), &mut out, &mut total_bytes, MAX_TOTAL_CODE_FILES).expect("collects via the pinned fd, immune to the swap");
-
-        assert_eq!(out.len(), 1, "must find exactly the ORIGINAL real.rs, never the decoy");
-        let (_path, bytes) = &out[0];
-        assert_eq!(bytes, b"pub fn real_marker() {}\n", "must read the original bytes, never the attacker's swapped-in decoy");
-
-        let _ = std::fs::remove_file(dir.join("a"));
-        let _ = std::fs::remove_dir_all(&moved_original);
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&outside);
-    }
-
-    #[test]
-    fn collect_rs_files_via_fd_refuses_a_directory_tree_deeper_than_the_depth_ceiling() {
-        // Round-5 SHO L4: a deep chain of directories with NO .rs file never
-        // grows `out`, so the file-count and byte budgets stay silent — only
-        // the directory-DEPTH ceiling stops this (otherwise-stack-overflowing)
-        // recursion. A typed refusal, never a truncated (silently "clean") walk.
-        let dir = std::env::temp_dir().join(format!("ll-ultramap-code-test-deep-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        // MAX_CODE_DIR_DEPTH + 2 nested levels: depth 0 is `dir` itself, so a
-        // chain this long forces the recursion past the ceiling.
-        let mut deep = dir.clone();
-        for _ in 0..(MAX_CODE_DIR_DEPTH + 2) {
-            deep = deep.join("d");
-        }
-        std::fs::create_dir_all(&deep).expect("build the deep chain");
-
-        let mut out: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-        let mut total_bytes: u64 = 0;
-        let result = collect_rs_file_bytes_capped(&dir, &mut out, &mut total_bytes, MAX_TOTAL_CODE_FILES);
-        let _ = std::fs::remove_dir_all(&dir);
-        match result {
-            Err(UltramapError::Parse { surface, reason, .. }) => {
-                assert_eq!(surface, "code");
-                assert!(reason.contains("directory-depth budget"), "unexpected reason: {reason}");
-            }
-            other => panic!("a tree deeper than the depth ceiling must be a typed Parse refusal; got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn collect_rs_files_via_fd_a_shallow_real_tree_is_never_falsely_refused() {
-        // Depth/count control: a normal shallow tree with a real .rs file is
-        // collected, proving the new ceilings do not false-refuse real repos.
-        let dir = std::env::temp_dir().join(format!("ll-ultramap-code-test-shallow-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("a").join("b")).expect("shallow tree");
-        std::fs::write(dir.join("a").join("b").join("real.rs"), b"pub fn real() {}\n").expect("seed .rs");
-
-        let mut out: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-        let mut total_bytes: u64 = 0;
-        let result = collect_rs_file_bytes_capped(&dir, &mut out, &mut total_bytes, MAX_TOTAL_CODE_FILES);
-        let _ = std::fs::remove_dir_all(&dir);
-        result.expect("a shallow real tree must collect cleanly");
-        assert_eq!(out.len(), 1, "the one real .rs file must be discovered");
-    }
-
-    #[test]
-    fn collect_rs_files_via_fd_a_swapped_ordinary_directory_never_admits_foreign_bytes_even_without_a_symlink() {
-        // The precise wording of finding 3: "An attacker renames a listed
-        // ordinary directory between opens; O_NOFOLLOW does NOT reject an
-        // attacker-swapped ordinary directory." This variant swaps "a" for
-        // a second, ORDINARY (non-symlink) directory rather than a
-        // symlink -- the class `O_NOFOLLOW` alone can never catch.
-        let dir = std::env::temp_dir().join(format!("ll-ultramap-code-test-swap-plain-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("a").join("b")).expect("seed original a/b");
-        std::fs::write(dir.join("a").join("b").join("real.rs"), b"pub fn real_marker() {}\n").expect("seed real file");
-
-        let root_fd = open_existing_dir_chain(&dir).expect("pins the scratch root");
-        let a_fd = open_dir_at(&root_fd, OsStr::new("a"), &dir.join("a")).expect("pins the original 'a'");
-
-        // Attacker swap: an ORDINARY replacement directory (no symlink
-        // anywhere in this variant).
-        let moved_original = dir.join("a-moved-original");
-        std::fs::rename(dir.join("a"), &moved_original).expect("attacker moves the original 'a' aside");
-        std::fs::create_dir_all(dir.join("a").join("b")).expect("attacker creates a fresh, ordinary replacement 'a/b'");
-        std::fs::write(dir.join("a").join("b").join("decoy.rs"), b"pub fn decoy_marker() {}\n").expect("seed decoy file in the replacement");
-
-        let mut out: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-        let mut total_bytes: u64 = 0;
-        collect_rs_files_via_fd(&a_fd, &dir.join("a"), &mut out, &mut total_bytes, MAX_TOTAL_CODE_FILES).expect("collects via the pinned fd");
-
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].1, b"pub fn real_marker() {}\n", "must observe the ORIGINAL a/b, never the attacker's ordinary replacement");
-
-        let _ = std::fs::remove_dir_all(&moved_original);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ======================================================================
@@ -5335,6 +4904,429 @@ pub fn build_payload(name: &str) -> String {
         std::fs::remove_dir_all(repo.path()).expect("remove the scratch repo's root before extracting");
         let result = CodeExtractor::new().extract(&handle);
         assert!(matches!(result, Err(UltramapError::Io { .. })), "got {result:?}");
+    }
+
+    // ======================================================================
+    // P1-A seam integration -- `is_admissible_rs_path`.
+    // ======================================================================
+
+    #[test]
+    fn is_admissible_rs_path_accepts_a_plain_rs_suffix() {
+        assert!(is_admissible_rs_path("crates/a/src/lib.rs"));
+    }
+
+    #[test]
+    fn is_admissible_rs_path_accepts_an_uppercase_rs_suffix() {
+        assert!(is_admissible_rs_path("crates/a/src/LIB.RS"), "the suffix test is case-insensitive, mirroring the pre-seam fd-walk");
+    }
+
+    #[test]
+    fn is_admissible_rs_path_rejects_a_non_rs_suffix() {
+        assert!(!is_admissible_rs_path("crates/a/README.md"));
+    }
+
+    #[test]
+    fn is_admissible_rs_path_rejects_an_extensionless_path() {
+        assert!(!is_admissible_rs_path("crates/a/Makefile"));
+    }
+
+    #[test]
+    fn is_admissible_rs_path_rejects_a_path_ending_in_rs_without_a_dot() {
+        assert!(!is_admissible_rs_path("crates/a/librs"), "a bare suffix match without the extension separator must never count");
+    }
+
+    // ======================================================================
+    // P1-A seam integration -- `collect_member_rs_files_capped`. Mirrors the
+    // pre-seam fd-walk's own H5a/H7 test coverage, now driven through the
+    // `SnapshotSource` seam instead of a hand-rolled fd-threaded walk.
+    // ======================================================================
+
+    #[test]
+    fn collect_member_rs_files_capped_finds_every_rs_file_under_the_member_and_prunes_target() {
+        let (repo, handle) = seed_single_crate_repo("collect-member-basic", "pub fn a() {}\n");
+        repo.write_file("src/inner/more.rs", "pub fn b() {}\n");
+        repo.write_file("src/notes.txt", "not rust\n");
+        repo.write_file("target/debug/generated.rs", "pub fn generated() {}\n");
+        let cap = handle.open_read_capability().expect("open capability");
+        let source = WorkTreeSource::new(&cap);
+        let mut out = Vec::new();
+        let mut total_bytes: u64 = 0;
+        collect_member_rs_files_capped(&source, "", &mut out, &mut total_bytes, MAX_TOTAL_CODE_FILES).expect("collects");
+        let names: BTreeSet<String> = out.iter().map(|(p, _)| p.to_string_lossy().into_owned()).collect();
+        assert_eq!(
+            names,
+            BTreeSet::from(["src/inner/more.rs".to_string(), "src/lib.rs".to_string()]),
+            "must find every .rs file under the member root, exclude the non-.rs notes.txt, and exclude target/'s generated.rs"
+        );
+        assert!(total_bytes > 0, "the aggregate byte counter must accumulate real file sizes");
+    }
+
+    #[test]
+    fn collect_member_rs_files_capped_over_a_missing_member_yields_no_files_and_no_error() {
+        let (_repo, handle) = seed_single_crate_repo("collect-member-missing", "pub fn a() {}\n");
+        let cap = handle.open_read_capability().expect("open capability");
+        let source = WorkTreeSource::new(&cap);
+        let mut out = Vec::new();
+        let mut total_bytes: u64 = 0;
+        let result = collect_member_rs_files_capped(&source, "does/not/exist", &mut out, &mut total_bytes, MAX_TOTAL_CODE_FILES);
+        assert!(result.is_ok());
+        assert!(out.is_empty());
+        assert_eq!(total_bytes, 0);
+    }
+
+    #[test]
+    fn collect_member_rs_files_capped_refuses_once_the_aggregate_byte_budget_is_crossed() {
+        let (_repo, handle) = seed_single_crate_repo("collect-member-aggregate-budget", "pub fn a() {}\n");
+        let cap = handle.open_read_capability().expect("open capability");
+        let source = WorkTreeSource::new(&cap);
+        let mut out = Vec::new();
+        // Seed the running total just below the ceiling so admitting the
+        // one real .rs file (however small) must cross it.
+        let mut total_bytes: u64 = MAX_TOTAL_CODE_BYTES - 4;
+        let result = collect_member_rs_files_capped(&source, "", &mut out, &mut total_bytes, MAX_TOTAL_CODE_FILES);
+        assert!(matches!(result, Err(UltramapError::Parse { .. })), "got {result:?}");
+    }
+
+    #[test]
+    fn collect_member_rs_files_capped_aggregate_refusal_names_the_code_surface() {
+        let (_repo, handle) = seed_single_crate_repo("collect-member-aggregate-surface", "pub fn a() {}\n");
+        let cap = handle.open_read_capability().expect("open capability");
+        let source = WorkTreeSource::new(&cap);
+        let mut out = Vec::new();
+        let mut total_bytes: u64 = MAX_TOTAL_CODE_BYTES;
+        let result = collect_member_rs_files_capped(&source, "", &mut out, &mut total_bytes, MAX_TOTAL_CODE_FILES);
+        match result {
+            Err(UltramapError::Parse { surface, reason, .. }) => {
+                assert_eq!(surface, "code");
+                assert!(reason.contains("aggregate"), "expected an aggregate-budget reason, got {reason:?}");
+            }
+            other => panic!("expected Parse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn collect_member_rs_files_capped_comfortably_under_the_aggregate_budget_still_collects_normally() {
+        let (_repo, handle) = seed_single_crate_repo("collect-member-aggregate-under", "pub fn a() {}\n");
+        let cap = handle.open_read_capability().expect("open capability");
+        let source = WorkTreeSource::new(&cap);
+        let mut out = Vec::new();
+        let mut total_bytes: u64 = 0;
+        let result = collect_member_rs_files_capped(&source, "", &mut out, &mut total_bytes, MAX_TOTAL_CODE_FILES);
+        assert!(result.is_ok());
+        assert_eq!(out.len(), 1);
+        assert!(total_bytes > 0 && total_bytes < MAX_TOTAL_CODE_BYTES);
+    }
+
+    #[test]
+    fn collect_member_rs_files_capped_refuses_a_single_file_exceeding_the_per_file_budget() {
+        let (repo, handle) = seed_single_crate_repo("collect-member-per-file-budget", "pub fn a() {}\n");
+        // Comfortably above MAX_CODE_FILE_BYTES (1 MiB) but well under the
+        // seam's own generic read ceiling (16 MiB), so `SnapshotSource::read`
+        // itself succeeds and this function's own post-read check is what
+        // must refuse.
+        let padding = "x".repeat(usize::try_from(MAX_CODE_FILE_BYTES).expect("fits usize") + 64);
+        let oversized = format!("// {padding}\npub fn oversized() {{}}\n");
+        repo.write_file("src/too_big.rs", &oversized);
+        let cap = handle.open_read_capability().expect("open capability");
+        let source = WorkTreeSource::new(&cap);
+        let mut out = Vec::new();
+        let mut total_bytes: u64 = 0;
+        let result = collect_member_rs_files_capped(&source, "", &mut out, &mut total_bytes, MAX_TOTAL_CODE_FILES);
+        match result {
+            Err(UltramapError::Parse { surface, reason, .. }) => {
+                assert_eq!(surface, "code");
+                assert!(reason.contains("L4#5"), "expected the L4#5 source-byte-budget reason, got {reason:?}");
+            }
+            other => panic!("expected Parse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn collect_member_rs_files_capped_refuses_once_the_file_count_budget_is_crossed_by_a_flood_of_empty_files() {
+        // The precise gap H7 closes: every file is EMPTY (zero bytes), so
+        // the byte budget never advances at all -- only an independent
+        // file-COUNT ceiling can refuse this flood.
+        let repo = ScratchRepo::new("collect-member-h7-empty-flood");
+        repo.init();
+        repo.write_file("Cargo.toml", MINIMAL_MANIFEST);
+        for i in 0..6 {
+            repo.write_file(&format!("src/f{i}.rs"), "");
+        }
+        repo.commit("seed six empty files");
+        let handle = RepoAt::discover(repo.path()).expect("discover scratch repo");
+        let cap = handle.open_read_capability().expect("open capability");
+        let source = WorkTreeSource::new(&cap);
+        let mut out = Vec::new();
+        let mut total_bytes: u64 = 0;
+        let result = collect_member_rs_files_capped(&source, "", &mut out, &mut total_bytes, 5);
+        assert!(matches!(result, Err(UltramapError::Parse { .. })), "got {result:?}");
+        assert_eq!(total_bytes, 0, "every file was empty -- the byte budget never advanced, proving the file-count cap is what refused this");
+    }
+
+    #[test]
+    fn collect_member_rs_files_capped_refusal_names_the_code_surface_and_h7() {
+        let repo = ScratchRepo::new("collect-member-h7-names-surface");
+        repo.init();
+        repo.write_file("Cargo.toml", MINIMAL_MANIFEST);
+        repo.write_file("src/a.rs", "pub fn a() {}\n");
+        repo.write_file("src/b.rs", "pub fn b() {}\n");
+        repo.commit("seed two small files");
+        let handle = RepoAt::discover(repo.path()).expect("discover scratch repo");
+        let cap = handle.open_read_capability().expect("open capability");
+        let source = WorkTreeSource::new(&cap);
+        let mut out = Vec::new();
+        let mut total_bytes: u64 = 0;
+        let result = collect_member_rs_files_capped(&source, "", &mut out, &mut total_bytes, 1);
+        match result {
+            Err(UltramapError::Parse { surface, reason, .. }) => {
+                assert_eq!(surface, "code");
+                assert!(reason.contains("file-count"), "expected a file-count-budget reason, got {reason:?}");
+            }
+            other => panic!("expected Parse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn collect_member_rs_files_capped_accepts_exactly_the_injected_cap() {
+        let repo = ScratchRepo::new("collect-member-h7-exact-cap");
+        repo.init();
+        repo.write_file("Cargo.toml", MINIMAL_MANIFEST);
+        for i in 0..4 {
+            repo.write_file(&format!("src/f{i}.rs"), "pub fn f() {}\n");
+        }
+        repo.commit("seed four small files");
+        let handle = RepoAt::discover(repo.path()).expect("discover scratch repo");
+        let cap = handle.open_read_capability().expect("open capability");
+        let source = WorkTreeSource::new(&cap);
+        let mut out = Vec::new();
+        let mut total_bytes: u64 = 0;
+        let result = collect_member_rs_files_capped(&source, "", &mut out, &mut total_bytes, 4);
+        assert!(result.is_ok(), "exactly the cap's worth of files must be accepted (never an off-by-one refusal), got {result:?}");
+        assert_eq!(out.len(), 4);
+    }
+
+    #[test]
+    fn collect_member_rs_files_capped_budget_accumulates_across_two_separate_calls_like_two_member_roots() {
+        // Mirrors `CodeExtractor::extract`'s own caller loop, which threads
+        // ONE running `files`/`total_bytes` pair across every member root
+        // it visits -- proves the count/byte accumulation genuinely
+        // survives across repeated calls, not merely within one.
+        let repo = ScratchRepo::new("collect-member-accumulates-across-calls");
+        repo.init();
+        repo.write_file("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\"]\n");
+        repo.write_file("a/Cargo.toml", MINIMAL_MANIFEST);
+        repo.write_file("a/src/lib.rs", "pub fn a() {}\n");
+        repo.write_file("b/Cargo.toml", MINIMAL_MANIFEST);
+        repo.write_file("b/src/lib.rs", "pub fn b() {}\n");
+        repo.commit("seed two-member workspace");
+        let handle = RepoAt::discover(repo.path()).expect("discover scratch repo");
+        let cap = handle.open_read_capability().expect("open capability");
+        let source = WorkTreeSource::new(&cap);
+        let mut out = Vec::new();
+        let mut total_bytes: u64 = 0;
+        collect_member_rs_files_capped(&source, "a", &mut out, &mut total_bytes, 1).expect("the first member's one file must be accepted, exactly at the cap");
+        let result = collect_member_rs_files_capped(&source, "b", &mut out, &mut total_bytes, 1);
+        assert!(matches!(result, Err(UltramapError::Parse { .. })), "the second member's file must trip the cap the FIRST member already consumed, got {result:?}");
+    }
+
+    #[test]
+    fn collect_member_rs_files_capped_prunes_node_modules_and_dotdirs_too() {
+        let (repo, handle) = seed_single_crate_repo("collect-member-prunes-multiple-names", "pub fn a() {}\n");
+        repo.write_file("node_modules/pkg/index.rs", "pub fn injected() {}\n");
+        repo.write_file(".cache/scratch.rs", "pub fn cached() {}\n");
+        let cap = handle.open_read_capability().expect("open capability");
+        let source = WorkTreeSource::new(&cap);
+        let mut out = Vec::new();
+        let mut total_bytes: u64 = 0;
+        collect_member_rs_files_capped(&source, "", &mut out, &mut total_bytes, MAX_TOTAL_CODE_FILES).expect("collects");
+        let names: Vec<String> = out.iter().map(|(p, _)| p.to_string_lossy().into_owned()).collect();
+        assert_eq!(names, vec!["src/lib.rs".to_string()], "node_modules/ and .cache/ must both be pruned, mirroring should_skip_dir_name");
+    }
+
+    // ======================================================================
+    // The `target/`-symlink regression (`tests/kill_test.rs` parity): the
+    // exact shape this whole P1-A seam conversion exists to fix -- a
+    // member root containing a gitignored `target/` directory with a
+    // symlink inside it must not error, and `target/`'s own `.rs` files
+    // must never appear in the extraction.
+    // ======================================================================
+
+    #[test]
+    fn extract_succeeds_over_a_member_whose_target_directory_contains_a_symlink() {
+        let (repo, handle) = seed_single_crate_repo("target-symlink-regression", "pub fn keep() {}\n");
+        repo.write_file("real-artifact.txt", "artifact");
+        std::fs::create_dir_all(repo.path().join("target").join("debug")).expect("mkdir target/debug");
+        std::os::unix::fs::symlink(repo.path().join("real-artifact.txt"), repo.path().join("target").join("debug").join("linked-artifact"))
+            .expect("seed a symlink INSIDE target/, exactly like a real build artifact");
+        let result = CodeExtractor::new().extract(&handle);
+        assert!(result.is_ok(), "extract() must never error on a target/-interior symlink -- it must be pruned BEFORE ever being touched, got {result:?}");
+    }
+
+    #[test]
+    fn extract_excludes_rs_files_living_inside_a_pruned_target_directory() {
+        let (repo, handle) = seed_single_crate_repo("target-symlink-excludes-rs-files", "pub fn keep() {}\n");
+        std::fs::create_dir_all(repo.path().join("target").join("debug")).expect("mkdir target/debug");
+        repo.write_file("target/debug/build/generated.rs", "pub fn must_never_appear() {}\n");
+        std::os::unix::fs::symlink(repo.path().join("Cargo.toml"), repo.path().join("target").join("debug").join("cargo-link"))
+            .expect("seed a symlink INSIDE target/ alongside the generated .rs file");
+        let extraction = CodeExtractor::new().extract(&handle).expect("extract must succeed despite the symlink inside target/");
+        assert!(
+            extraction.anchors().iter().any(|a| a.locator().normalized_name == "keep"),
+            "the member's own legitimate source must still be extracted"
+        );
+        assert!(
+            !extraction.anchors().iter().any(|a| a.locator().normalized_name == "must_never_appear"),
+            "a .rs file living inside a pruned target/ directory must never contribute an anchor"
+        );
+        assert!(
+            !extraction.anchors().iter().any(|a| a.source_path().starts_with("target/")),
+            "no anchor may ever be sourced from beneath target/"
+        );
+    }
+
+    #[test]
+    fn extract_still_refuses_a_symlink_living_outside_any_pruned_directory() {
+        // Negative control for the two tests above: pruning is a NAMED,
+        // narrow exception -- a symlink OUTSIDE target/node_modules/any
+        // dotdir must still hard-refuse exactly as before this seam
+        // conversion (the security invariant this whole tranche preserves).
+        let (repo, handle) = seed_single_crate_repo("target-symlink-negative-control", "pub fn keep() {}\n");
+        repo.write_file("real.rs", "pub fn real() {}\n");
+        std::os::unix::fs::symlink(repo.path().join("real.rs"), repo.path().join("src").join("linked.rs")).expect("seed a symlink OUTSIDE any pruned directory");
+        let result = CodeExtractor::new().extract(&handle);
+        assert!(matches!(result, Err(UltramapError::UnsafeTarget { .. })), "a symlink outside every pruned directory must still refuse, got {result:?}");
+    }
+
+    // ======================================================================
+    // Hermeticity -- extract() vs extract_committed() (mirrors census.rs's/
+    // just.rs's/runbook.rs's own INV-style suite; this module carried NONE
+    // of these before this P1-A seam conversion).
+    // ======================================================================
+
+    #[test]
+    fn committed_reads_head_not_worktree_after_a_tracked_edit() {
+        let (repo, _handle) = seed_single_crate_repo("hermetic-committed-tracked-edit", "pub fn v1() {}\n");
+        let handle = RepoAt::discover(repo.path()).expect("re-discover at the seeded head");
+        let committed_before = CodeExtractor::new().extract_committed(&handle).expect("extract committed before edit");
+        assert!(committed_before.anchors().iter().any(|a| a.locator().normalized_name == "v1"));
+
+        repo.write_file("src/lib.rs", "pub fn v2_never_committed() {}\n");
+        let committed_after = CodeExtractor::new().extract_committed(&handle).expect("extract committed after edit");
+        assert!(
+            committed_after.anchors().iter().any(|a| a.locator().normalized_name == "v1"),
+            "extract_committed must still see the COMMITTED v1 fn, never the dirty worktree edit"
+        );
+        assert!(!committed_after.anchors().iter().any(|a| a.locator().normalized_name == "v2_never_committed"));
+
+        let live = CodeExtractor::new().extract(&handle).expect("extract live after edit");
+        assert!(live.anchors().iter().any(|a| a.locator().normalized_name == "v2_never_committed"), "extract (live) must observe the uncommitted edit");
+        assert!(!live.anchors().iter().any(|a| a.locator().normalized_name == "v1"));
+    }
+
+    #[test]
+    fn committed_ignores_an_untracked_rs_injection() {
+        let (repo, _handle) = seed_single_crate_repo("hermetic-untracked-injection", "pub fn seeded() {}\n");
+        let handle = RepoAt::discover(repo.path()).expect("re-discover at the seeded head");
+        let committed_before = CodeExtractor::new().extract_committed(&handle).expect("extract committed before injection");
+
+        // Never committed -- `handle` was discovered before this file existed.
+        repo.write_file("src/injected.rs", "pub fn injected_never_committed() {}\n");
+        let committed_after = CodeExtractor::new().extract_committed(&handle).expect("extract committed after injection");
+        assert_eq!(
+            committed_before.anchors().len(),
+            committed_after.anchors().len(),
+            "an untracked new .rs file must never appear via extract_committed"
+        );
+
+        let live = CodeExtractor::new().extract(&handle).expect("extract live after injection");
+        assert!(live.anchors().iter().any(|a| a.locator().normalized_name == "injected_never_committed"), "extract (live) must see the untracked injection");
+    }
+
+    #[test]
+    fn committed_still_sees_a_worktree_deleted_rs_file() {
+        let (repo, _handle) = seed_single_crate_repo("hermetic-worktree-deleted", "pub fn survives_deletion() {}\n");
+        let handle = RepoAt::discover(repo.path()).expect("re-discover at the seeded head");
+        std::fs::remove_file(repo.path().join("src/lib.rs")).expect("delete the tracked file from the working tree");
+
+        let committed = CodeExtractor::new().extract_committed(&handle).expect("extract_committed must still succeed after the worktree file is deleted");
+        assert!(committed.anchors().iter().any(|a| a.locator().normalized_name == "survives_deletion"));
+
+        let live = CodeExtractor::new().extract(&handle).expect("extract live after worktree deletion");
+        assert!(live.anchors().is_empty(), "extract (live) must never see a file that no longer exists in the working tree");
+    }
+
+    #[test]
+    fn committed_never_touches_the_worktree_path() {
+        // Poison variant, parity with census/just/runbook: even when the
+        // committed file's worktree path is replaced by a SYMLINK
+        // WorkTreeSource would hard-refuse, extract_committed must still
+        // succeed with the committed anchor -- proof the committed path
+        // never opens the worktree path at all.
+        let (repo, _handle) = seed_single_crate_repo("hermetic-never-touches-worktree", "pub fn committed_marker() {}\n");
+        let handle = RepoAt::discover(repo.path()).expect("re-discover at the seeded head");
+
+        let tracked = repo.path().join("src/lib.rs");
+        std::fs::remove_file(&tracked).expect("remove the tracked worktree copy");
+        let outside = ScratchRepo::new("hermetic-never-touches-worktree-decoy");
+        outside.write_file("decoy.rs", "pub fn decoy_must_never_appear() {}\n");
+        std::os::unix::fs::symlink(outside.path().join("decoy.rs"), &tracked).expect("poison the worktree path with a symlink WorkTreeSource would refuse");
+
+        let committed = CodeExtractor::new()
+            .extract_committed(&handle)
+            .expect("extract_committed must succeed even though the worktree path is now a refused symlink -- it never opens it");
+        assert!(
+            committed.anchors().iter().any(|a| a.locator().normalized_name == "committed_marker"),
+            "must be the committed anchor, never the symlinked decoy's"
+        );
+        assert!(!committed.anchors().iter().any(|a| a.locator().normalized_name == "decoy_must_never_appear"));
+
+        let live_err = CodeExtractor::new().extract(&handle).expect_err("extract (live) must refuse the poisoned symlink, not read the decoy");
+        assert!(matches!(live_err, UltramapError::UnsafeTarget { .. }), "expected UnsafeTarget, got {live_err:?}");
+    }
+
+    #[test]
+    fn committed_content_digest_equals_an_independent_direct_blob_recompute() {
+        let (repo, _handle) = seed_single_crate_repo("hermetic-independent-recompute", "pub fn digested() {}\n");
+        let handle = RepoAt::discover(repo.path()).expect("re-discover at the seeded head");
+        let committed = CodeExtractor::new().extract_committed(&handle).expect("extract committed");
+        let anchor = committed.anchors().iter().find(|a| a.locator().normalized_name == "digested").expect("the seeded fn must be present");
+        let blob = handle.read_blob_at_head("src/lib.rs").expect("read blob").expect("blob present at head");
+        let expected = content_digest_of_region(&blob, None);
+        assert_eq!(
+            *anchor.content_digest(),
+            expected,
+            "extract_committed's content_digest must be derived from the SAME committed bytes an independent direct RepoAt::read_blob_at_head recompute sees"
+        );
+    }
+
+    #[test]
+    fn extract_and_extract_committed_agree_on_a_clean_committed_tree() {
+        let (repo, _handle) = seed_single_crate_repo("clean-tree-parity", "pub fn clean() {}\n");
+        let handle = RepoAt::discover(repo.path()).expect("re-discover at the seeded head");
+        let live = CodeExtractor::new().extract(&handle).expect("live extract succeeds");
+        let committed = CodeExtractor::new().extract_committed(&handle).expect("committed extract succeeds");
+        assert_eq!(
+            live.anchors().iter().map(crate::anchor::Anchor::locator).collect::<Vec<_>>(),
+            committed.anchors().iter().map(crate::anchor::Anchor::locator).collect::<Vec<_>>(),
+            "on a clean, fully-committed tree the live and committed code paths must agree on which anchors exist"
+        );
+    }
+
+    #[test]
+    fn extract_and_extract_committed_diverge_after_a_local_edit() {
+        let (repo, _handle) = seed_single_crate_repo("dirty-tree-diverge", "pub fn v1() {}\n");
+        let handle = RepoAt::discover(repo.path()).expect("re-discover at the seeded head");
+        repo.write_file("src/lib.rs", "pub fn v2_uncommitted() {}\n");
+
+        let live = CodeExtractor::new().extract(&handle).expect("live extract succeeds");
+        let committed = CodeExtractor::new().extract_committed(&handle).expect("committed extract succeeds");
+        assert!(live.anchors().iter().any(|a| a.locator().normalized_name == "v2_uncommitted"));
+        assert!(committed.anchors().iter().any(|a| a.locator().normalized_name == "v1"));
+        assert_ne!(
+            live.anchors().iter().map(|a| a.locator().normalized_name.clone()).collect::<BTreeSet<_>>(),
+            committed.anchors().iter().map(|a| a.locator().normalized_name.clone()).collect::<BTreeSet<_>>(),
+            "a local edit must make the live and committed code extractions disagree -- this is the seam's whole point, not a defect"
+        );
     }
 
     // ======================================================================

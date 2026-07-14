@@ -7,21 +7,48 @@
 //! [`crate::repo::RepoAt::list_tree_at_head`]/[`crate::repo::
 //! RepoAt::read_blob_at_head`] pair).
 //!
-//! # RB-3 skeleton only — no extractor reroute this tranche
+//! # RB-3 origin: skeleton only, no extractor reroute in that tranche
 //!
-//! This module exists purely to stand up the seam's *shape*: the
-//! [`SnapshotSource`] trait plus its two implementors, and nothing that
-//! consumes them. **No P0 [`crate::extract::SurfaceExtractor`]
-//! implementation is rerouted through this seam in this tranche** — every
-//! concrete extractor (`code`/`just`/`runbook`/`receipt`/`census`) still
-//! reads exactly as it did before this file existed, via its own direct
-//! [`crate::repo::ReadCapability`] calls. Wiring a real extractor to pick
-//! [`WorkTreeSource`] or [`HeadSource`] (so a single extractor body can
-//! serve both the Versioned `extract` path and a future Live
-//! `extract_live` path without duplicating its own directory-walk/parse
-//! logic) is P1's job, under P1's own gate — this fiber's contract is the
-//! seam existing and being provably correct in isolation, not any
-//! consumer of it.
+//! This module was originally built purely to stand up the seam's *shape*:
+//! the [`SnapshotSource`] trait plus its two implementors, with nothing
+//! consuming them yet — every concrete extractor (`code`/`just`/`runbook`/
+//! `receipt`/`census`) kept reading exactly as it had before this file
+//! existed, via its own direct [`crate::repo::ReadCapability`] calls. That
+//! boundary is now P1's own ground: `census`/`just`/`runbook`/`receipt`
+//! were rerouted through this seam in earlier P1-A steps, and
+//! [`crate::extract::code::CodeExtractor::extract`] (the live worktree
+//! path) now routes its own `.rs` file discovery through
+//! [`WorkTreeSource::enumerate_pruned`] as of the amendment immediately
+//! below — see that method's own doc for why a THIRD, pruning-aware
+//! enumeration method exists beside `enumerate`/`read`.
+//! [`crate::extract::code::CodeExtractor::extract_committed`] (the
+//! committed-audit path) deliberately does NOT consume [`HeadSource`] —
+//! see that function's own doc for why (the `F2b` member-vs-tracked-path
+//! work budget lives in a purpose-built matcher this generic seam has no
+//! equivalent for; rerouting it would silently drop that budget).
+//!
+//! # P1-A worktree seam conversion amendment — `enumerate_pruned`
+//!
+//! [`crate::extract::code`]'s OWN pre-seam `.rs`-discovery walk pruned
+//! build-artifact/VCS-tooling directories (`target/`, `node_modules/`, any
+//! dotdir) BEFORE ever descending into them, so a symlink living inside one
+//! of those directories (a gitignored `target/` build directory routinely
+//! contains exactly this) was never encountered at all. This module's own
+//! [`SnapshotSource::enumerate`]/[`WorkTreeSource::enumerate`] descend
+//! EVERYWHERE except `.git`, so pointing `code`'s member-root walk at plain
+//! `enumerate` would have hard-refused on that same symlink instead of
+//! silently skipping the directory containing it — a real, security-
+//! relevant regression (`tests/kill_test.rs` catches exactly this shape
+//! over the real habitat checkout's own `target/`). [`SnapshotSource::
+//! enumerate_pruned`] closes that gap: a default, enumerate-then-filter
+//! method safe for any source whose plain `enumerate` never errors on a
+//! prunable entry (a committed git tree, or a synthetic mock), and a
+//! [`WorkTreeSource`]-specific override that prunes DURING descent instead
+//! — see [`WorkTreeSource`]'s own `enumerate_pruned` doc for the exact
+//! mechanism, and this module's own "`enumerate_pruned` —" test section for
+//! the marquee regression proof (a symlink living inside a pruned directory
+//! is never touched, while one living OUTSIDE any pruned directory is still
+//! refused exactly as before).
 //!
 //! # Why the seam exists: the asymmetry is the whole point
 //!
@@ -55,15 +82,20 @@
 //!   this seam never launders an anomaly into an empty result the way
 //!   "missing" legitimately is one.
 
-// RB-3: this module is the `SnapshotSource` seam SKELETON only. Every item
-// below is real, complete, and directly exercised by this file's own
-// `#[cfg(test)]` suite (50 tests) — but, per this tranche's contract, no P0
-// `SurfaceExtractor` is rerouted to consume `WorkTreeSource`/`HeadSource` in
-// production yet (that reroute is P1's own gate, a later fiber). A plain
-// `cargo check`/`clippy` build (no `--cfg test`) therefore sees every `pub
-// (crate)` item here as reachable only from tests, which is exactly and
-// only true for this tranche — never a sign of dead functionality.
-#![allow(dead_code)]
+// RB-3 origin note: every item below is real, complete, and directly
+// exercised by this file's own `#[cfg(test)]` suite (69 tests, as of the
+// `enumerate_pruned` addition — see the "P1-A worktree seam conversion"
+// amendment above). Both implementors are now genuinely production-
+// reachable from a plain, non-`--cfg test` build: `WorkTreeSource` via
+// `extract::code::CodeExtractor::extract` (`WorkTreeSource::
+// enumerate_pruned`, this tranche's own addition), and `HeadSource` via
+// `extract::{census,just,runbook,receipt}`'s own `extract_committed`
+// methods (wired in earlier P1-A steps, predating this tranche). The RB-3
+// tranche's own `#[allow(dead_code)]` this comment used to justify is no
+// longer needed at all — verified empirically (removing it produces zero
+// warnings from a plain `cargo check -p ll-ultramap --lib`, both before and
+// after this tranche's own edits) rather than merely assumed stale, so it
+// is removed here instead of carried forward as unexplained dead weight.
 
 use std::path::Path;
 
@@ -127,6 +159,39 @@ pub(crate) trait SnapshotSource {
     /// path, a symlinked target, or an underlying I/O/git failure — never
     /// for a path this source simply cannot find.
     fn read(&self, rel_path: &str) -> Result<Option<Vec<u8>>, UltramapError>;
+
+    /// Like [`SnapshotSource::enumerate`], but drops every path that has a
+    /// component `c` for which `skip_dir(c)` is `true` — the pruned
+    /// enumeration a caller walking one directory tree wants when it must
+    /// never even attempt to look inside a named subtree (build artifacts,
+    /// VCS/tooling internals, ...) restoring the "prune BEFORE descending"
+    /// discipline a plain `enumerate`-then-filter can only approximate
+    /// AFTER the fact.
+    ///
+    /// The DEFAULT body given here is exactly that after-the-fact
+    /// approximation — `enumerate` first, `retain` second — and is only
+    /// SAFE for a source whose [`SnapshotSource::enumerate`] never errors on
+    /// an entry that `skip_dir` would have pruned (a committed git tree, or
+    /// a synthetic in-memory mock, neither of which can encounter a
+    /// filesystem anomaly `enumerate` cannot already tolerate).
+    /// [`WorkTreeSource`] overrides this method instead of inheriting the
+    /// default: pruning AFTER a full unpruned [`SnapshotSource::enumerate`]
+    /// would be actively unsafe there — an unpruned working-tree walk can
+    /// hard-refuse (as [`UltramapError::UnsafeTarget`]) on a symlink living
+    /// inside a directory `skip_dir` would have pruned (a gitignored
+    /// `target/` build directory routinely contains such symlinks) BEFORE
+    /// this method's own `retain` step would ever have had a chance to drop
+    /// it. See [`WorkTreeSource`]'s own `enumerate_pruned` override doc for
+    /// the exact fix.
+    ///
+    /// # Errors
+    ///
+    /// See [`SnapshotSource::enumerate`].
+    fn enumerate_pruned(&self, rel_dir: &str, skip_dir: &dyn Fn(&str) -> bool) -> Result<Vec<String>, UltramapError> {
+        let mut listed = self.enumerate(rel_dir)?;
+        listed.retain(|path| !Path::new(path).components().any(|c| c.as_os_str().to_str().is_some_and(&skip_dir)));
+        Ok(listed)
+    }
 }
 
 // ============================================================================
@@ -173,7 +238,7 @@ impl SnapshotSource for WorkTreeSource<'_> {
     /// See [`SnapshotSource::enumerate`] and [`enumerate_worktree_dir`].
     fn enumerate(&self, rel_dir: &str) -> Result<Vec<String>, UltramapError> {
         let mut out = Vec::new();
-        enumerate_worktree_dir(self.capability, rel_dir, &mut out, 0)?;
+        enumerate_worktree_dir(self.capability, rel_dir, &mut out, 0, &|_| false)?;
         out.sort();
         Ok(out)
     }
@@ -189,6 +254,47 @@ impl SnapshotSource for WorkTreeSource<'_> {
     /// See [`SnapshotSource::read`].
     fn read(&self, rel_path: &str) -> Result<Option<Vec<u8>>, UltramapError> {
         self.capability.read_file(Path::new(rel_path), DEFAULT_MAX_READ_BYTES)
+    }
+
+    /// Overrides [`SnapshotSource::enumerate_pruned`]'s default (rather than
+    /// inheriting it): a working-tree walk must prune a named entry BEFORE
+    /// ever touching it, not merely filter it out of an already-complete
+    /// [`WorkTreeSource::enumerate`] result. [`WorkTreeSource::enumerate`]
+    /// alone would hard-refuse the instant it encountered a symlink living
+    /// inside a directory `skip_dir` would have pruned (a gitignored
+    /// `target/` build directory routinely contains exactly this — a
+    /// dependency's build script symlinking an artifact) — by the time the
+    /// default's own post-hoc `retain` ran, [`SnapshotSource::enumerate`]
+    /// would already have propagated that refusal as an
+    /// [`UltramapError::UnsafeTarget`], never reaching the filter at all.
+    /// This override instead threads `skip_dir` all the way down into
+    /// [`enumerate_worktree_dir`]'s own recursion, so a pruned entry's name
+    /// is checked, and the whole entry skipped, at the exact point in the
+    /// descent immediately BEFORE this walk ever probes whether it is a
+    /// directory or a leaf (see [`enumerate_worktree_dir`]'s own doc for
+    /// that exact insertion point) — a pruned entry is therefore never
+    /// opened, never descended, never stat'd, and in particular never
+    /// checked for being a symlink at all, so it can neither be followed
+    /// nor trigger a refusal.
+    ///
+    /// # Security invariant (unchanged from [`WorkTreeSource::enumerate`])
+    ///
+    /// A symlink OUTSIDE every pruned directory is still refused as a hard
+    /// [`UltramapError::UnsafeTarget`], exactly as
+    /// [`WorkTreeSource::enumerate`] — this override only ever skips NAMED
+    /// entries before touching them; it never follows a symlink and never
+    /// relaxes the refusal for any entry `skip_dir` does not name. The net
+    /// symlink-handling surface only ever shrinks (fewer entries examined at
+    /// all), never admits a previously-refused symlink.
+    ///
+    /// # Errors
+    ///
+    /// See [`SnapshotSource::enumerate`] and [`enumerate_worktree_dir`].
+    fn enumerate_pruned(&self, rel_dir: &str, skip_dir: &dyn Fn(&str) -> bool) -> Result<Vec<String>, UltramapError> {
+        let mut out = Vec::new();
+        enumerate_worktree_dir(self.capability, rel_dir, &mut out, 0, skip_dir)?;
+        out.sort();
+        Ok(out)
     }
 }
 
@@ -222,9 +328,20 @@ const GIT_METADATA_DIR_NAME: &str = ".git";
 
 /// For each entry `child_str` [`ReadCapability::read_dir`] lists under
 /// `dir_str`: the repository's own [`GIT_METADATA_DIR_NAME`] is skipped
-/// outright (never descended into and never admitted as a leaf); every
-/// other name is resolved by attempting [`ReadCapability::read_dir`] on
-/// `child_str` itself as this function's own directory-or-leaf test —
+/// outright, and so is any entry whose raw name `skip_dir` reports `true`
+/// for (the [`WorkTreeSource::enumerate_pruned`] pruning hook — every
+/// caller reaching this function via plain [`WorkTreeSource::enumerate`]
+/// passes `&|_| false`, pruning nothing, which is exactly why this one
+/// function safely serves both callers rather than needing a parallel
+/// pruned copy of itself). Both checks run BEFORE this function ever
+/// attempts to open, list, read, or otherwise classify the entry — a
+/// pruned name is therefore never descended into, never read as a leaf,
+/// and in particular never even probed for being a symlink, so pruning can
+/// only ever SHRINK the set of entries this walk touches, never relax the
+/// symlink refusal below for any entry that is not itself named by
+/// `skip_dir`. Every other name is resolved by attempting
+/// [`ReadCapability::read_dir`] on `child_str` itself as this function's
+/// own directory-or-leaf test —
 /// succeeding (even with zero entries) means `child_str` is a real,
 /// traversable directory (recurse); failing with
 /// [`UltramapError::UnsafeTarget`] means `child_str` is *not* a directory
@@ -247,7 +364,7 @@ const GIT_METADATA_DIR_NAME: &str = ".git";
 /// UTF-8; returns [`UltramapError::UnsafeTarget`] for a symlink
 /// encountered anywhere in the descent; returns [`UltramapError::Io`] for
 /// any other genuine read failure.
-fn enumerate_worktree_dir(cap: &ReadCapability, dir_str: &str, out: &mut Vec<String>, depth: usize) -> Result<(), UltramapError> {
+fn enumerate_worktree_dir(cap: &ReadCapability, dir_str: &str, out: &mut Vec<String>, depth: usize, skip_dir: &dyn Fn(&str) -> bool) -> Result<(), UltramapError> {
     if depth > MAX_ENUMERATE_DEPTH {
         return Err(UltramapError::Io {
             path: dir_str.to_string(),
@@ -261,13 +378,13 @@ fn enumerate_worktree_dir(cap: &ReadCapability, dir_str: &str, out: &mut Vec<Str
             path: format!("{dir_str}/<non-utf8-entry>"),
             reason: "working-tree directory entry name is not valid UTF-8".to_string(),
         })?;
-        if name_str == GIT_METADATA_DIR_NAME {
+        if name_str == GIT_METADATA_DIR_NAME || skip_dir(name_str) {
             continue;
         }
         let child_str = if dir_str.is_empty() { name_str.to_string() } else { format!("{dir_str}/{name_str}") };
 
         match cap.read_dir(Path::new(&child_str), MAX_ENUMERATE_ENTRIES_PER_DIR) {
-            Ok(_) => enumerate_worktree_dir(cap, &child_str, out, depth + 1)?,
+            Ok(_) => enumerate_worktree_dir(cap, &child_str, out, depth + 1, skip_dir)?,
             Err(UltramapError::UnsafeTarget { .. }) => match cap.read_file(Path::new(&child_str), DEFAULT_MAX_READ_BYTES) {
                 Ok(Some(_)) => {
                     if out.len() >= MAX_ENUMERATE_TOTAL_PATHS {
@@ -966,5 +1083,252 @@ mod tests {
         repo.write_file("dir/a/b/c/d/leaf.txt", "leaf");
         let source = WorkTreeSource::new(&cap);
         assert_eq!(source.enumerate("dir").expect("an ordinary 5-level nesting must never hit the depth ceiling"), ["dir/a/b/c/d/leaf.txt"]);
+    }
+
+    // ======================================================================
+    // `enumerate_pruned` — WorkTreeSource's override (prune BEFORE
+    // descending) and HeadSource's inherited default (enumerate-then-drop).
+    // ======================================================================
+
+    /// `true` for `"target"`/`"node_modules"`/any dot-prefixed name — a
+    /// self-contained test double of `extract::code`'s own
+    /// `should_skip_dir_name`, deliberately NOT imported from that module
+    /// (this file owns its own fixtures; see its module doc).
+    fn skip_target_and_dotdirs(name: &str) -> bool {
+        name == "target" || name == "node_modules" || name.starts_with('.')
+    }
+
+    #[test]
+    fn worktree_enumerate_pruned_drops_a_top_level_pruned_directory_before_descending() {
+        let (repo, _handle, cap) = seeded_repo("wt-pruned-top-level");
+        repo.write_file("keep.rs", "keep");
+        repo.write_file("target/debug/build.rs", "built");
+        let source = WorkTreeSource::new(&cap);
+        let listed = source.enumerate_pruned("", &skip_target_and_dotdirs).expect("prunes");
+        assert_eq!(listed, ["keep.rs", "seed.txt"]);
+        assert!(!listed.iter().any(|p| p.starts_with("target")), "target/ must be pruned: {listed:?}");
+    }
+
+    #[test]
+    fn worktree_enumerate_pruned_drops_a_nested_pruned_directory_at_any_depth() {
+        let (repo, _handle, cap) = seeded_repo("wt-pruned-nested-depth");
+        repo.write_file("crates/a/keep.rs", "keep");
+        repo.write_file("crates/a/target/debug/generated.rs", "generated");
+        let source = WorkTreeSource::new(&cap);
+        let listed = source.enumerate_pruned("crates/a", &skip_target_and_dotdirs).expect("prunes");
+        assert_eq!(listed, ["crates/a/keep.rs"]);
+    }
+
+    #[test]
+    fn worktree_enumerate_pruned_prunes_multiple_distinct_names_from_one_predicate() {
+        let (repo, _handle, cap) = seeded_repo("wt-pruned-multiple-names");
+        repo.write_file("crates/a/keep.rs", "keep");
+        repo.write_file("crates/a/target/generated.rs", "generated");
+        repo.write_file("crates/a/node_modules/pkg/index.js", "js");
+        repo.write_file("crates/a/.cache/entry", "cache");
+        let source = WorkTreeSource::new(&cap);
+        let listed = source.enumerate_pruned("crates/a", &skip_target_and_dotdirs).expect("prunes");
+        assert_eq!(listed, ["crates/a/keep.rs"]);
+    }
+
+    #[test]
+    fn worktree_enumerate_pruned_prunes_a_leaf_file_whose_bare_name_matches_the_predicate_too() {
+        // The skip decision is made on the RAW entry name before this walk
+        // ever learns whether the entry is a directory or a leaf file --
+        // mirroring `extract::code`'s own pre-seam `should_skip_dir_name`
+        // check, which is applied identically to both shapes.
+        let (repo, _handle, cap) = seeded_repo("wt-pruned-leaf-name-match");
+        repo.write_file("dir/keep.rs", "keep");
+        std::fs::write(repo.path().join("dir").join("target"), "not a directory, just a file literally named target").expect("seed a plain-file leaf named 'target'");
+        let source = WorkTreeSource::new(&cap);
+        let listed = source.enumerate_pruned("dir", &skip_target_and_dotdirs).expect("prunes");
+        assert_eq!(listed, ["dir/keep.rs"], "a leaf file whose bare name matches skip_dir must be pruned exactly like a directory would be");
+    }
+
+    #[test]
+    fn worktree_enumerate_pruned_still_refuses_a_symlinked_subdirectory_outside_any_pruned_dir() {
+        let (repo, _handle, cap) = seeded_repo("wt-pruned-symlink-dir-outside");
+        repo.write_file("real-dir/inner.txt", "inner");
+        std::fs::create_dir_all(repo.path().join("dir")).expect("mkdir dir");
+        symlink(repo.path().join("real-dir"), repo.path().join("dir").join("linked")).expect("symlink directory");
+        let source = WorkTreeSource::new(&cap);
+        // skip_dir names only "target" -- nothing here matches, so the
+        // symlink must still be refused exactly as plain `enumerate` does.
+        let err = source
+            .enumerate_pruned("dir", &skip_target_and_dotdirs)
+            .expect_err("a symlinked subdirectory outside any pruned dir must still refuse, not silently skip");
+        assert!(matches!(err, UltramapError::UnsafeTarget { .. }));
+    }
+
+    #[test]
+    fn worktree_enumerate_pruned_still_refuses_a_symlinked_file_leaf_outside_any_pruned_dir() {
+        let (repo, _handle, cap) = seeded_repo("wt-pruned-symlink-file-outside");
+        repo.write_file("real.txt", "real content");
+        std::fs::create_dir_all(repo.path().join("dir")).expect("mkdir dir");
+        symlink(repo.path().join("real.txt"), repo.path().join("dir").join("linked.txt")).expect("symlink file");
+        let source = WorkTreeSource::new(&cap);
+        let err = source
+            .enumerate_pruned("dir", &skip_target_and_dotdirs)
+            .expect_err("a symlinked file leaf outside any pruned dir must still refuse, not silently skip");
+        assert!(matches!(err, UltramapError::UnsafeTarget { .. }));
+    }
+
+    #[test]
+    fn worktree_enumerate_pruned_never_touches_a_symlink_living_inside_a_pruned_directory() {
+        // THE marquee regression this method exists to fix: a `target/`
+        // build directory routinely contains a symlink (a build script's
+        // generated artifact). Plain `enumerate` would hard-refuse the
+        // instant it reached that symlink; `enumerate_pruned` must never
+        // even look inside `target/` at all, so it succeeds.
+        let (repo, _handle, cap) = seeded_repo("wt-pruned-symlink-inside-pruned-dir");
+        repo.write_file("keep.rs", "keep");
+        repo.write_file("real-artifact.txt", "artifact");
+        std::fs::create_dir_all(repo.path().join("target").join("debug")).expect("mkdir target/debug");
+        symlink(repo.path().join("real-artifact.txt"), repo.path().join("target").join("debug").join("linked-artifact")).expect("seed a symlink INSIDE target/");
+
+        let source = WorkTreeSource::new(&cap);
+
+        // Contrast: plain `enumerate` over the same tree hard-refuses.
+        let unpruned_err = source.enumerate("").expect_err("plain enumerate must hit the symlink inside target/ and refuse");
+        assert!(matches!(unpruned_err, UltramapError::UnsafeTarget { .. }));
+
+        // `enumerate_pruned` with `target` named in `skip_dir` never
+        // touches it at all, and succeeds.
+        let listed = source
+            .enumerate_pruned("", &skip_target_and_dotdirs)
+            .expect("enumerate_pruned must never touch the symlink living inside a pruned target/ directory");
+        assert_eq!(listed, ["keep.rs", "real-artifact.txt", "seed.txt"]);
+        assert!(!listed.iter().any(|p| p.starts_with("target")), "nothing under target/ may appear: {listed:?}");
+    }
+
+    #[test]
+    fn worktree_enumerate_pruned_never_touches_a_symlinked_directory_living_inside_a_pruned_directory() {
+        let (repo, _handle, cap) = seeded_repo("wt-pruned-symlinked-dir-inside-pruned-dir");
+        repo.write_file("keep.rs", "keep");
+        repo.write_file("real-dir/inner.txt", "inner");
+        std::fs::create_dir_all(repo.path().join("target")).expect("mkdir target");
+        symlink(repo.path().join("real-dir"), repo.path().join("target").join("linked-dir")).expect("seed a symlinked DIRECTORY inside target/");
+
+        let source = WorkTreeSource::new(&cap);
+        let listed = source
+            .enumerate_pruned("", &skip_target_and_dotdirs)
+            .expect("enumerate_pruned must never descend into target/ at all, even to find a symlinked subdirectory");
+        assert_eq!(listed, ["keep.rs", "real-dir/inner.txt", "seed.txt"]);
+    }
+
+    #[test]
+    fn worktree_enumerate_pruned_admits_a_symlink_free_tree_identically_to_enumerate() {
+        let (repo, _handle, cap) = seeded_repo("wt-pruned-parity-no-symlinks");
+        repo.write_file("dir/a.rs", "a");
+        repo.write_file("dir/nested/b.rs", "b");
+        let source = WorkTreeSource::new(&cap);
+        let pruned = source.enumerate_pruned("dir", &skip_target_and_dotdirs).expect("prunes (nothing to prune here)");
+        let plain = source.enumerate("dir").expect("plain enumerate");
+        assert_eq!(pruned, plain, "with no pruned-name entries present anywhere, enumerate_pruned must admit exactly what enumerate admits");
+    }
+
+    #[test]
+    fn worktree_enumerate_pruned_results_are_sorted_ascending() {
+        let (repo, _handle, cap) = seeded_repo("wt-pruned-sorted");
+        repo.write_file("dir/zeta.rs", "z");
+        repo.write_file("dir/alpha.rs", "a");
+        repo.write_file("dir/target/mid.rs", "m");
+        let source = WorkTreeSource::new(&cap);
+        let listed = source.enumerate_pruned("dir", &skip_target_and_dotdirs).expect("prunes");
+        let mut sorted = listed.clone();
+        sorted.sort();
+        assert_eq!(listed, sorted);
+        assert_eq!(listed, ["dir/alpha.rs", "dir/zeta.rs"]);
+    }
+
+    #[test]
+    fn worktree_enumerate_pruned_missing_directory_returns_empty_vec_not_error() {
+        let (_repo, _handle, cap) = seeded_repo("wt-pruned-missing");
+        let source = WorkTreeSource::new(&cap);
+        assert_eq!(source.enumerate_pruned("does/not/exist", &skip_target_and_dotdirs).expect("never an error"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn worktree_enumerate_pruned_never_admits_the_git_metadata_directory_even_when_skip_dir_never_names_it() {
+        let (_repo, _handle, cap) = seeded_repo("wt-pruned-git-metadata-still-excluded");
+        let source = WorkTreeSource::new(&cap);
+        // A permissive predicate that prunes NOTHING -- `.git` must still
+        // never appear, since that guard is unconditional, independent of
+        // `skip_dir`.
+        let listed = source.enumerate_pruned("", &|_| false).expect("prunes");
+        assert_eq!(listed, ["seed.txt"]);
+    }
+
+    #[test]
+    fn worktree_enumerate_pruned_used_as_a_trait_object() {
+        let (repo, _handle, cap) = seeded_repo("wt-pruned-trait-object");
+        repo.write_file("target/generated.rs", "generated");
+        repo.write_file("keep.rs", "keep");
+        let source: &dyn SnapshotSource = &WorkTreeSource::new(&cap);
+        let listed = source.enumerate_pruned("", &skip_target_and_dotdirs).expect("prunes via trait object");
+        assert_eq!(listed, ["keep.rs", "seed.txt"]);
+    }
+
+    #[test]
+    fn head_enumerate_pruned_default_drops_a_matching_top_level_directory() {
+        let (repo, _handle, _cap) = seeded_repo("head-pruned-default-top-level");
+        repo.write_file("keep.rs", "keep");
+        repo.write_file("target/generated.rs", "generated");
+        repo.commit("add keep + target");
+        let handle = RepoAt::discover(repo.path()).expect("re-discover");
+        let source = HeadSource::new(&handle);
+        let listed = source.enumerate_pruned("", &skip_target_and_dotdirs).expect("prunes via the inherited default");
+        assert_eq!(listed, ["keep.rs", "seed.txt"]);
+    }
+
+    #[test]
+    fn head_enumerate_pruned_default_drops_a_matching_nested_directory() {
+        let (repo, _handle, _cap) = seeded_repo("head-pruned-default-nested");
+        repo.write_file("crates/a/keep.rs", "keep");
+        repo.write_file("crates/a/target/generated.rs", "generated");
+        repo.commit("add nested target");
+        let handle = RepoAt::discover(repo.path()).expect("re-discover");
+        let source = HeadSource::new(&handle);
+        let listed = source.enumerate_pruned("crates/a", &skip_target_and_dotdirs).expect("prunes via the inherited default");
+        assert_eq!(listed, ["crates/a/keep.rs"]);
+    }
+
+    #[test]
+    fn head_enumerate_pruned_default_with_a_never_matching_predicate_equals_plain_enumerate() {
+        let (repo, _handle, _cap) = seeded_repo("head-pruned-default-parity");
+        repo.write_file("dir/a.rs", "a");
+        repo.write_file("dir/nested/b.rs", "b");
+        repo.commit("add dir");
+        let handle = RepoAt::discover(repo.path()).expect("re-discover");
+        let source = HeadSource::new(&handle);
+        let pruned = source.enumerate_pruned("dir", &|_| false).expect("prunes (nothing to prune)");
+        let plain = source.enumerate("dir").expect("plain enumerate");
+        assert_eq!(pruned, plain);
+    }
+
+    #[test]
+    fn head_enumerate_pruned_default_propagates_an_absolute_rel_dir_refusal() {
+        let (_repo, handle, _cap) = seeded_repo("head-pruned-default-absolute-refused");
+        let source = HeadSource::new(&handle);
+        let err = source.enumerate_pruned("/etc/passwd", &skip_target_and_dotdirs).expect_err("must refuse, mirroring plain enumerate");
+        assert!(matches!(err, UltramapError::Io { .. }));
+    }
+
+    #[test]
+    fn both_sources_agree_on_enumerate_pruned_for_a_clean_tree_containing_a_prunable_directory() {
+        let (repo, _handle, _cap) = seeded_repo("pruned-parity-clean-tree");
+        repo.write_file("dir/a.rs", "a");
+        repo.write_file("dir/target/generated.rs", "generated");
+        repo.commit("add dir with a committed target/ subtree");
+        let handle = RepoAt::discover(repo.path()).expect("re-discover");
+        let cap = handle.open_read_capability().expect("re-open capability");
+
+        let head_source = HeadSource::new(&handle);
+        let worktree_source = WorkTreeSource::new(&cap);
+        assert_eq!(
+            head_source.enumerate_pruned("dir", &skip_target_and_dotdirs).expect("head prunes"),
+            worktree_source.enumerate_pruned("dir", &skip_target_and_dotdirs).expect("worktree prunes"),
+            "on a clean, fully-committed tree both sources' enumerate_pruned must agree"
+        );
     }
 }
