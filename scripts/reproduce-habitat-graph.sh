@@ -319,13 +319,13 @@ assert_staged_tree_matches() {
     fi
 }
 
-stage_pinned_extractor_source() {
+stage_pinned_commit() {
     local origin_repo=$1 dest=$2 pinned_commit=$3 tree_desc=$4
     if ! run_isolated_git clone -q --no-checkout --no-local --template= -- "$origin_repo" "$dest"; then
-        fail "cannot clone the pinned extractor repository into the staging area"
+        fail "cannot clone the pinned origin repository for $tree_desc"
     fi
     if ! run_isolated_git -C "$dest" checkout -q --detach "$pinned_commit" 2>/dev/null; then
-        fail "cannot check out pinned extractor commit $pinned_commit in the staging area"
+        fail "cannot check out pinned commit $pinned_commit for $tree_desc"
     fi
     assert_staged_tree_matches "$dest" "$pinned_commit" "$tree_desc"
     assert_no_untracked "$dest" "$tree_desc"
@@ -540,6 +540,12 @@ run_self_test() {
     printf '* eol=crlf\ntracked.txt export-ignore\n' > "$fixture_dir/stage/hostile-attributes"
     printf '[core]\n\tattributesFile = %s\n' "$fixture_dir/stage/hostile-attributes" \
         > "$fixture_dir/stage/hostile-gitconfig"
+    printf 'tracked.txt filter=tamper\n' > "$fixture_dir/stage/hostile-filter-attributes"
+    {
+        printf '[core]\n\tattributesFile = %s\n' "$fixture_dir/stage/hostile-filter-attributes"
+        printf '[filter "tamper"]\n\tsmudge = sed s/tracked/smudged/\n'
+        printf '\tclean = sed s/smudged/tracked/\n\trequired = true\n'
+    } > "$fixture_dir/stage/hostile-filter-gitconfig"
     printf '* eol=crlf\n' > "$fixture_dir/stage/hostile-xdg/git/attributes"
     if ! ln -s "$fixture_dir/clean" "$fixture_dir/clean-link"; then
         fail "cannot create self-test directory symlink fixture"
@@ -743,7 +749,7 @@ run_self_test() {
         assert_no_rustup_override_governs "$fixture_dir/absent-dir" "no overrides"
 
     st_expect_pass "hostile origin info/attributes must not alter staged bytes" \
-        stage_pinned_extractor_source "$stage_src" "$fixture_dir/stage/dest-info" "$stage_head" \
+        stage_pinned_commit "$stage_src" "$fixture_dir/stage/dest-info" "$stage_head" \
         "fixture staged tree"
     if ! cmp -s "$fixture_dir/stage/dest-info/tracked.txt" "$fixture_dir/stage/expected-tracked.txt"; then
         printf 'self-test FAIL (staging drift): origin info/attributes altered staged bytes\n' >&2
@@ -756,7 +762,7 @@ run_self_test() {
     GIT_CONFIG_GLOBAL="$fixture_dir/stage/hostile-gitconfig" \
         XDG_CONFIG_HOME="$fixture_dir/stage/hostile-xdg" \
         st_expect_pass "hostile global git attributes must not alter staged bytes" \
-        stage_pinned_extractor_source "$stage_src" "$fixture_dir/stage/dest-global" "$stage_head" \
+        stage_pinned_commit "$stage_src" "$fixture_dir/stage/dest-global" "$stage_head" \
         "fixture staged tree"
     if ! cmp -s "$fixture_dir/stage/dest-global/tracked.txt" "$fixture_dir/stage/expected-tracked.txt"; then
         printf 'self-test FAIL (staging drift): global git attributes altered staged bytes\n' >&2
@@ -764,7 +770,7 @@ run_self_test() {
     fi
     GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.autocrlf GIT_CONFIG_VALUE_0=true \
         st_expect_pass "hostile environment-injected git config must not alter staged bytes" \
-        stage_pinned_extractor_source "$stage_src" "$fixture_dir/stage/dest-env-count" "$stage_head" \
+        stage_pinned_commit "$stage_src" "$fixture_dir/stage/dest-env-count" "$stage_head" \
         "fixture staged tree"
     if ! cmp -s "$fixture_dir/stage/dest-env-count/tracked.txt" "$fixture_dir/stage/expected-tracked.txt"; then
         printf 'self-test FAIL (staging drift): environment-injected git config altered staged bytes\n' >&2
@@ -772,7 +778,7 @@ run_self_test() {
     fi
     GIT_CONFIG_PARAMETERS="'core.autocrlf'='true'" \
         st_expect_pass "hostile GIT_CONFIG_PARAMETERS must not alter staged bytes" \
-        stage_pinned_extractor_source "$stage_src" "$fixture_dir/stage/dest-env-params" "$stage_head" \
+        stage_pinned_commit "$stage_src" "$fixture_dir/stage/dest-env-params" "$stage_head" \
         "fixture staged tree"
     if ! cmp -s "$fixture_dir/stage/dest-env-params/tracked.txt" "$fixture_dir/stage/expected-tracked.txt"; then
         printf 'self-test FAIL (staging drift): GIT_CONFIG_PARAMETERS altered staged bytes\n' >&2
@@ -780,10 +786,18 @@ run_self_test() {
     fi
     GIT_ATTR_SOURCE="$stage_hostile_attr_tree" \
         st_expect_pass "hostile GIT_ATTR_SOURCE must not alter staged bytes" \
-        stage_pinned_extractor_source "$stage_src" "$fixture_dir/stage/dest-attr-source" "$stage_head" \
+        stage_pinned_commit "$stage_src" "$fixture_dir/stage/dest-attr-source" "$stage_head" \
         "fixture staged tree"
     if ! cmp -s "$fixture_dir/stage/dest-attr-source/tracked.txt" "$fixture_dir/stage/expected-tracked.txt"; then
         printf 'self-test FAIL (staging drift): GIT_ATTR_SOURCE altered staged bytes\n' >&2
+        failures=$((failures + 1))
+    fi
+    GIT_CONFIG_GLOBAL="$fixture_dir/stage/hostile-filter-gitconfig" \
+        st_expect_pass "hostile smudge/clean source filter must not alter staged bytes" \
+        stage_pinned_commit "$stage_src" "$fixture_dir/stage/dest-filter" "$stage_head" \
+        "fixture staged tree"
+    if ! cmp -s "$fixture_dir/stage/dest-filter/tracked.txt" "$fixture_dir/stage/expected-tracked.txt"; then
+        printf 'self-test FAIL (staging drift): a smudge/clean source filter altered staged bytes\n' >&2
         failures=$((failures + 1))
     fi
     GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.autocrlf GIT_CONFIG_VALUE_0=true \
@@ -792,10 +806,14 @@ run_self_test() {
         run_isolated_git -C "$fixture_dir/repo-clean" config --get core.autocrlf
     st_expect_fail "isolated git must suppress the system attributes file" \
         run_isolated_git var GIT_ATTR_SYSTEM
-    st_expect_pass "system attributes must resolve outside the isolated wrapper" \
-        env -u GIT_ATTR_NOSYSTEM git var GIT_ATTR_SYSTEM
+    if env -u GIT_ATTR_NOSYSTEM git var -l 2>/dev/null | run_rg -q -e '^GIT_ATTR_SYSTEM='; then
+        st_expect_pass "system attributes must resolve outside the isolated wrapper" \
+            env -u GIT_ATTR_NOSYSTEM git var GIT_ATTR_SYSTEM
+    else
+        printf 'self-test: skipping the GIT_ATTR_SYSTEM positive control (unsupported by this git)\n'
+    fi
     st_expect_pass "staging a commit reachable only from a detached origin HEAD must pass" \
-        stage_pinned_extractor_source "$stage_src" "$fixture_dir/stage/dest-detached" \
+        stage_pinned_commit "$stage_src" "$fixture_dir/stage/dest-detached" \
         "$stage_detached" "fixture staged tree"
     if ! printf 'forced tampered\n' > "$fixture_dir/stage/dest-detached/forced.log"; then
         fail "cannot tamper the tracked-but-ignored staged fixture"
@@ -822,13 +840,13 @@ run_self_test() {
     st_expect_fail "an untracked file injected into the staged tree must fail" \
         assert_staged_tree_matches "$fixture_dir/stage/dest-global" "$stage_head" "fixture staged tree"
     st_expect_fail "staging an unknown commit must fail" \
-        stage_pinned_extractor_source "$stage_src" "$fixture_dir/stage/dest-unknown" \
+        stage_pinned_commit "$stage_src" "$fixture_dir/stage/dest-unknown" \
         "0123456789abcdef0123456789abcdef01234567" "fixture staged tree"
     st_expect_fail "staging into a non-empty destination must fail" \
-        stage_pinned_extractor_source "$stage_src" "$fixture_dir/clean" "$stage_head" \
+        stage_pinned_commit "$stage_src" "$fixture_dir/clean" "$stage_head" \
         "fixture staged tree"
     st_expect_fail "staging from a non-repository must fail" \
-        stage_pinned_extractor_source "$fixture_dir/collate" "$fixture_dir/stage/dest-norepo" \
+        stage_pinned_commit "$fixture_dir/collate" "$fixture_dir/stage/dest-norepo" \
         "$stage_head" "fixture staged tree"
 
     st_expect_pass "consistent README pins must pass" \
@@ -949,14 +967,6 @@ source_object=$(git -C "$repo_root" rev-parse "$SOURCE_SHA^{commit}" 2>/dev/null
 if test "$source_object" != "$SOURCE_SHA"; then
     fail "source commit $SOURCE_SHA is unavailable"
 fi
-if ! git -C "$repo_root" diff --quiet "$SOURCE_SHA" -- crates; then
-    fail "current crates/ tree differs from source commit $SOURCE_SHA"
-fi
-if ! git -C "$repo_root" diff --quiet -- .gitignore crates \
-    || ! git -C "$repo_root" diff --cached --quiet -- .gitignore crates; then
-    fail "source traversal inputs or tracked ignore controls differ from HEAD"
-fi
-assert_no_untracked "$repo_root" "crates/ tree pinned to source commit $SOURCE_SHA" crates
 assert_readme_pins_consistent "$repo_root/docs/graph/README.md"
 
 extractor_head=$(git -C "$extractor_repo" rev-parse HEAD 2>/dev/null)
@@ -993,13 +1003,16 @@ full_dir="$staging/full"
 update_dir="$staging/update"
 target_dir="$staging/cargo-target"
 extractor_src="$staging/extractor-src"
+loom_src="$staging/loom-src"
 cargo_home="$staging/cargo-home"
-if ! mkdir -p "$full_dir" "$update_dir" "$extractor_src" "$cargo_home"; then
+if ! mkdir -p "$full_dir" "$update_dir" "$extractor_src" "$loom_src" "$cargo_home"; then
     fail "cannot create reproduction subdirectories"
 fi
 
-stage_pinned_extractor_source "$extractor_repo" "$extractor_src" "$EXTRACTOR_SHA" \
+stage_pinned_commit "$extractor_repo" "$extractor_src" "$EXTRACTOR_SHA" \
     "staged extractor tree pinned to $EXTRACTOR_SHA"
+stage_pinned_commit "$repo_root" "$loom_src" "$SOURCE_SHA" \
+    "staged Loom source tree pinned to $SOURCE_SHA"
 ambient_cargo_home="${CARGO_HOME:-${HOME:+$HOME/.cargo}}"
 for cache_dir in registry git; do
     if test -n "$ambient_cargo_home" && test -d "$ambient_cargo_home/$cache_dir"; then
@@ -1031,10 +1044,10 @@ if test ! -x "$binary"; then
 fi
 
 printf 'extracting source %s\n' "$SOURCE_SHA"
-if ! (cd "$repo_root" && "$binary" extract crates --out "$full_dir/docs" --vault "$full_dir/vault" --svg); then
+if ! (cd "$loom_src" && "$binary" extract crates --out "$full_dir/docs" --vault "$full_dir/vault" --svg); then
     fail "full extraction failed"
 fi
-if ! (cd "$repo_root" && "$binary" update crates --out "$update_dir/docs"); then
+if ! (cd "$loom_src" && "$binary" update crates --out "$update_dir/docs"); then
     fail "independent update build failed"
 fi
 

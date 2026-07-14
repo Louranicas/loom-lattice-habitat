@@ -17,8 +17,11 @@ The revisions have distinct roles and must not be conflated:
 | Machine receipt | this directory | `reproduction-receipt.json` |
 
 The reproduction revision is later than the source revision, but its `crates/` tree is byte-identical
-to source `17570d5…`. The harness verifies that fact with `git diff --quiet 17570d5… -- crates`
-and rejects untracked files under `crates/` before extracting. The extractor worktree must match
+to source `17570d5…`. The harness never scans caller-worktree bytes: it stages a
+configuration-isolated clone of source commit `17570d5…`, checked out detached inside the staging
+area and verified to hash to that commit's exact tree, and runs both extraction pipelines against
+that staged tree, so worktree drift, verifier git configuration, and attribute-driven smudge/clean
+filters cannot change what the extractor reads. The extractor worktree must match
 `4479bbd…` exactly: tracked modifications, staged changes, and untracked files (including hidden
 configuration such as `.cargo/config.toml`) are all rejected before the pinned build runs.
 Untracked classification honors only in-tree `.gitignore` rules — never the verifier's global
@@ -40,15 +43,16 @@ pin; the harness and its self-test fail closed if the two disagree.
 ## Canonical reproduction
 
 Requirements: Linux with Bash and GNU coreutils/findutils, plus Git, jq, ripgrep, and the
-repository-pinned Rust/Cargo toolchain. The extractor is staged as a configuration-isolated local
-clone of the pinned commit, checked out detached inside the staging area: git runs with system and
+repository-pinned Rust/Cargo toolchain. The scanned Loom source and the extractor are each staged
+as a configuration-isolated local clone of their pinned commits, checked out detached inside the
+staging area: git runs with system and
 global configuration disabled (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_SYSTEM=/dev/null`,
 `GIT_CONFIG_GLOBAL=/dev/null`), environment-injected configuration removed
 (`GIT_CONFIG_PARAMETERS` plus `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*`),
 system-wide and environment-selected attributes disabled (`GIT_ATTR_NOSYSTEM=1` with
 `GIT_ATTR_SOURCE` removed), a neutral attributes file, and no hooks, so verifier git configuration
 — file-based or environment-injected — and origin-repository attribute files cannot alter staged
-bytes. The staged checkout must hash to the pinned commit's exact tree before the build runs; that
+bytes. Each staged checkout must hash to its pinned commit's exact tree before it is used; that
 verification seeds its index from the pinned tree, so files the origin tracks despite its own
 ignore rules stay represented while content, mode, deletion, and unexpected-file drift are all
 rejected. The build uses a harness-owned `CARGO_HOME` (its `registry/` and `git/`
@@ -79,9 +83,9 @@ cd /path/to/loom-lattice-habitat
 
 The script does not overwrite this directory. It writes fresh outputs under
 `<staging>/full/docs`, an exact generated vault under `<staging>/full/vault`, an independent update
-under `<staging>/update`, a staged pinned build context under `<staging>/extractor-src`,
-`<staging>/cargo-home`, and `<staging>/cargo-target`, and a machine-readable
-`<staging>/receipt.json`. `--verify-against`
+under `<staging>/update`, a staged pinned build context under `<staging>/extractor-src`, a staged
+pinned source tree under `<staging>/loom-src`, `<staging>/cargo-home`, and `<staging>/cargo-target`,
+and a machine-readable `<staging>/receipt.json`. `--verify-against`
 compares the fresh receipt against the committed receipt as canonicalized JSON and fails closed on
 any drift; the comparison is read-only and rejects missing, non-regular-file, symlink, or invalid
 JSON receipt inputs. Omit `--verify-against` when intentionally regenerating the artifacts.
