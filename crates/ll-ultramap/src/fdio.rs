@@ -177,13 +177,15 @@ pub(crate) enum FdIoError {
         reason: String,
         /// The underlying failure's [`std::io::ErrorKind`], kept alongside
         /// `reason` so a caller can distinguish "the target does not exist"
-        /// (`ErrorKind::NotFound`, i.e. `ENOENT`, via [`FdIoError::is_not_found`])
-        /// from every OTHER read failure without re-parsing the rendered
-        /// string. This is the same P7-SHO-r3-shaped distinction
-        /// `ll_memory::fdio::FdIoError::is_not_found` closes: an
-        /// existing-but-unreadable surface must never be silently folded
-        /// into the same benign "missing" outcome a genuinely absent one
-        /// produces.
+        /// (`ErrorKind::NotFound`, i.e. `ENOENT`) from every OTHER read
+        /// failure without re-parsing the rendered string —
+        /// [`crate::repo::ReadCapability`]'s own `resolve_dir`/`read_file`
+        /// match on this field directly to collapse a genuinely-missing
+        /// ancestor into an honest `Ok(None)`. This is the same
+        /// P7-SHO-r3-shaped distinction `ll_memory::fdio::FdIoError::
+        /// is_not_found` closes: an existing-but-unreadable surface must
+        /// never be silently folded into the same benign "missing" outcome
+        /// a genuinely absent one produces.
         kind: std::io::ErrorKind,
     },
     /// A leaf's content exceeds the caller-supplied `max_bytes` ceiling
@@ -197,21 +199,6 @@ pub(crate) enum FdIoError {
     },
 }
 
-impl FdIoError {
-    /// Returns `true` for an [`FdIoError::Io`] failure whose underlying
-    /// errno was `ENOENT` (`std::io::ErrorKind::NotFound`) — the
-    /// genuinely-missing-target case an extractor may treat as "nothing to
-    /// derive here" (an empty [`crate::extract::Extraction`]), as opposed
-    /// to every other read failure, which must surface as a real
-    /// [`crate::UltramapError`] rather than collapse into the same silent
-    /// "missing" outcome. `false` for [`FdIoError::TooLarge`] — an
-    /// oversized leaf is not a missing one.
-    #[must_use]
-    pub(crate) fn is_not_found(&self) -> bool {
-        matches!(self, FdIoError::Io { kind, .. } if *kind == std::io::ErrorKind::NotFound)
-    }
-}
-
 /// Renders an `Errno` into the same human-readable string `std::io::Error`
 /// would produce, without allocating an intermediate `std::io::Error` at
 /// every call site.
@@ -220,7 +207,7 @@ fn io_reason(errno: Errno) -> String {
 }
 
 /// The [`std::io::ErrorKind`] a raw `Errno` maps to, used to populate
-/// [`FdIoError::Io::kind`] so [`FdIoError::is_not_found`] never has to
+/// [`FdIoError::Io::kind`] so a caller matching on that field never has to
 /// re-parse a rendered reason string.
 fn io_kind(errno: Errno) -> std::io::ErrorKind {
     std::io::Error::from(errno).kind()
@@ -1001,15 +988,6 @@ mod tests {
     }
 
     #[test]
-    fn too_large_is_not_reported_as_not_found() {
-        let err = FdIoError::TooLarge {
-            path: "x".to_string(),
-            limit: 16,
-        };
-        assert!(!err.is_not_found());
-    }
-
-    #[test]
     fn too_large_debug_format_mentions_the_offending_path_and_limit() {
         let err = FdIoError::TooLarge {
             path: "surface/big.bin".to_string(),
@@ -1399,43 +1377,7 @@ mod tests {
         assert_eq!(parent_dir_or_cwd(Path::new("just-a-name")), PathBuf::from("."));
     }
 
-    // ==== Group E: FdIoError / is_not_found ============================
-
-    #[test]
-    fn is_not_found_is_true_for_a_notfound_io_error() {
-        let err = FdIoError::Io {
-            path: "x".to_string(),
-            reason: "no such file or directory".to_string(),
-            kind: std::io::ErrorKind::NotFound,
-        };
-        assert!(err.is_not_found());
-    }
-
-    #[test]
-    fn is_not_found_is_false_for_a_permission_denied_io_error() {
-        let err = FdIoError::Io {
-            path: "x".to_string(),
-            reason: "permission denied".to_string(),
-            kind: std::io::ErrorKind::PermissionDenied,
-        };
-        assert!(!err.is_not_found());
-    }
-
-    #[test]
-    fn is_not_found_is_false_for_an_other_kind_io_error() {
-        let err = FdIoError::Io {
-            path: "x".to_string(),
-            reason: "is a directory".to_string(),
-            kind: std::io::ErrorKind::Other,
-        };
-        assert!(!err.is_not_found());
-    }
-
-    #[test]
-    fn is_not_found_is_false_for_an_unsafe_target() {
-        let err = FdIoError::UnsafeTarget { path: "x".to_string() };
-        assert!(!err.is_not_found());
-    }
+    // ==== Group E: FdIoError Debug formatting ===========================
 
     #[test]
     fn debug_format_of_unsafe_target_mentions_the_offending_path() {

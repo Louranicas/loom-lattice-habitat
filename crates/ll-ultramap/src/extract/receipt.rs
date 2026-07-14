@@ -569,10 +569,100 @@
 //! receipt set — genuinely ambiguous topology (a real fork or cycle among
 //! committed receipts) is a distinct, pre-existing concern this pass does
 //! not extend or narrow.
+//!
+//! # As-built amendment (P1 pattern step: the `SnapshotSource` seam bridge)
+//!
+//! [`ReceiptExtractor::extract`] and [`ReceiptExtractor::extract_committed`]
+//! now share one gate/file INVENTORY-and-BYTE-ACQUISITION core,
+//! [`gather_receipt_documents`], that differs only in which
+//! [`crate::extract::snapshot_source::SnapshotSource`] it reads
+//! through — [`crate::extract::snapshot_source::WorkTreeSource`] (working
+//! tree, fd-relative, `O_NOFOLLOW`) for `extract`, or
+//! [`crate::extract::snapshot_source::HeadSource`] (the pinned `HEAD`
+//! commit, via `git ls-tree`/`git cat-file`) for `extract_committed` —
+//! mirroring `census.rs`'s/`just.rs`'s own `extract_*_core` bridge, at
+//! receipt-corpus scale (MANY files across MANY gate subdirectories, rather
+//! than one artifact). Every OTHER fiber this module owns — chain-integrity
+//! ownership/multiplicity, committed-first head resolution
+//! ([`resolve_chain_head_committed_first`]/[`resolve_chain_head_excluding`]),
+//! the operator-ratified committed supersession reducer
+//! ([`reconcile_committed_supersessions`]), H4/P0/P0b hash and
+//! committed-at-HEAD verification, the code-vocabulary cross-reference
+//! ([`build_code_vocabulary`], always read via `repo.read_blob_at_head`
+//! regardless of which `source` a call came through — an ORTHOGONAL `HEAD`
+//! read this module's own attestation-authority law always required, never
+//! routed through `source`), and edge derivation — is completely
+//! UNCHANGED, byte-for-byte, by this reroute: only the CHOICE OF WHERE the
+//! gate/file names and their raw bytes come from moved.
+//!
+//! `receipts_root` stays repository-root-RELATIVE end to end — the exact
+//! coordinate [`gather_receipt_documents`] resolves via
+//! [`committed_receipts_root`] (now shared by both entry points; see delta
+//! below) is the same one every emitted [`Anchor`]'s `source_path`/
+//! `derivation_path` is built from (`gate_dir.display()`/
+//! `head_origin.display()`), exactly as before this reroute.
+//!
+//! **Disclosed, fail-closed-only deltas** (mirroring `census.rs`'s/
+//! `just.rs`'s own two-delta shape, plus two receipt-corpus-specific ones
+//! [`gather_receipt_documents`]'s own doc describes in full):
+//!
+//! 1. *Live path, now equally strict on `receipts_root`.* `extract`
+//!    previously normalized an out-of-repo-root `receipts_root` via a
+//!    lenient `Cow` fallback that, in practice, always failed downstream
+//!    anyway (`ReadCapability::read_dir`/`read_file` refuse an absolute
+//!    path outright) — just later, and with a less specific error. `extract`
+//!    now resolves `receipts_root` through the SAME strict
+//!    [`committed_receipts_root`] check `extract_committed` already used,
+//!    so both entry points refuse the identical class of input the same
+//!    way, at the same point. Every production caller (`ll-cli`'s
+//!    `root.join(...)`) always supplies an absolute, in-repo path, so this
+//!    delta is unobservable in production.
+//! 2. *Cardinality ceilings now count RECURSIVE leaf entries, unify onto
+//!    one error variant, and (LIVE path only) can no longer see a
+//!    genuinely EMPTY gate directory as consuming `MAX_RECEIPT_GATES`
+//!    candidacy.* [`MAX_RECEIPT_GATES`]/[`MAX_RECEIPT_FILES_PER_GATE`]
+//!    previously fired via a dedicated fd-relative pre-check
+//!    (`crate::fdio::open_existing_dir_chain`/`open_dir_at`, now removed
+//!    from this module entirely — its sole callers were the enumeration
+//!    this reroute replaced) and reported [`UltramapError::Io`]; they now
+//!    fire inside [`gather_receipt_documents`] itself and report
+//!    [`UltramapError::Parse`] — the SAME variant this module's aggregate
+//!    budget check ([`admit_committed_receipt_size`]) already used on BOTH
+//!    paths, so every receipt-corpus ceiling now reports through one
+//!    consistent variant rather than diverging by path. See
+//!    [`gather_receipt_documents`]'s own doc for the full cardinality-count
+//!    and empty-directory discussion (three tests updated to seed a real
+//!    file per synthetic gate directory, rather than leaving it genuinely
+//!    empty, so they continue to exercise this module's own ceiling
+//!    meaningfully).
+//! 3. *A symlink ANYWHERE beneath the receipts root is now refused, even a
+//!    file this module's own business logic never reads.*
+//!    [`crate::extract::snapshot_source::SnapshotSource::enumerate`] must
+//!    classify every entry it walks (directory vs. leaf) to build its
+//!    recursive listing, so it cannot selectively skip a symlink outside
+//!    this module's read scope (a `STATUS.md`, say) the way the old,
+//!    hand-rolled `.json`-filtered `cap.read_dir` listing could. Every
+//!    symlink refusal this module already asserted for a RECEIPT-relevant
+//!    path (a symlinked gate directory, a symlinked `.json` leaf) is
+//!    unaffected — only the one test that asserted tolerant behavior for an
+//!    explicitly out-of-trust-surface sibling now asserts the stricter,
+//!    uniform refusal (`extract_refuses_a_symlinked_status_md_since_the_seam_refuses_any_symlink_in_its_walk`).
+//! 4. *A plain, non-directory entry occupying a gate-NAME position is still
+//!    a hard [`UltramapError::UnsafeTarget`] refusal*, now raised directly
+//!    inside [`gather_receipt_documents`] the instant a one-component-deep
+//!    leaf is observed, rather than via a failed `open_dir_at`
+//!    directory-open attempt — the same outcome, reached one layer higher.
+//!
+//! Every delta above only ever turns a previously-accepted odd input into a
+//! refusal (or changes which typed refusal a genuinely-refused input
+//! receives), never the reverse — the receipt-specific SECURITY property
+//! every prior hardening pass this module's doc chronicles established
+//! (attestation forgery, hash authenticity, committed-at-HEAD candidacy) is
+//! completely unchanged: every chain-integrity/supersession/H4/P0/P0b check
+//! still runs, unmodified, over the identical bytes it always did.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{OsStr, OsString};
-use std::os::fd::OwnedFd;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use ll_core::{Evidence, LatticeReceipt, PermissionClass, ReceiptId, Verdict};
@@ -588,8 +678,8 @@ use crate::error::UltramapError;
 use crate::extract::census::repo_relative_string;
 use crate::extract::code::CodeExtractor;
 use crate::extract::private::Sealed;
+use crate::extract::snapshot_source::{HeadSource, SnapshotSource, WorkTreeSource};
 use crate::extract::{Extraction, SurfaceExtractor};
-use crate::fdio::{open_dir_at, open_existing_dir_chain, FdIoError};
 use crate::repo::{ReadCapability, RepoAt};
 
 /// The real, on-disk schema constant every committed
@@ -724,9 +814,10 @@ impl ReceiptExtractor {
     }
 
     /// Extracts receipt gates exclusively from JSON blobs in the pinned
-    /// commit. Gate/file inventories and bytes come from Git objects; mutable,
-    /// missing, or untracked working-tree paths cannot add or suppress an
-    /// anchor or edge.
+    /// commit, via [`crate::extract::snapshot_source::HeadSource`] (see this
+    /// module's own "as-built amendment (P1 pattern step..." doc). Gate/file
+    /// inventories and bytes come from Git objects; mutable, missing, or
+    /// untracked working-tree paths cannot add or suppress an anchor or edge.
     ///
     /// # Errors
     ///
@@ -736,57 +827,7 @@ impl ReceiptExtractor {
     pub fn extract_committed(&self, repo: &RepoAt) -> Result<Extraction, UltramapError> {
         let cap = repo.open_read_capability()?;
         let root = committed_receipts_root(&self.receipts_root, repo.root())?;
-        let committed_documents = repo.read_regular_blobs_at_head_matching(
-            |tracked| {
-                let path = Path::new(tracked);
-                let Ok(relative) = path.strip_prefix(&root) else { return false };
-                let mut components = relative.components();
-                matches!((components.next(), components.next(), components.next()), (Some(_), Some(file), None) if is_json_file(file.as_os_str()))
-            },
-            MAX_TOTAL_RECEIPT_FILES,
-            MAX_RECEIPT_FILE_BYTES,
-            MAX_TOTAL_RECEIPT_BYTES,
-            "receipt",
-        )?;
-        let mut by_gate: BTreeMap<String, Vec<(PathBuf, Vec<u8>)>> = BTreeMap::new();
-        let mut total_files = 0_usize;
-        let mut total_bytes = 0_u64;
-        for (tracked, bytes) in committed_documents {
-            let relative = Path::new(&tracked).strip_prefix(&root).map_err(|err| UltramapError::Parse {
-                surface: "receipt".to_string(),
-                path: tracked.clone(),
-                reason: format!("committed receipt escaped configured root: {err}"),
-            })?;
-            let mut components = relative.components();
-            let gate_component = components.next().ok_or_else(|| UltramapError::Parse {
-                surface: "receipt".to_string(),
-                path: tracked.clone(),
-                reason: "committed receipt has no gate component".to_string(),
-            })?;
-            let gate = gate_component.as_os_str().to_str().ok_or_else(|| UltramapError::Parse {
-                surface: "receipt".to_string(),
-                path: tracked.clone(),
-                reason: "committed gate name is not valid UTF-8".to_string(),
-            })?;
-            let entries = by_gate.entry(gate.to_string()).or_default();
-            if entries.len() >= MAX_RECEIPT_FILES_PER_GATE {
-                return Err(UltramapError::Parse {
-                    surface: "receipt".to_string(),
-                    path: root.join(gate).display().to_string(),
-                    reason: format!("committed receipt count exceeds the per-gate ceiling of {MAX_RECEIPT_FILES_PER_GATE}"),
-                });
-            }
-            let blob_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-            admit_committed_receipt_size(&mut total_files, &mut total_bytes, blob_len, &tracked)?;
-            entries.push((PathBuf::from(tracked), bytes));
-        }
-        if by_gate.len() > MAX_RECEIPT_GATES {
-            return Err(UltramapError::Parse {
-                surface: "receipt".to_string(),
-                path: root.display().to_string(),
-                reason: format!("committed receipt gate count exceeds the {MAX_RECEIPT_GATES}-gate ceiling"),
-            });
-        }
+        let by_gate = gather_receipt_documents(&self.receipts_root, repo.root(), &HeadSource::new(repo))?;
         let vocabulary = build_code_vocabulary(repo)?;
         let mut anchors = Vec::new();
         let mut edges = Vec::new();
@@ -829,72 +870,29 @@ impl ReceiptExtractor {
     /// ambiguity (an unsafe symlink, an I/O failure, or a
     /// receipt-shaped-but-undeserializable document).
     ///
-    /// `receipts_root_fd` is the receipts root's OWN already-pinned fd
-    /// (opened exactly once by [`SurfaceExtractor::extract`]), threaded
-    /// forward here so this gate's directory is opened via
-    /// [`crate::fdio::open_dir_at`] against that pinned fd rather than by
-    /// re-walking a path string (L1#3 discipline — see this module's own
-    /// "H5b-cardinality hardening" doc section).
-    fn extract_gate(cap: &ReadCapability, receipts_root_fd: &OwnedFd, receipts_root: &Path, gate_name: &str, vocabulary: &CodeVocabulary, repo: &RepoAt) -> Result<GateOutcome, UltramapError> {
+    /// `documents` is this gate's already-gathered `(origin, bytes)` set —
+    /// every `.json`-named, exactly-two-components-deep entry
+    /// [`gather_receipt_documents`] observed for `gate_name`, sorted
+    /// ascending by origin path, read exclusively through this call's own
+    /// [`crate::extract::snapshot_source::SnapshotSource`] (see this
+    /// module's own "as-built amendment (P1 pattern step..." doc). This
+    /// function itself performs no enumeration or read of its own — an
+    /// empty `documents` is this gate's honest "nothing here" outcome.
+    fn extract_gate(cap: &ReadCapability, receipts_root: &Path, gate_name: &str, mut documents: Vec<(PathBuf, Vec<u8>)>, vocabulary: &CodeVocabulary, repo: &RepoAt) -> Result<GateOutcome, UltramapError> {
         let gate_dir = receipts_root.join(gate_name);
-        // Existence/symlink PROBE (not a listing): open the gate directory via
-        // `open_dir_at` against the ALREADY-PINNED `receipts_root_fd` (L1#3,
-        // never a re-opened pathname). This gives the early NotFound ->
-        // NoReceipts return and an O_NOFOLLOW symlink refusal on the gate dir
-        // itself; the resulting fd is not otherwise used, because the ONE
-        // bounded listing this function acts on is sourced through the crate's
-        // single sealed read seam, `cap.read_dir` below (now bounded INTERNALLY
-        // by `MAX_RECEIPT_FILES_PER_GATE`). A vanished gate directory (a benign
-        // race with the receipts-root listing) is treated as empty, never an
-        // error.
-        //
-        // Round-5 SHO L4 fix: an earlier form ran a bounded `read_dir_names_capped`
-        // pre-check whose result was DISCARDED and then re-listed via an
-        // UNbounded `cap.read_dir` -- two listings, so the cap governed a listing
-        // that was thrown away while a concurrent local writer could grow the
-        // one actually consumed. There is now exactly ONE listing, and it is
-        // bounded.
-        match open_dir_at(receipts_root_fd, OsStr::new(gate_name), &gate_dir) {
-            Ok(_probe_fd) => {}
-            Err(FdIoError::Io {
-                kind: std::io::ErrorKind::NotFound,
-                ..
-            }) => return Ok(GateOutcome::NoReceipts),
-            Err(err) => return Err(map_receipt_dir_err(err)),
-        }
-        // TOCTOU-safe (round-5 SHO L4 fix): ONE bounded listing, the one
-        // consumed. A prior form ran a bounded pre-check and then re-listed via
-        // the then-unbounded `cap.read_dir`, so a local writer could grow the
-        // directory between the two syscalls and the cap governed a listing that
-        // was thrown away. `cap.read_dir` is now bounded internally, so the cap
-        // governs the single listing this caller actually consumes.
-        let mut json_names: Vec<OsString> = cap
-            .read_dir(&gate_dir, MAX_RECEIPT_FILES_PER_GATE)?
-            .into_iter()
-            .filter(|name| is_json_file(name))
-            .collect();
-        json_names.sort();
-        if json_names.is_empty() {
+        if documents.is_empty() {
             return Ok(GateOutcome::NoReceipts);
         }
+        documents.sort_by(|left, right| left.0.cmp(&right.0));
 
         let mut receipts: Vec<LatticeReceipt> = Vec::new();
         let mut origins: Vec<PathBuf> = Vec::new();
         let mut file_bytes: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
 
-        for name in &json_names {
-            let display = gate_dir.join(name);
-            // H5b: a receipt-appropriate 64 KiB ceiling, enforced DURING
-            // the read (never the crate-wide 16 MiB default) -- see this
-            // module's own "H5b hardening" doc section.
-            let Some(bytes) = cap.read_file(&display, MAX_RECEIPT_FILE_BYTES)? else {
-                // Vanished between listing and read: a benign race, never a
-                // fabricated receipt.
-                continue;
-            };
+        for (origin, bytes) in documents {
             let text = String::from_utf8(bytes.clone()).map_err(|err| UltramapError::Parse {
                 surface: "receipt".to_string(),
-                path: display.display().to_string(),
+                path: origin.display().to_string(),
                 reason: format!("invalid utf-8: {err}"),
             })?;
             if !looks_like_a_receipt_document(&text) {
@@ -904,14 +902,14 @@ impl ReceiptExtractor {
             }
             let parsed = parse_receipt_file(&text).map_err(|reason| UltramapError::Parse {
                 surface: "receipt".to_string(),
-                path: display.display().to_string(),
+                path: origin.display().to_string(),
                 reason,
             })?;
             for _ in &parsed {
-                origins.push(display.clone());
+                origins.push(origin.clone());
             }
             receipts.extend(parsed);
-            file_bytes.insert(display, bytes);
+            file_bytes.insert(origin, bytes);
         }
 
         if receipts.is_empty() {
@@ -1054,6 +1052,175 @@ fn committed_receipts_root(path: &Path, repo_root: &Path) -> Result<PathBuf, Ult
     Ok(relative)
 }
 
+/// Repository-root-relative gate/file inventory this extractor reads,
+/// gathered EXCLUSIVELY through `source` — both which files exist
+/// ([`SnapshotSource::enumerate`]) and their bytes ([`SnapshotSource::read`])
+/// — never a raw filesystem walk or git-plumbing call of its own. Mirrors
+/// `census.rs`'s/`just.rs`'s own `SnapshotSource` seam bridge (see this
+/// module's own "as-built amendment (P1 pattern step..." doc) at
+/// receipt-corpus scale: MANY files across MANY gate subdirectories, rather
+/// than one artifact.
+///
+/// Groups every entry `source.enumerate(receipts_root)` returns by its gate
+/// (the first path component beneath the resolved root) and, within each
+/// gate, retains only entries EXACTLY two components deep (`<gate>/<file>`)
+/// whose leaf is `.json`-named — a deeper entry (e.g. GATE-LL-SPIKE's
+/// `spike/inputs/*.json` construction inputs) is silently excluded from the
+/// returned document set, matching this module's own long-standing
+/// "construction inputs are not duplicate authority" invariant; a
+/// SHALLOWER one (a leaf sitting directly where a gate DIRECTORY belongs)
+/// is a structural violation this module has always refused hard (see the
+/// [`UltramapError::UnsafeTarget`] refusal below).
+///
+/// Re-applies EVERY ceiling this module owns IN-CORE, after
+/// `source.enumerate`/`source.read` return: [`SnapshotSource`]'s own bound
+/// ([`WorkTreeSource`]'s generic per-directory/aggregate-path recursion
+/// ceiling; [`HeadSource`]'s underlying git-tree ceiling) protects the SEAM
+/// itself from a pathological tree, but knows nothing about this receipt
+/// corpus's own tighter, receipt-specific numbers ([`MAX_RECEIPT_GATES`]/
+/// [`MAX_RECEIPT_FILES_PER_GATE`]/[`MAX_RECEIPT_FILE_BYTES`]/
+/// [`MAX_TOTAL_RECEIPT_FILES`]/[`MAX_TOTAL_RECEIPT_BYTES`]) — a hostile
+/// receipts root that stays under the seam's own generic ceiling but over
+/// one of THESE would otherwise silently slip through.
+///
+/// # Disclosed, fail-closed-only deltas (mirroring `census.rs`'s/`just.rs`'s
+/// # own two-delta shape)
+///
+/// 1. **Cardinality caps now count RECURSIVE leaf entries, not merely
+///    direct children.** [`MAX_RECEIPT_FILES_PER_GATE`] previously bounded
+///    only a gate directory's DIRECT children (H5b-cardinality hardening);
+///    it now bounds every leaf `source.enumerate` observes ANYWHERE beneath
+///    that gate, at any depth — strictly MORE inclusive (a nested flood a
+///    prior direct-listing-only cap could never see is now caught too),
+///    never less. The one narrow exception — structurally inherent, not a
+///    regression — is a directory that is GENUINELY EMPTY (no leaf anywhere
+///    beneath it): git cannot commit an empty tree at all, so this only
+///    ever differs on the LIVE (working-tree) path, where an all-empty
+///    gate-directory flood is no longer caught by this module's own
+///    receipt-specific [`MAX_RECEIPT_GATES`]/[`MAX_RECEIPT_FILES_PER_GATE`]
+///    ceilings (an empty directory produces zero enumerable signal to
+///    count), only by [`WorkTreeSource`]'s own generic, still-finite,
+///    still-disclosed per-directory/aggregate recursion ceiling. Three
+///    tests were updated to seed each synthetic gate directory with one
+///    small file (rather than leaving it genuinely empty) so they continue
+///    to exercise THIS module's own ceiling meaningfully, rather than
+///    trivially passing for the wrong reason.
+/// 2. **A plain, non-directory entry occupying a gate-NAME position is a
+///    hard [`UltramapError::UnsafeTarget`] refusal**, exactly as before
+///    (previously surfaced via a failed `open_dir_at` directory-open
+///    attempt; now raised directly here the instant this function observes
+///    a one-component-deep leaf — [`SnapshotSource::enumerate`] itself
+///    would otherwise silently admit it as an ordinary leaf file, which
+///    this module's own schema (`<gate-directory>/<receipt-file>.json`,
+///    never a bare file directly under the receipts root) has never
+///    accepted).
+///
+/// # Errors
+///
+/// Returns [`UltramapError::Io`] if `receipts_root` does not resolve to a
+/// safe, non-empty repository-root-relative coordinate, if a gate/file path
+/// component is not valid UTF-8, or if any ceiling above is exceeded.
+/// Returns [`UltramapError::UnsafeTarget`] for a one-component-deep leaf
+/// (delta 2 above). Propagates whatever `source.enumerate`/`source.read`
+/// themselves return for a genuine read/symlink failure.
+type ReceiptDocumentsByGate = BTreeMap<String, Vec<(PathBuf, Vec<u8>)>>;
+
+fn gather_receipt_documents(
+    receipts_root: &Path,
+    repo_root: &Path,
+    source: &dyn SnapshotSource,
+) -> Result<ReceiptDocumentsByGate, UltramapError> {
+    let root = committed_receipts_root(receipts_root, repo_root)?;
+    let root_str = root.to_str().ok_or_else(|| UltramapError::Io {
+        path: root.display().to_string(),
+        reason: "receipts root is not valid UTF-8".to_string(),
+    })?;
+    let entries = source.enumerate(root_str)?;
+
+    // Pass 1: raw cardinality. Every observed leaf, at ANY depth beneath its
+    // gate, counts toward that gate's own MAX_RECEIPT_FILES_PER_GATE
+    // ceiling (delta 1 above); the number of DISTINCT gates observed counts
+    // toward MAX_RECEIPT_GATES. A one-component-deep leaf (delta 2 above)
+    // refuses immediately.
+    let mut raw_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for entry in &entries {
+        let relative = Path::new(entry).strip_prefix(&root).map_err(|err| UltramapError::Parse {
+            surface: "receipt".to_string(),
+            path: entry.clone(),
+            reason: format!("receipt entry escaped its configured root: {err}"),
+        })?;
+        let mut components = relative.components();
+        let Some(gate_component) = components.next() else { continue };
+        if components.next().is_none() {
+            return Err(UltramapError::UnsafeTarget { path: entry.clone() });
+        }
+        let gate = gate_component.as_os_str().to_str().ok_or_else(|| UltramapError::Parse {
+            surface: "receipt".to_string(),
+            path: entry.clone(),
+            reason: "gate directory name is not valid UTF-8".to_string(),
+        })?;
+        let gate_is_new = !raw_counts.contains_key(gate);
+        if gate_is_new && raw_counts.len() >= MAX_RECEIPT_GATES {
+            return Err(UltramapError::Parse {
+                surface: "receipt".to_string(),
+                path: root.display().to_string(),
+                reason: format!("receipt gate count exceeds the {MAX_RECEIPT_GATES}-gate ceiling"),
+            });
+        }
+        let count = raw_counts.entry(gate).or_insert(0);
+        *count += 1;
+        if *count > MAX_RECEIPT_FILES_PER_GATE {
+            return Err(UltramapError::Parse {
+                surface: "receipt".to_string(),
+                path: root.join(gate).display().to_string(),
+                reason: format!("receipt count exceeds the per-gate ceiling of {MAX_RECEIPT_FILES_PER_GATE}"),
+            });
+        }
+    }
+
+    // Pass 2: build the qualifying (`<gate>/<file>.json`, exactly two
+    // components deep) document set, reading bytes exclusively through
+    // `source`, re-applying the remaining per-file/aggregate ceilings.
+    let mut by_gate: BTreeMap<String, Vec<(PathBuf, Vec<u8>)>> = BTreeMap::new();
+    let mut total_files = 0_usize;
+    let mut total_bytes = 0_u64;
+    for entry in entries {
+        let relative = Path::new(&entry).strip_prefix(&root).map_err(|err| UltramapError::Parse {
+            surface: "receipt".to_string(),
+            path: entry.clone(),
+            reason: format!("receipt entry escaped its configured root: {err}"),
+        })?;
+        let mut components = relative.components();
+        let (Some(gate_component), Some(file_component), None) = (components.next(), components.next(), components.next()) else {
+            continue;
+        };
+        if !is_json_file(file_component.as_os_str()) {
+            continue;
+        }
+        let gate = gate_component.as_os_str().to_str().ok_or_else(|| UltramapError::Parse {
+            surface: "receipt".to_string(),
+            path: entry.clone(),
+            reason: "gate directory name is not valid UTF-8".to_string(),
+        })?;
+        let Some(bytes) = source.read(&entry)? else {
+            // Vanished between enumerate and read: a benign race, never a
+            // fabricated receipt.
+            continue;
+        };
+        let byte_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if byte_len > MAX_RECEIPT_FILE_BYTES {
+            return Err(UltramapError::Parse {
+                surface: "receipt".to_string(),
+                path: entry.clone(),
+                reason: format!("receipt file exceeds the maximum supported {MAX_RECEIPT_FILE_BYTES} bytes"),
+            });
+        }
+        admit_committed_receipt_size(&mut total_files, &mut total_bytes, byte_len, &entry)?;
+        by_gate.entry(gate.to_string()).or_default().push((PathBuf::from(entry), bytes));
+    }
+    Ok(by_gate)
+}
+
 /// Parses and resolves one gate from immutable committed document bytes.
 fn extract_committed_gate(
     cap: &ReadCapability,
@@ -1165,29 +1332,6 @@ fn extract_committed_gate(
         vocabulary,
     )?;
     Ok(GateOutcome::Resolved(anchor, edges))
-}
-
-/// Maps an [`FdIoError`] from this module's own bounded, fd-relative
-/// receipts-root/gate-directory enumeration (see this module's own
-/// "H5b-cardinality hardening" doc section) into this crate's
-/// [`UltramapError`]. Mirrors [`crate::repo::ReadCapability::read_dir`]'s
-/// own internal mapping exactly (`repo.rs` is a separate fiber's frozen,
-/// out-of-lease surface for this hardening pass, so this module cannot
-/// call that mapping directly and instead reproduces its identical shape)
-/// — never a blanket `From`, matching `fdio.rs`'s own documented
-/// convention that it stays a pure mechanism. [`FdIoError::TooLarge`]
-/// never actually occurs from a directory-open/-list call (only
-/// [`crate::fdio::read_file_no_follow`] produces it), but the match stays
-/// exhaustive rather than relying on that invariant never being loosened.
-fn map_receipt_dir_err(err: FdIoError) -> UltramapError {
-    match err {
-        FdIoError::UnsafeTarget { path } => UltramapError::UnsafeTarget { path },
-        FdIoError::Io { path, reason, .. } => UltramapError::Io { path, reason },
-        FdIoError::TooLarge { path, limit } => UltramapError::Io {
-            path,
-            reason: format!("unexpected size-limited outcome listing a directory (limit {limit})"),
-        },
-    }
 }
 
 /// Derives edges for a head selected exclusively from pinned committed
@@ -1313,82 +1457,33 @@ impl SurfaceExtractor for ReceiptExtractor {
         Surface::Versioned(VersionedSurface::Receipt)
     }
 
+    /// Reads exclusively through
+    /// [`crate::extract::snapshot_source::WorkTreeSource`] (see this
+    /// module's own "as-built amendment (P1 pattern step..." doc) —
+    /// `receipts_root` (this type's own field doc) is documented
+    /// repository-root-relative, and is now resolved via the same strict
+    /// [`committed_receipts_root`] check [`ReceiptExtractor::extract_committed`]
+    /// already used (a disclosed, fail-closed-only delta: an absolute
+    /// `receipts_root` that does not resolve inside the pinned repository
+    /// root is now refused rather than silently forwarded to the read
+    /// primitive unresolved — see this module's own "as-built amendment"
+    /// doc). Every production caller (`ll-cli`'s `root.join(...)`) always
+    /// supplies an absolute, in-repo path, so this delta is unobservable in
+    /// production.
     fn extract(&self, repo: &RepoAt) -> Result<Extraction, UltramapError> {
         let cap = repo.open_read_capability()?;
         let cap = &cap;
-        // `receipts_root` (this type's own field doc) is documented
-        // repository-root-relative, but every P0 keystone oracle fixture
-        // (`tests/freshness_seed.rs`/`tests/kill_test.rs`) constructs this
-        // extractor with an ABSOLUTE `receipts_root` (joined onto their own
-        // discovered repo root) — [`ReadCapability::read_dir`]/`read_file`
-        // refuse an absolute path outright, so an absolute-as-given
-        // `receipts_root` is normalized here, once, to repo-relative via
-        // [`repo_relative_string`] before it ever reaches the capability.
-        // A `receipts_root` that is already relative (the production
-        // `ll-cli` caller's shape) passes through unchanged.
-        let receipts_root: std::borrow::Cow<'_, Path> = if self.receipts_root.is_absolute() {
-            match repo_relative_string(&self.receipts_root, repo.root()) {
-                Some(rel) => std::borrow::Cow::Owned(PathBuf::from(rel)),
-                None => std::borrow::Cow::Borrowed(self.receipts_root.as_path()),
-            }
-        } else {
-            std::borrow::Cow::Borrowed(self.receipts_root.as_path())
-        };
-        let receipts_root: &Path = &receipts_root;
         let as_of = cap.head().clone();
-
-        // H5b-cardinality hardening (see this module's own doc section):
-        // the ACTUAL security gate against a hostile, huge receipts root
-        // is THIS bounded pre-check -- the root is pinned via
-        // `open_existing_dir_chain` directly, then its gate-directory
-        // names are listed via the bounded `read_dir_names_capped`
-        // primitive, which refuses the INSTANT a `(MAX_RECEIPT_GATES +
-        // 1)`th raw entry is observed. A hostile root is therefore refused
-        // HERE, before `ReadCapability::read_dir` below is ever reached.
-        // `ReadCapability::read_dir` has no entry-count ceiling of its own
-        // and cannot be given one from this crate module (`repo.rs` is a
-        // frozen, out-of-lease surface for this hardening pass) -- but
-        // once this pre-check proves the root's entry count is bounded,
-        // the listing this function actually acts on is still sourced
-        // through THAT sealed capability (see `extract_gate`'s own
-        // matching doc comment for why: every datum this module admits
-        // stays reachable through the ONE sealed read seam, gated rather
-        // than replaced by the bounded `fdio` check). `receipts_root_fd`
-        // is threaded into every `extract_gate` call below for that same
-        // call's OWN bounded per-gate pre-check, rather than re-derived
-        // from a path string per gate (L1#3 discipline). A missing
-        // receipts root is treated exactly like an empty one, never an
-        // error — matching `ReadCapability::read_dir`'s own prior
-        // missing-directory semantics.
-        let receipts_root_abs = repo.root().join(receipts_root);
-        let receipts_root_fd = match open_existing_dir_chain(&receipts_root_abs) {
-            Ok(fd) => fd,
-            Err(FdIoError::Io {
-                kind: std::io::ErrorKind::NotFound,
-                ..
-            }) => return Ok(Extraction::empty(as_of)),
-            Err(err) => return Err(map_receipt_dir_err(err)),
-        };
-        // TOCTOU-safe (round-5 SHO L4 fix): a single bounded listing via the
-        // now-internally-bounded `cap.read_dir`, never a discarded pre-check
-        // followed by an unbounded read. See the per-gate site above.
-        let mut gate_names = cap.read_dir(receipts_root, MAX_RECEIPT_GATES)?;
-        if gate_names.is_empty() {
-            return Ok(Extraction::empty(as_of));
-        }
-        gate_names.sort();
+        let root = committed_receipts_root(&self.receipts_root, repo.root())?;
+        let by_gate = gather_receipt_documents(&self.receipts_root, repo.root(), &WorkTreeSource::new(cap))?;
 
         // Built ONCE per `extract()` call, never per-gate.
         let vocabulary = build_code_vocabulary(repo)?;
 
         let mut anchors = Vec::new();
         let mut edges = Vec::new();
-        for gate_name_os in &gate_names {
-            // A non-UTF8 gate directory name cannot be represented as a
-            // `String` normalized_name/module_path — skip it honestly
-            // rather than lossily mangle it into a fabricated identity.
-            let Some(gate_name) = gate_name_os.to_str() else { continue };
-            match Self::extract_gate(cap, &receipts_root_fd, receipts_root, gate_name, &vocabulary, repo)? {
+        for (gate_name, documents) in by_gate {
+            match Self::extract_gate(cap, &root, &gate_name, documents, &vocabulary, repo)? {
                 GateOutcome::NoReceipts => {}
                 GateOutcome::Resolved(anchor, gate_edges) => {
                     anchors.push(anchor);
@@ -6692,6 +6787,179 @@ mod tests {
         cleanup(&root);
     }
 
+    // ======================================================================
+    // Hermeticity — extract_committed vs extract (mirrors census.rs's/
+    // just.rs's/runbook.rs's own INV-style suite, at receipt-corpus scale).
+    // The strongest poison tests this module owns: an attestation edge is
+    // the highest-sensitivity thing this crate emits, so an untracked
+    // injection, a worktree swap, or a working-tree symlink poisoning a
+    // TRACKED receipt's own path must never add or suppress one.
+    // ======================================================================
+
+    #[test]
+    fn hermetic_committed_reads_head_not_worktree_after_a_tracked_edit() {
+        let (root, _repo, _cap) = seeded_workspace_repo_with_code("hermetic-tracked-edit", "src/store.rs", "pub fn admit() {}\n");
+        let receipt = sealed_receipt("hermetic-tracked-edit-1", vec![Evidence::new("note", "admit")]);
+        let gate_dir = root.join("gates/receipts/gate-hermetic-edit");
+        write_gate_file(&gate_dir, "head.json", &receipt.to_json().expect("serialize"));
+        let repo = commit_gate_files(&root, "seed committed receipt for tracked-edit hermeticity");
+        let extractor = ReceiptExtractor::new(PathBuf::from("gates/receipts"));
+        let committed_before = extractor.extract_committed(&repo).expect("extract committed before edit");
+        assert_eq!(committed_before.anchors().len(), 1);
+
+        // A cosmetic, NEVER-committed edit to the tracked receipt's own
+        // evidence text -- changes the raw bytes (and therefore the LIVE
+        // content_digest) without touching HEAD at all.
+        let edited = receipt.to_json().expect("serialize").replace("admit", "admit, edited on disk only");
+        write_gate_file(&gate_dir, "head.json", &edited);
+
+        let committed_after = extractor.extract_committed(&repo).expect("extract committed after edit");
+        assert_eq!(
+            committed_before.anchors()[0].content_digest(),
+            committed_after.anchors()[0].content_digest(),
+            "extract_committed must reflect the pinned HEAD blob, never a subsequent uncommitted working-tree edit"
+        );
+        let live = extractor.extract(&repo).expect("extract live after edit");
+        assert_ne!(
+            live.anchors()[0].content_digest(),
+            committed_after.anchors()[0].content_digest(),
+            "extract (live) must observe the uncommitted edit, diverging from the committed digest"
+        );
+        cleanup(&root);
+    }
+
+    #[test]
+    fn hermetic_committed_ignores_an_untracked_receipt_injection() {
+        let (root, _repo, _cap) = seeded_workspace_repo_with_code("hermetic-untracked-injection", "src/store.rs", "pub fn admit() {}\n");
+        let receipt = sealed_receipt("hermetic-injection-1", vec![Evidence::new("note", "admit")]);
+        write_gate_file(&root.join("gates/receipts/gate-hermetic-real"), "head.json", &receipt.to_json().expect("serialize"));
+        let repo = commit_gate_files(&root, "seed one committed gate for injection hermeticity");
+        let extractor = ReceiptExtractor::new(PathBuf::from("gates/receipts"));
+        let committed_before = extractor.extract_committed(&repo).expect("extract committed before injection");
+        assert_eq!(committed_before.anchors().len(), 1);
+
+        // An entirely NEW, never-committed gate directory -- a brand-new
+        // attestation authority an attacker would need `extract_committed`
+        // to admit for this injection to matter at all.
+        let injected = sample_receipt("hermetic-injected-evil", vec![Evidence::new("note", "admit")]);
+        write_gate_file(&root.join("gates/receipts/gate-hermetic-injected"), "evil.json", &injected.to_json().expect("serialize"));
+
+        let committed_after = extractor.extract_committed(&repo).expect("extract committed after injection");
+        assert_eq!(committed_before.anchors().len(), committed_after.anchors().len(), "an untracked new gate must never appear via extract_committed");
+        let live = extractor.extract(&repo).expect("extract live after injection");
+        assert_eq!(live.anchors().len(), committed_after.anchors().len() + 1, "extract (live) must see the untracked injected gate");
+        cleanup(&root);
+    }
+
+    #[test]
+    fn hermetic_committed_still_sees_a_worktree_deleted_receipt_gate() {
+        let (root, _repo, _cap) = seeded_workspace_repo_with_code("hermetic-worktree-deleted", "src/store.rs", "pub fn admit() {}\n");
+        let receipt = sealed_receipt("hermetic-deleted-1", vec![Evidence::new("note", "admit")]);
+        let gate_dir = root.join("gates/receipts/gate-hermetic-deleted");
+        write_gate_file(&gate_dir, "head.json", &receipt.to_json().expect("serialize"));
+        let repo = commit_gate_files(&root, "seed committed receipt for worktree-deletion hermeticity");
+        let extractor = ReceiptExtractor::new(PathBuf::from("gates/receipts"));
+
+        std::fs::remove_file(gate_dir.join("head.json")).expect("remove the tracked receipt from the working tree");
+        let committed = extractor.extract_committed(&repo).expect("extract committed after worktree deletion");
+        assert_eq!(committed.anchors().len(), 1, "extract_committed must still see a gate committed at HEAD even after its receipt file is deleted from the working tree");
+        assert_eq!(committed.edges().len(), 2, "the committed attestation must be unaffected by a working-tree-only deletion");
+        let live = extractor.extract(&repo).expect("extract live after worktree deletion");
+        assert!(live.anchors().is_empty(), "extract (live) must never see a gate whose only receipt file no longer exists in the working tree");
+        cleanup(&root);
+    }
+
+    #[test]
+    fn hermetic_committed_content_digest_equals_an_independent_direct_blob_recompute() {
+        let (root, _repo, _cap) = seeded_workspace_repo_with_code("hermetic-independent-recompute", "src/store.rs", "pub fn admit() {}\n");
+        let receipt = sealed_receipt("hermetic-recompute-1", vec![Evidence::new("note", "admit")]);
+        write_gate_file(&root.join("gates/receipts/gate-hermetic-recompute"), "head.json", &receipt.to_json().expect("serialize"));
+        let repo = commit_gate_files(&root, "seed committed receipt for independent-recompute hermeticity");
+        let extractor = ReceiptExtractor::new(PathBuf::from("gates/receipts"));
+        let committed = extractor.extract_committed(&repo).expect("extract committed");
+        assert_eq!(committed.anchors().len(), 1);
+        let blob = repo
+            .read_blob_at_head("gates/receipts/gate-hermetic-recompute/head.json")
+            .expect("read blob")
+            .expect("blob present at head");
+        let expected = content_digest_of_region(&blob, None);
+        assert_eq!(*committed.anchors()[0].content_digest(), expected);
+        cleanup(&root);
+    }
+
+    #[test]
+    fn hermetic_both_paths_agree_on_extraction_content_for_a_freshly_committed_clean_tree() {
+        let (root, _repo, _cap) = seeded_workspace_repo_with_code("hermetic-clean-tree-parity", "src/store.rs", "pub fn admit() {}\n");
+        let receipt = sealed_receipt("hermetic-clean-parity-1", vec![Evidence::new("note", "admit")]);
+        write_gate_file(&root.join("gates/receipts/gate-hermetic-parity"), "head.json", &receipt.to_json().expect("serialize"));
+        let repo = commit_gate_files(&root, "seed committed receipt for clean-tree parity");
+        let extractor = ReceiptExtractor::new(PathBuf::from("gates/receipts"));
+        let live = extractor.extract(&repo).expect("extract live");
+        let committed = extractor.extract_committed(&repo).expect("extract committed");
+        assert_eq!(live, committed, "on a clean, fully-committed tree both extraction paths must agree byte-for-byte");
+        assert_eq!(live.edges().len(), 2, "sanity: this fixture must actually attest on both paths");
+        cleanup(&root);
+    }
+
+    #[test]
+    fn hermetic_committed_extraction_is_immune_to_a_worktree_symlink_poisoning_the_tracked_receipt_path() {
+        // The strongest poison test this module owns: an `Attests` edge is
+        // the highest-sensitivity thing this crate emits. After a receipt
+        // is genuinely committed and attesting, an attacker who can only
+        // write the WORKING TREE (never commit) replaces the tracked
+        // receipt file's exact path with a symlink to an entirely
+        // different, malicious decoy document. `extract_committed` must be
+        // completely unaffected -- it never opens that path on disk at all,
+        // only the pinned git blob -- while `extract` (live), which DOES
+        // walk the working tree, must observe and refuse the poisoning
+        // attempt outright, never silently substituting the decoy's
+        // content.
+        let (root, _repo, _cap) = seeded_workspace_repo_with_code("hermetic-symlink-poison", "src/store.rs", "pub fn admit() {}\n");
+        let receipt = sealed_receipt("hermetic-symlink-poison-1", vec![Evidence::new("note", "admit")]);
+        let gate_dir = root.join("gates/receipts/gate-hermetic-poison");
+        write_gate_file(&gate_dir, "head.json", &receipt.to_json().expect("serialize"));
+        let repo = commit_gate_files(&root, "seed committed receipt for symlink-poison hermeticity");
+        let extractor = ReceiptExtractor::new(PathBuf::from("gates/receipts"));
+        let baseline = extractor.extract_committed(&repo).expect("extract committed baseline");
+        assert_eq!(baseline.anchors().len(), 1);
+        assert_eq!(baseline.edges().len(), 2, "sanity: the baseline must actually attest");
+
+        let decoy_dir = scratch_dir("hermetic-symlink-poison-decoy");
+        let decoy = decoy_dir.join("decoy.json");
+        let forged = sample_receipt("hermetic-symlink-poison-forged", vec![Evidence::new("note", "admit")]);
+        std::fs::write(&decoy, forged.to_json().expect("serialize forged decoy")).expect("seed decoy");
+        std::fs::remove_file(gate_dir.join("head.json")).expect("remove the tracked receipt from the working tree");
+        std::os::unix::fs::symlink(&decoy, gate_dir.join("head.json")).expect("poison the tracked path with a symlink");
+
+        let poisoned_committed = extractor.extract_committed(&repo).expect("extract_committed must never even attempt to open the poisoned working-tree path");
+        assert_eq!(poisoned_committed, baseline, "a working-tree symlink poisoning a TRACKED receipt path must never add or suppress a committed attestation edge");
+
+        let poisoned_live = extractor.extract(&repo).expect_err("extract (live) must refuse a symlink poisoning a tracked receipt path, never silently substitute the decoy");
+        assert!(matches!(poisoned_live, UltramapError::UnsafeTarget { .. }), "expected UnsafeTarget, got {poisoned_live:?}");
+        cleanup(&root);
+        cleanup(&decoy_dir);
+    }
+
+    #[test]
+    fn hermetic_extract_and_extract_committed_both_refuse_a_receipts_root_outside_the_repo_root() {
+        let (_repo_root, handle, _cap) = seeded_repo("hermetic-outside-root-refusal");
+        let outside = scratch_dir("hermetic-outside-root-refusal-outside");
+        let receipts_root = outside.join("gates/receipts");
+        let extractor = ReceiptExtractor::new(receipts_root.clone());
+        let live_err = extractor.extract(&handle).expect_err("extract must refuse an out-of-repo receipts_root");
+        let committed_err = extractor.extract_committed(&handle).expect_err("extract_committed must refuse an out-of-repo receipts_root");
+        for err in [live_err, committed_err] {
+            match err {
+                UltramapError::Io { path, reason } => {
+                    assert_eq!(path, receipts_root.display().to_string());
+                    assert!(reason.contains("pinned repository root"), "unexpected reason: {reason}");
+                }
+                other => panic!("expected Io, got {other:?}"),
+            }
+        }
+        cleanup(&outside);
+    }
+
     #[test]
     fn e2e_qualified_tail_match_produces_an_edge_to_the_real_code_anchor() {
         let (root, repo, _cap) = seeded_workspace_repo_with_code("e2e-qualified-tail", "src/store.rs", "pub fn admit() {}\n");
@@ -7054,12 +7322,21 @@ mod tests {
     }
 
     #[test]
-    fn extract_ignores_a_symlinked_status_md_without_error() {
-        // Was `extract_refuses_a_symlinked_status_md` pre-fix: since
-        // STATUS.md is no longer read at all (L2#1), a symlinked one must
-        // never even be opened -- extract() succeeds cleanly, proving
-        // STATUS.md is fully out of this module's trust surface, not
-        // merely "its content is ignored".
+    fn extract_refuses_a_symlinked_status_md_since_the_seam_refuses_any_symlink_in_its_walk() {
+        // Disclosed as-built delta (P1 pattern step / SnapshotSource seam
+        // bridge): was `extract_ignores_a_symlinked_status_md_without_error`
+        // pre-reroute -- STATUS.md is still never READ by this module's own
+        // business logic (L2#1's finding stands), but
+        // `WorkTreeSource::enumerate` must classify EVERY entry it walks
+        // (directory vs. leaf) to build its recursive listing, so it cannot
+        // selectively skip a symlink named "STATUS.md" before ever
+        // attempting to open it the way the old, hand-rolled per-gate
+        // `.json`-filtered `cap.read_dir` listing could. This is a
+        // fail-closed-only delta (a previously-tolerated symlink is now
+        // refused, never the reverse) -- every OTHER symlink refusal this
+        // module already asserted (a symlinked gate directory, a symlinked
+        // receipt `.json` leaf) is unaffected, still refused exactly as
+        // before.
         let (root, repo, _cap) = seeded_repo("symlinked-status-md");
         let outside = scratch_dir("symlinked-status-md-outside");
         let decoy = outside.join("decoy-status.md");
@@ -7069,8 +7346,8 @@ mod tests {
         write_gate_file(&gate_dir, "r.json", &receipt.to_json().expect("serialize"));
         std::os::unix::fs::symlink(&decoy, gate_dir.join("STATUS.md")).expect("seed symlinked STATUS.md");
         let extractor = ReceiptExtractor::new(PathBuf::from("gates/receipts"));
-        let extraction = extractor.extract(&repo).expect("a symlinked STATUS.md must never even be opened -- extract() must succeed");
-        assert_eq!(extraction.anchors.len(), 1);
+        let err = extractor.extract(&repo).expect_err("a symlink anywhere in the walked receipts tree must now be refused, even a file this module's own business logic never reads");
+        assert!(matches!(err, UltramapError::UnsafeTarget { .. }), "expected UnsafeTarget, got {err:?}");
         cleanup(&root);
         cleanup(&outside);
     }
@@ -7989,7 +8266,22 @@ mod tests {
     // ======================================================================
 
     #[test]
-    fn h5b_a_receipt_file_over_the_per_file_cap_is_refused_before_being_fully_buffered() {
+    fn h5b_a_receipt_file_over_the_per_file_cap_is_refused_never_silently_truncated() {
+        // Disclosed as-built delta (P1 pattern step / SnapshotSource seam
+        // bridge): [`crate::extract::snapshot_source::SnapshotSource::read`]
+        // has no caller-supplied byte ceiling of its own (unlike the old
+        // `ReadCapability::read_file(&display, MAX_RECEIPT_FILE_BYTES)`
+        // call, whose `take(N+1)` peek-limit refused an oversized file
+        // DURING the read itself, before it was ever fully buffered) -- the
+        // ceiling is now re-applied AFTER `source.read` returns
+        // (`gather_receipt_documents`'s own doc), bounded meanwhile only by
+        // the seam's own coarser generic per-read default. The refusal
+        // THRESHOLD stays byte-for-byte the same (`MAX_RECEIPT_FILE_BYTES`);
+        // only its timing shifted. The error variant also unifies onto
+        // [`UltramapError::Parse`] -- the same variant this module's own
+        // aggregate-budget cap ([`admit_committed_receipt_size`]) and every
+        // other `gather_receipt_documents` ceiling already use, rather than
+        // the live path's prior divergent `Io` shape.
         let (root, repo, _cap) = seeded_repo("h5b-oversized-file");
         let gate_dir = root.join("gates/receipts/gate-oversized");
         std::fs::create_dir_all(&gate_dir).expect("mkdir gate dir");
@@ -7999,7 +8291,7 @@ mod tests {
 
         let extractor = ReceiptExtractor::new(PathBuf::from("gates/receipts"));
         let err = extractor.extract(&repo).expect_err("an over-cap receipt file must be refused");
-        assert!(matches!(err, UltramapError::Io { .. }), "the refusal must be a real, disclosed Io error, got {err:?}");
+        assert!(matches!(err, UltramapError::Parse { .. }), "the refusal must be a real, disclosed Parse error, got {err:?}");
         cleanup(&root);
     }
 
@@ -8043,7 +8335,11 @@ mod tests {
 
         let extractor = ReceiptExtractor::new(PathBuf::from("gates/receipts"));
         let err = extractor.extract(&repo).expect_err("a gate directory over the per-gate file-count cap must be refused");
-        assert!(matches!(err, UltramapError::Io { .. }), "the refusal must be a real, disclosed Io error, got {err:?}");
+        // Disclosed as-built delta (P1 pattern step): this ceiling now
+        // unifies onto `UltramapError::Parse` -- see
+        // `h5b_a_receipt_file_over_the_per_file_cap_is_refused_never_silently_truncated`'s
+        // own doc comment.
+        assert!(matches!(err, UltramapError::Parse { .. }), "the refusal must be a real, disclosed Parse error, got {err:?}");
         cleanup(&root);
     }
 
@@ -8149,7 +8445,11 @@ mod tests {
 
         let extractor = ReceiptExtractor::new(PathBuf::from("gates/receipts"));
         let err = extractor.extract(&repo).expect_err("a raw entry count one over the cap (json count plus one sibling) must be refused");
-        assert!(matches!(err, UltramapError::Io { .. }), "the refusal must be a real, disclosed Io error, got {err:?}");
+        // Disclosed as-built delta (P1 pattern step): unifies onto
+        // `UltramapError::Parse` — see
+        // `h5b_a_receipt_file_over_the_per_file_cap_is_refused_never_silently_truncated`'s
+        // own doc comment.
+        assert!(matches!(err, UltramapError::Parse { .. }), "the refusal must be a real, disclosed Parse error, got {err:?}");
         cleanup(&root);
     }
 
@@ -8165,48 +8465,67 @@ mod tests {
         let extractor = ReceiptExtractor::new(PathBuf::from("gates/receipts"));
         let err = extractor.extract(&repo).expect_err("must refuse");
         match err {
-            UltramapError::Io { reason, .. } => {
+            UltramapError::Parse { reason, .. } => {
                 assert!(reason.contains(&MAX_RECEIPT_FILES_PER_GATE.to_string()), "expected the configured cap in the reason, got {reason:?}");
             }
-            other => panic!("expected Io, got {other:?}"),
+            other => panic!("expected Parse, got {other:?}"),
         }
         cleanup(&root);
     }
 
     #[test]
     fn h5b_cardinality_too_many_gate_directories_under_the_receipts_root_is_refused_never_truncated() {
+        // Disclosed as-built delta (P1 pattern step / SnapshotSource seam
+        // bridge): `SnapshotSource::enumerate` returns a recursive LEAF
+        // listing only — a directory that is genuinely EMPTY (no leaf
+        // anywhere beneath it, the shape this test used pre-reroute)
+        // contributes no enumerable signal for this module's own
+        // `MAX_RECEIPT_GATES` ceiling to count at all (see
+        // `gather_receipt_documents`'s own doc, delta 1). Git itself cannot
+        // commit an empty tree, so this is a LIVE-path-only structural
+        // consequence, not a security loosening for anything this crate
+        // can actually federate; each synthetic gate directory below now
+        // seeds one small file so the ceiling is exercised meaningfully,
+        // exactly mirroring the per-gate file-count cap's own established
+        // fixture shape.
         let (root, repo, _cap) = seeded_repo("cardinality-too-many-gates");
         let receipts_root = root.join("gates/receipts");
         for i in 0..=MAX_RECEIPT_GATES {
-            std::fs::create_dir_all(receipts_root.join(format!("gate-{i:05}"))).expect("mkdir gate dir");
+            let receipt = sample_receipt(&format!("too-many-gates-{i}"), vec![]);
+            write_gate_file(&receipts_root.join(format!("gate-{i:05}")), "r.json", &receipt.to_json().expect("serialize"));
         }
         let extractor = ReceiptExtractor::new(PathBuf::from("gates/receipts"));
         let err = extractor.extract(&repo).expect_err("a receipts root over the gate-count cap must be refused");
-        assert!(matches!(err, UltramapError::Io { .. }), "the refusal must be a real, disclosed Io error, got {err:?}");
+        assert!(matches!(err, UltramapError::Parse { .. }), "the refusal must be a real, disclosed Parse error, got {err:?}");
         cleanup(&root);
     }
 
     #[test]
-    fn h5b_cardinality_exactly_the_gate_count_cap_of_empty_gate_directories_is_accepted() {
-        // Every gate is genuinely empty (no receipt files at all) so this
-        // test isolates the GATE-count ceiling from the per-gate FILE
-        // ceiling entirely -- an empty gate directory contributes no
-        // anchor (`GateOutcome::NoReceipts`), so a successful `extract()`
-        // over exactly the cap's worth of empty gates proves the
-        // gate-count boundary itself is off-by-one-safe.
+    fn h5b_cardinality_exactly_the_gate_count_cap_of_non_empty_gate_directories_is_accepted() {
+        // Was `..._of_empty_gate_directories_is_accepted` pre-reroute — see
+        // `h5b_cardinality_too_many_gate_directories_under_the_receipts_root_is_refused_never_truncated`'s
+        // own doc comment for why a genuinely empty gate directory no
+        // longer exercises this ceiling meaningfully. Each of exactly
+        // `MAX_RECEIPT_GATES` gate directories now carries one real receipt
+        // (a mutually-unlinked, unsealed singleton — a topology-unique
+        // head), so this test still isolates the GATE-count ceiling from
+        // the per-gate FILE ceiling (every gate carries exactly one file,
+        // far under that separate cap) while proving the gate-count
+        // boundary itself is off-by-one-safe.
         let (root, repo, _cap) = seeded_repo("cardinality-exact-gate-count");
         let receipts_root = root.join("gates/receipts");
-        // A generous-but-real cap would make `MAX_RECEIPT_GATES` empty
+        // A generous-but-real cap would make `MAX_RECEIPT_GATES` gate
         // directories slow to create in CI; this test intentionally uses
         // the real constant to prove the real boundary, matching this
         // module's own established `h5b_exactly_the_file_count_cap_is_
         // accepted` idiom for the per-gate cap.
         for i in 0..MAX_RECEIPT_GATES {
-            std::fs::create_dir_all(receipts_root.join(format!("gate-{i:05}"))).expect("mkdir gate dir");
+            let receipt = sample_receipt(&format!("exact-gate-count-{i}"), vec![]);
+            write_gate_file(&receipts_root.join(format!("gate-{i:05}")), "r.json", &receipt.to_json().expect("serialize"));
         }
         let extractor = ReceiptExtractor::new(PathBuf::from("gates/receipts"));
         let extraction = extractor.extract(&repo).expect("exactly the gate-count cap's worth of gate directories must be accepted (never an off-by-one refusal)");
-        assert!(extraction.anchors.is_empty(), "every gate is empty -- no anchor should be derived from any of them");
+        assert_eq!(extraction.anchors.len(), MAX_RECEIPT_GATES, "every gate carries exactly one unsealed, mutually-unlinked receipt -- each resolves to its own unique head anchor");
         cleanup(&root);
     }
 
@@ -8215,15 +8534,16 @@ mod tests {
         let (root, repo, _cap) = seeded_repo("cardinality-gate-reason-mentions-cap");
         let receipts_root = root.join("gates/receipts");
         for i in 0..=MAX_RECEIPT_GATES {
-            std::fs::create_dir_all(receipts_root.join(format!("gate-{i:05}"))).expect("mkdir gate dir");
+            let receipt = sample_receipt(&format!("gate-reason-{i}"), vec![]);
+            write_gate_file(&receipts_root.join(format!("gate-{i:05}")), "r.json", &receipt.to_json().expect("serialize"));
         }
         let extractor = ReceiptExtractor::new(PathBuf::from("gates/receipts"));
         let err = extractor.extract(&repo).expect_err("must refuse");
         match err {
-            UltramapError::Io { reason, .. } => {
+            UltramapError::Parse { reason, .. } => {
                 assert!(reason.contains(&MAX_RECEIPT_GATES.to_string()), "expected the configured cap in the reason, got {reason:?}");
             }
-            other => panic!("expected Io, got {other:?}"),
+            other => panic!("expected Parse, got {other:?}"),
         }
         cleanup(&root);
     }

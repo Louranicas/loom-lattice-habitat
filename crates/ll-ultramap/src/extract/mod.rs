@@ -57,7 +57,6 @@ use serde::{Deserialize, Serialize};
 use crate::anchor::{Anchor, AnchorId, Surface};
 use crate::edge::{CensusEdge, Edge};
 use crate::error::UltramapError;
-use crate::fdio::FdIoError;
 use crate::repo::{CommitId, ReadCapability, RepoAt};
 
 /// `docs/graph/graph.json` → Inferred `CensusEdge`s (the Graph surface).
@@ -456,28 +455,6 @@ fn census_edge_sort_key(edge: &CensusEdge) -> (AnchorId, AnchorId, String, u64) 
     (edge.from(), edge.to(), edge.raw_relation().to_string(), edge.weight().to_bits())
 }
 
-/// Maps [`crate::fdio`]'s mechanism-only [`FdIoError`] into this crate's
-/// public [`UltramapError`] via a small, explicit match (never a blanket
-/// `From` impl — `DESIGN_ULTRAMAP_P0.md` §3/§7: `fdio` stays a pure
-/// mechanism with no policy opinion about this crate's error shape,
-/// mirroring how `ll_memory::graph` maps its own `FdIoError`). The one
-/// shared mapping the `just`/`runbook`/`census` extractors all route
-/// through, so a future [`FdIoError`] variant can never silently diverge
-/// their error surfaces. `code.rs` deliberately keeps its OWN mapping
-/// (`map_fd_err`): it turns [`FdIoError::TooLarge`] into a
-/// [`UltramapError::Parse`] per its L4#5 source-byte-budget contract,
-/// which is a different policy, not a drifted copy of this one.
-pub(crate) fn map_fdio_err(err: FdIoError) -> UltramapError {
-    match err {
-        FdIoError::UnsafeTarget { path } => UltramapError::UnsafeTarget { path },
-        FdIoError::Io { path, reason, .. } => UltramapError::Io { path, reason },
-        FdIoError::TooLarge { path, limit } => UltramapError::Io {
-            path,
-            reason: format!("content exceeds the maximum read size of {limit} bytes"),
-        },
-    }
-}
-
 /// Drops entirely-**untracked** code files (and every edge incident to them)
 /// from the extractions the `audit` gate federates, so a `.rs` file that
 /// exists ONLY in the working tree contributes no anchor and no authoritative
@@ -600,59 +577,14 @@ mod tests {
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{
-        census_edge_sort_key, drop_untracked_code, edge_sort_key, map_fdio_err, private, Extraction, GenerationToken,
-        LiveSurfaceExtractor, SurfaceExtractor,
-    };
+    use super::{census_edge_sort_key, drop_untracked_code, edge_sort_key, private, Extraction, GenerationToken, LiveSurfaceExtractor, SurfaceExtractor};
     use crate::anchor::{
         blake3_len_framed, Anchor, AnchorId, AnchorKind, Confidence, LiveSurface, Locator, MemorySubstrate, Surface,
         VersionedSurface,
     };
     use crate::edge::{CensusEdge, Edge, Provenance, Relation};
     use crate::error::UltramapError;
-    use crate::fdio::FdIoError;
     use crate::repo::{CommitId, DerivationToken, ReadCapability, RepoAt};
-
-    // ------------------------------------------------------------------
-    // map_fdio_err: the one shared just/runbook/census mapping.
-    // ------------------------------------------------------------------
-
-    #[test]
-    fn map_fdio_err_translates_unsafe_target() {
-        let err = FdIoError::UnsafeTarget { path: "x/y".to_string() };
-        match map_fdio_err(err) {
-            UltramapError::UnsafeTarget { path } => assert_eq!(path, "x/y"),
-            other => panic!("expected UnsafeTarget, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn map_fdio_err_translates_io() {
-        let err = FdIoError::Io {
-            path: "x/y".to_string(),
-            reason: "boom".to_string(),
-            kind: std::io::ErrorKind::Other,
-        };
-        match map_fdio_err(err) {
-            UltramapError::Io { path, reason } => {
-                assert_eq!(path, "x/y");
-                assert_eq!(reason, "boom");
-            }
-            other => panic!("expected Io, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn map_fdio_err_translates_too_large_to_io() {
-        let err = FdIoError::TooLarge { path: "x/y".to_string(), limit: 16 };
-        match map_fdio_err(err) {
-            UltramapError::Io { path, reason } => {
-                assert_eq!(path, "x/y");
-                assert!(reason.contains("16"));
-            }
-            other => panic!("expected Io, got {other:?}"),
-        }
-    }
 
     // ------------------------------------------------------------------
     // Scratch git repo fixture: a disposable, temp-dir-rooted repository.

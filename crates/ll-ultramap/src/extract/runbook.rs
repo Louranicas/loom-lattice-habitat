@@ -22,8 +22,8 @@
 //!   though it never touches `ll_runbook`'s FSM parser at all. (A prior
 //!   revision additionally coarse-parsed a leading `# ` heading and any
 //!   `GATE-*` tokens purely to fold them into `content_digest`; see this
-//!   file's own "As-built amendment (2026-07-12" doc, on
-//!   [`extract_doc_branch`], for why that was removed.)
+//!   file's own "As-built amendment (2026-07-12" doc, below, for why that
+//!   was removed.)
 //!
 //! Neither branch emits an [`crate::edge::Edge`] at P0 — a `Governs` edge
 //! from a runbook to the recipe/daemon it actuates is P1 scope
@@ -34,15 +34,17 @@
 //!
 //! # Read-only, D-STORE-honest
 //!
-//! Every file this module reads goes through [`crate::fdio`]'s fd-relative,
-//! `O_NOFOLLOW`-guarded primitives — never a path-based check-then-use (the
-//! P6/P7 TOCTOU scar `crate::fdio`'s own docs describe). No [`crate::anchor::Anchor`]
-//! this module builds stores the region's content: only
-//! [`crate::anchor::Anchor::content_digest`], a BLAKE3 fingerprint, is
-//! cached (D-STORE). A directory that does not exist yet is not an error —
-//! it contributes zero anchors from that branch, matching every other P0
-//! extractor's "missing surface -> empty [`crate::extract::Extraction`]"
-//! law.
+//! Every byte this module reads flows exclusively through the
+//! [`crate::extract::snapshot_source::SnapshotSource`] seam (see this
+//! module's own "as-built amendment (P1 pattern step..." doc below) — never
+//! a raw path-based check-then-use (the P6/P7 TOCTOU scar `crate::fdio`'s
+//! own docs describe, which the seam's two implementors close on this
+//! module's behalf). No [`crate::anchor::Anchor`] this module builds stores
+//! the region's content: only [`crate::anchor::Anchor::content_digest`], a
+//! BLAKE3 fingerprint, is cached (D-STORE). A directory that does not exist
+//! yet is not an error — it contributes zero anchors from that branch,
+//! matching every other P0 extractor's "missing surface -> empty
+//! [`crate::extract::Extraction`]" law.
 //!
 //! Campaign fiber F10 owns this file (the F10 brief's explicit assignment;
 //! `DESIGN_ULTRAMAP_P0.md` §10 itself labels `extract/just.rs` "F10" and
@@ -61,34 +63,163 @@
 //!
 //! What the live cross-family security review (`state/ultramap/sho-p0-
 //! lens1-fstoctou.md`, finding L1#5) found instead was a **post-read
-//! TOCTOU** in [`repo_relative_display`]: after reading a directory entry's
-//! bytes through the pinned fd chain, the OLD implementation fell back to
-//! **two raw `std::fs::canonicalize` calls** — re-touching the filesystem
-//! by PATH, after the read had already completed — to retry the
-//! repo-relative strip when the first (purely lexical) attempt failed. A
-//! local attacker who swaps the just-read leaf (or an ancestor) for a
-//! symlink in the window between the read and that canonicalize retry can
-//! make the computed `source_path`/`module_path` name a DIFFERENT real file
-//! than the one whose bytes were actually hashed. The fix:
-//! **[`repo_relative_display`] is now purely lexical** — it derives the
-//! repo-relative coordinate from `dir`/`name` (already known, already
-//! validated by the pinned fd chain that performed the read) and `repo_root`
-//! (supplied once at construction, see below) via string operations alone,
-//! **never** re-touching the filesystem after a read. A caller-supplied
-//! `..`/absolute-escaping remainder is rejected (falls back to the raw
-//! absolute display, never a misleadingly "repo-relative-looking" string
-//! that could actually escape `repo_root`) rather than silently
-//! resolved — see [`crate::extract::census::repo_relative_string`], the
-//! shared lexical-strip primitive this module now reuses.
+//! TOCTOU** in the module's OLD path-rendering helper, `repo_relative_
+//! display` (since removed — see the "P1 pattern step" amendment below):
+//! after reading a directory entry's bytes through the pinned fd chain, the
+//! OLD implementation fell back to **two raw `std::fs::canonicalize`
+//! calls** — re-touching the filesystem by PATH, after the read had already
+//! completed — to retry the repo-relative strip when the first (purely
+//! lexical) attempt failed. A local attacker who swaps the just-read leaf
+//! (or an ancestor) for a symlink in the window between the read and that
+//! canonicalize retry could make the computed `source_path`/`module_path`
+//! name a DIFFERENT real file than the one whose bytes were actually
+//! hashed. The fix at the time made `repo_relative_display` purely
+//! lexical, reusing [`crate::extract::census::repo_relative_string`], the
+//! shared lexical-strip primitive `census.rs`/`just.rs` also use.
 //!
-//! The repository root [`repo_relative_display`] needs is derived fresh
-//! from `extract`'s own `repo: &`[`crate::repo::RepoAt`] parameter
-//! (`repo.root()`) on every call — never stored on [`RunbookExtractor`]
-//! itself (the P0 keystone oracle contract; see `crate::extract`'s own
-//! "as-built amendment" doc).
+//! **This entire mechanism is superseded by the P1 `SnapshotSource`
+//! migration below.** `repo_relative_display` no longer exists in this
+//! file at all — not merely fixed, but removed: the module-path coordinate
+//! every anchor now carries is the exact repo-relative string
+//! [`crate::extract::snapshot_source::SnapshotSource::enumerate`] itself
+//! already returned, so there is no display-path *derivation* step left to
+//! close a TOCTOU inside. The TOCTOU class this section describes cannot
+//! recur because there is no post-read filesystem access anywhere in this
+//! file any more.
+//!
+//! # As-built amendment (2026-07-12, positive-control keystone remediation)
+//!
+//! This branch used to also give the file a coarse structural parse
+//! (leading `# ` heading + `GATE-*` tokens: `extract_title`/
+//! `extract_gate_tokens`/`normalize_doc_text`, since removed) and fold
+//! those THREE decoded fields into `content_digest` via a length-framed
+//! digest (R2-2). That formula could never be reproduced by
+//! `resolve.rs::stamp_freshness`'s raw-byte re-derivation (a genuine drift
+//! detector needs to be able to reproduce the value from bytes alone) —
+//! unlike this module's OWN TOML branch (always the crate's control case),
+//! which already hashed raw bytes directly. The live main-loop
+//! positive-control finding
+//! (`tests/freshness_seed.rs`'s
+//! `seed_unmutated_anchor_at_same_head_is_fresh_for_runbook`)
+//! proved the consequence: an UNMUTATED `RunbookDoc` anchor could never
+//! stamp `Fresh` either. `content_digest` is now
+//! [`crate::anchor::content_digest_of_region`] over the file's raw bytes
+//! (`derivation_span = None`, matching the TOML branch's own convention) —
+//! see that function's own doc for the accepted, deliberate consequence
+//! (a purely cosmetic whitespace/line-ending edit, which the removed
+//! `normalize_doc_text` used to absorb, now marks the anchor stale too;
+//! conservative, never a false `Fresh`). `extract_title`/
+//! `extract_gate_tokens`/`is_gate_token`/`normalize_doc_text` had no other
+//! consumer in this crate, so they were removed rather than left computing
+//! values nothing reads.
+//!
+//! # As-built amendment (P1 pattern step: the `SnapshotSource` seam bridge)
+//!
+//! [`SurfaceExtractor::extract`] and [`RunbookExtractor::extract_committed`]
+//! now share one pure core, [`extract_runbook_core`], that differs only in
+//! which [`crate::extract::snapshot_source::SnapshotSource`] it reads
+//! through — [`crate::extract::snapshot_source::WorkTreeSource`] (working
+//! tree, fd-relative, `O_NOFOLLOW`) for `extract`, or
+//! [`crate::extract::snapshot_source::HeadSource`] (the pinned `HEAD`
+//! commit, via `git cat-file`/`git ls-tree`) for `extract_committed` —
+//! mirroring `census.rs`'s/`just.rs`'s own `extract_*_core` bridges
+//! exactly. `repo: &`[`crate::repo::RepoAt`] is used only for `repo.root()`
+//! (to compute the two repo-relative directory coordinates the seam
+//! requires) and, inside [`extract_runbook_core`],
+//! `repo.open_read_capability()` for `cap.head()`/`cap.derivation_token()`
+//! (`as_of` stamping and [`crate::anchor::Anchor`] construction authority)
+//! — never to read any runbook file's own bytes, so it stays orthogonal to
+//! `source`.
+//!
+//! **This is the FIRST P0 extractor to consume
+//! [`crate::extract::snapshot_source::SnapshotSource::enumerate`]** — every
+//! prior migration (`census.rs`, `just.rs`) only ever needed
+//! [`crate::extract::snapshot_source::SnapshotSource::read`] against one
+//! already-known file path. [`extract_runbook_core`] calls `source.enumerate`
+//! once per configured directory (`toml_dir`/`doc_dir`), which — per the
+//! seam's own contract — lists every path beneath it **recursively**, not
+//! merely the directory's direct children; [`extract_toml_branch_core`]/
+//! [`extract_doc_branch_core`] then re-apply the SAME "direct child,
+//! matching extension" admission rule the pre-migration flat directory
+//! listing always enforced ([`direct_children_with_extension`]), so a file
+//! nested inside a subdirectory of `toml_dir`/`doc_dir` is filtered back
+//! out exactly as before — never mistakenly admitted.
+//!
+//! **Four disclosed, deliberately fail-closed-only deltas** (1-2 mirror
+//! `census.rs`'s/`just.rs`'s own two deltas of the same shape; 3-4 are new
+//! to this fiber, since it is the first to route BOTH branches' resource
+//! budget through one shared core and the first to enumerate rather than
+//! merely read a single known path):
+//!
+//! 1. *Live path, unscoped-to-repo:* the LIVE path previously opened
+//!    `toml_dir`/`doc_dir` through a raw, repo-independent `fdio` chain
+//!    (absolute-or-cwd-relative, symlink-safe but otherwise unscoped).
+//!    Routing `extract` through
+//!    [`crate::extract::snapshot_source::WorkTreeSource`] means the live
+//!    path now requires the same repo-root-relative coordinate the
+//!    committed path already required for an absolute input, so a
+//!    configured directory outside the repo root is now refused
+//!    ([`UltramapError::Io`]) rather than silently read via an ambient
+//!    filesystem or cwd-relative path.
+//! 2. *Committed path, already-relative input:* the pre-reroute
+//!    `committed_relative_dir` helper accepted an already-repo-relative
+//!    directory verbatim as a bare `git` pathspec, with **no** repo-root
+//!    verification at all for a relative input (only an absolute one was
+//!    ever checked). Now `extract_committed` — like `extract` — resolves
+//!    both directories through
+//!    [`crate::extract::census::repo_relative_string`] against
+//!    `repo.root()`, so a bare-relative directory (one that does not
+//!    lexically resolve from an absolute, in-repo coordinate the caller
+//!    actually supplied) is now refused with the same [`UltramapError::Io`]
+//!    rather than accepted unverified as a pathspec.
+//! 3. *Both paths, the aggregate resource budget:* [`MAX_COMMITTED_RUNBOOK_FILES`]/
+//!    [`MAX_COMMITTED_RUNBOOK_BYTES`] (enforced via
+//!    [`admit_committed_runbook_size`]) previously bounded ONLY
+//!    [`RunbookExtractor::extract_committed`]; the live path instead had
+//!    its own, separate, byte-budget-free directory-cardinality cap (the
+//!    now-removed `MAX_LIVE_RUNBOOK_DIR_ENTRIES`). Because
+//!    [`extract_runbook_core`] is now the ONE core both paths fund
+//!    through, BOTH now share this same aggregate files/bytes ceiling — a
+//!    real, disclosed *tightening* of the live path (previously
+//!    effectively unbounded in aggregate bytes; the ceiling constants
+//!    themselves are unchanged). The live-path cardinality-DoS concern the
+//!    removed constant used to guard is now the seam's own responsibility:
+//!    [`crate::extract::snapshot_source::WorkTreeSource::enumerate`]
+//!    carries its own per-directory/aggregate-path caps, exhaustively
+//!    tested by that module's own suite. [`crate::extract::snapshot_source::HeadSource::enumerate`]
+//!    only bounds the underlying git TREE listing — it carries no opinion
+//!    about THIS surface's own files/bytes ceiling at all, so re-applying
+//!    [`admit_committed_runbook_size`] explicitly inside
+//!    [`extract_toml_branch_core`]/[`extract_doc_branch_core`] is
+//!    load-bearing, not redundant: without it, the committed path would
+//!    have silently lost its own resource ceiling the moment it stopped
+//!    calling [`crate::repo::RepoAt::read_blob_at_head`] directly.
+//! 4. *Both paths, a directory whose own name matches the target
+//!    extension:* previously, the live path's raw per-name read refused a
+//!    name like `runbooks/weird.toml` that actually resolves to a
+//!    DIRECTORY with [`UltramapError::UnsafeTarget`] — an accidental
+//!    consequence of a flat, open-and-read-every-candidate-name design,
+//!    never a deliberate check for this shape specifically.
+//!    [`crate::extract::snapshot_source::SnapshotSource::enumerate`]
+//!    recurses transparently into every real subdirectory it finds and
+//!    never itself lists a subdirectory's OWN name as an entry (only the
+//!    LEAF files beneath it), so such a directory can no longer even be
+//!    distinguished from any other, ordinarily-named subdirectory this
+//!    extractor has always silently ignored. A genuine attacker-controlled
+//!    symlink anywhere in the walk is still refused exactly as before —
+//!    this delta narrows only an incidental, non-security-relevant
+//!    refusal.
+//!
+//! Every production caller (`ll-cli`'s `root.join(DEFAULT_RUNBOOK_TOML_DIR)`/
+//! `root.join(DEFAULT_RUNBOOK_DOC_DIR)`) always supplies an absolute,
+//! in-repo path to BOTH `extract` and `extract_committed`, so deltas 1-2
+//! are unobservable in production; delta 3 is pinned by this module's own
+//! `tests::extract_runbook_core_shares_one_aggregate_file_budget_across_both_branches`/
+//! `tests::extract_toml_branch_core_enforces_the_committed_byte_budget_regardless_of_source`
+//! tests, and delta 4 by
+//! `tests::extract_ignores_a_subdirectory_whose_own_name_has_the_runbook_extension`.
 
-use std::ffi::{OsStr, OsString};
-use std::os::fd::OwnedFd;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use ll_runbook::{parse_runbook_toml, MissingFieldFinding, ParseOutcome};
@@ -98,28 +229,19 @@ use crate::edge::Provenance;
 use crate::error::UltramapError;
 use crate::extract::census::repo_relative_string;
 use crate::extract::private::Sealed;
-use crate::extract::{map_fdio_err, Extraction, SurfaceExtractor};
-use crate::fdio::{self, read_dir_names_capped, read_file_no_follow};
+use crate::extract::snapshot_source::{HeadSource, SnapshotSource, WorkTreeSource};
+use crate::extract::{Extraction, SurfaceExtractor};
 use crate::repo::{CommitId, DerivationToken, RepoAt};
 
-/// Surface-wide committed Runbook work ceilings. These supplement the Git
-/// tree/blob bounds with limits appropriate to parser and anchor allocation.
+/// Surface-wide Runbook work ceilings shared by BOTH the live and committed
+/// paths (see this module's own "as-built amendment (P1 pattern step..."
+/// doc, delta 3, for why they are now applied uniformly via the shared
+/// [`extract_runbook_core`] rather than only on the committed path).
+/// These supplement the Git tree/blob bounds and the seam's own
+/// enumeration caps with limits appropriate to parser and anchor
+/// allocation.
 const MAX_COMMITTED_RUNBOOK_FILES: usize = 4096;
 const MAX_COMMITTED_RUNBOOK_BYTES: u64 = 64 * 1024 * 1024;
-
-/// Cardinality ceiling on the LIVE runbook branches' raw directory
-/// enumeration (A4 F1 fix). The live `toml_dir`/`doc_dir` are
-/// attacker-influenceable exactly like any other surface this crate reads;
-/// before this cap, both live branches called the uncapped
-/// [`fdio::read_dir_names`] and materialized the ENTIRE directory listing
-/// into a `Vec<OsString>` before any extension filter or per-file cap ever
-/// ran — so a directory carrying millions of entries exhausted memory
-/// building that one `Vec`. The listing is now refused during enumeration at
-/// the `(max + 1)`th real entry. Matches `extract::snapshot_source`'s own
-/// `MAX_ENUMERATE_ENTRIES_PER_DIR`; far above any legitimate runbook
-/// directory (the committed branch admits at most
-/// [`MAX_COMMITTED_RUNBOOK_FILES`] `= 4096` post-filter files).
-const MAX_LIVE_RUNBOOK_DIR_ENTRIES: usize = 100_000;
 
 // ============================================================================
 // RunbookExtractor.
@@ -146,65 +268,28 @@ impl RunbookExtractor {
     /// [`SurfaceExtractor::extract`] is called. Neither directory is read
     /// at construction time — a directory that does not yet exist is not
     /// an error (see [`SurfaceExtractor::extract`]'s own docs below). The
-    /// repository root used to render `source_path`/`derivation_path`
-    /// repo-relative is derived fresh from `extract`'s own `repo`
-    /// parameter — never stored here.
+    /// repository root used to resolve each directory to the
+    /// [`crate::extract::snapshot_source::SnapshotSource`] coordinate it
+    /// needs is derived fresh from `extract`'s own `repo` parameter —
+    /// never stored here.
     #[must_use]
     pub fn new(toml_dir: PathBuf, doc_dir: PathBuf) -> RunbookExtractor {
         RunbookExtractor { toml_dir, doc_dir }
     }
 
     /// Extracts both runbook branches exclusively from blobs in the pinned
-    /// commit. Only direct children with the expected extension are admitted;
-    /// working-tree and untracked files are never inspected. The inventory
-    /// comes from two git-pathspec-scoped [`RepoAt::list_tree_at_head`]
-    /// listings (one per configured directory), never a whole-repository
-    /// tracked-path walk — the tree listing is already restricted to the two
-    /// small directories the direct-child admission rule below can ever
-    /// accept from.
+    /// commit, via [`crate::extract::snapshot_source::HeadSource`] (see
+    /// this module's own "as-built amendment (P1 pattern step..." doc).
+    /// Only direct children with the expected extension are admitted;
+    /// working-tree and untracked files are never inspected.
     ///
     /// # Errors
     ///
-    /// Returns [`UltramapError`] for unsafe configured directories, failed
+    /// Returns [`UltramapError`] for a directory input that does not
+    /// resolve to a coordinate inside the pinned repository root, failed
     /// object-store reads, or malformed committed runbook content.
     pub fn extract_committed(&self, repo: &RepoAt) -> Result<Extraction, UltramapError> {
-        let cap = repo.open_read_capability()?;
-        let as_of = cap.head().clone();
-        let token = cap.derivation_token();
-        let toml_dir = committed_relative_dir(&self.toml_dir, repo.root())?;
-        let doc_dir = committed_relative_dir(&self.doc_dir, repo.root())?;
-        let mut anchors = Vec::new();
-        let mut total_files = 0_usize;
-        let mut total_bytes = 0_u64;
-        for tracked in repo.list_tree_at_head(&toml_dir.to_string_lossy())? {
-            let path = Path::new(&tracked);
-            let Some(parent) = path.parent() else { continue };
-            let Some(name) = path.file_name() else { continue };
-            if parent == toml_dir && has_extension(name, "toml") {
-                let bytes = repo.read_blob_at_head(&tracked)?.ok_or_else(|| UltramapError::Git {
-                    op: "cat-file".to_string(),
-                    reason: format!("tracked runbook '{tracked}' vanished from the pinned commit"),
-                })?;
-                admit_committed_runbook_size(&mut total_files, &mut total_bytes, bytes.len(), &tracked)?;
-                anchors.push(toml_anchor_from_bytes(&tracked, &bytes, &as_of, &token)?);
-            }
-        }
-        for tracked in repo.list_tree_at_head(&doc_dir.to_string_lossy())? {
-            let path = Path::new(&tracked);
-            let Some(parent) = path.parent() else { continue };
-            let Some(name) = path.file_name() else { continue };
-            if parent == doc_dir && has_extension(name, "md") {
-                let bytes = repo.read_blob_at_head(&tracked)?.ok_or_else(|| UltramapError::Git {
-                    op: "cat-file".to_string(),
-                    reason: format!("tracked runbook doc '{tracked}' vanished from the pinned commit"),
-                })?;
-                admit_committed_runbook_size(&mut total_files, &mut total_bytes, bytes.len(), &tracked)?;
-                anchors.push(doc_anchor_from_bytes(&tracked, name, &bytes, &as_of, &token));
-            }
-        }
-        let mut extraction = Extraction::new(anchors, Vec::new(), Vec::new(), as_of);
-        extraction.canonicalize();
-        Ok(extraction)
+        extract_runbook_core(repo, &self.toml_dir, &self.doc_dir, &HeadSource::new(repo))
     }
 }
 
@@ -215,94 +300,142 @@ impl SurfaceExtractor for RunbookExtractor {
         Surface::Versioned(VersionedSurface::Runbook)
     }
 
-    /// Runs both branches (TOML then doc) and merges their anchors into one
-    /// canonicalized [`Extraction`]. `edges`/`inferred` are always empty —
-    /// this extractor emits no relations at P0.
+    /// Runs both branches (TOML then doc) exclusively through
+    /// [`crate::extract::snapshot_source::WorkTreeSource`] (see this
+    /// module's own "as-built amendment (P1 pattern step..." doc) and
+    /// merges their anchors into one canonicalized [`Extraction`].
+    /// `edges`/`inferred` are always empty — this extractor emits no
+    /// relations at P0.
     ///
     /// # Errors
     ///
     /// Returns [`UltramapError::Parse`] if a `*.toml` file fails
     /// [`ll_runbook::parse_runbook_toml`] (malformed TOML syntax, or a
-    /// structurally valid document missing/blank a required field),
-    /// [`UltramapError::UnsafeTarget`] if any path component or leaf under
-    /// either directory is a symlink, or [`UltramapError::Io`] for any
-    /// other genuine read failure (including the content exceeding
-    /// [`crate::fdio::DEFAULT_MAX_READ_BYTES`]). Neither `toml_dir` nor
-    /// `doc_dir` failing to exist is an error — a missing directory simply
-    /// contributes zero anchors from that branch.
+    /// structurally valid document missing/blank a required field), or if
+    /// the committed/live runbook corpus exceeds
+    /// [`MAX_COMMITTED_RUNBOOK_FILES`]/[`MAX_COMMITTED_RUNBOOK_BYTES`].
+    /// Returns [`UltramapError::UnsafeTarget`] if any path component or
+    /// leaf under either directory is a symlink, or [`UltramapError::Io`]
+    /// for a directory input outside the pinned repository root or any
+    /// other genuine read failure (including a single file's content
+    /// exceeding [`crate::fdio::DEFAULT_MAX_READ_BYTES`]). Neither
+    /// `toml_dir` nor `doc_dir` failing to exist is an error — a missing
+    /// directory simply contributes zero anchors from that branch.
     fn extract(&self, repo: &RepoAt) -> Result<Extraction, UltramapError> {
         let cap = repo.open_read_capability()?;
-        let repo_root = repo.root();
-        let as_of = cap.head().clone();
-        let token = cap.derivation_token();
-        let mut anchors = extract_toml_branch(&self.toml_dir, repo_root, &as_of, &token)?;
-        anchors.extend(extract_doc_branch(&self.doc_dir, repo_root, &as_of, &token)?);
-        let mut extraction = Extraction::new(anchors, Vec::new(), Vec::new(), as_of);
-        extraction.canonicalize();
-        Ok(extraction)
+        extract_runbook_core(repo, &self.toml_dir, &self.doc_dir, &WorkTreeSource::new(&cap))
     }
+}
+
+// ============================================================================
+// extract_runbook_core — the shared live/committed bridge.
+// ============================================================================
+
+/// Shared core for both [`SurfaceExtractor::extract`] (working tree, via
+/// [`crate::extract::snapshot_source::WorkTreeSource`]) and
+/// [`RunbookExtractor::extract_committed`] (pinned `HEAD`, via
+/// [`crate::extract::snapshot_source::HeadSource`]): resolves both
+/// configured directories to repository-root-relative coordinates, then
+/// funnels a single shared [`MAX_COMMITTED_RUNBOOK_FILES`]/
+/// [`MAX_COMMITTED_RUNBOOK_BYTES`] budget through
+/// [`extract_toml_branch_core`] then [`extract_doc_branch_core`]. `source`
+/// is the ONLY thing that differs between the two call paths — see this
+/// module's own "as-built amendment (P1 pattern step..." doc.
+///
+/// # Errors
+///
+/// Returns [`UltramapError::Io`] if either directory does not resolve to a
+/// coordinate inside `repo`'s root; otherwise propagates whatever
+/// `source.enumerate`/`source.read` or the two branch functions return.
+fn extract_runbook_core(repo: &RepoAt, toml_dir: &Path, doc_dir: &Path, source: &dyn SnapshotSource) -> Result<Extraction, UltramapError> {
+    let cap = repo.open_read_capability()?;
+    let as_of = cap.head().clone();
+    let token = cap.derivation_token();
+    let toml_relative = repo_relative_runbook_dir(toml_dir, repo.root(), "toml_dir")?;
+    let doc_relative = repo_relative_runbook_dir(doc_dir, repo.root(), "doc_dir")?;
+
+    let mut total_files = 0_usize;
+    let mut total_bytes = 0_u64;
+    let mut anchors = extract_toml_branch_core(&toml_relative, source, &as_of, &token, &mut total_files, &mut total_bytes)?;
+    anchors.extend(extract_doc_branch_core(&doc_relative, source, &as_of, &token, &mut total_files, &mut total_bytes)?);
+
+    let mut extraction = Extraction::new(anchors, Vec::new(), Vec::new(), as_of);
+    extraction.canonicalize();
+    Ok(extraction)
+}
+
+/// Resolves an extractor-configured directory (`toml_dir`/`doc_dir`) to the
+/// repository-root-relative coordinate
+/// [`crate::extract::snapshot_source::SnapshotSource::enumerate`] requires.
+/// `label` (`"toml_dir"`/`"doc_dir"`) is folded into the refusal reason only
+/// — it carries no other behavior. See this module's own "as-built
+/// amendment (P1 pattern step..." doc, deltas 1-2, for the two disclosed
+/// behavior changes this closes relative to the pre-migration
+/// `committed_relative_dir` helper.
+///
+/// # Errors
+///
+/// Returns [`UltramapError::Io`] if `dir` does not lexically resolve to an
+/// absolute coordinate inside `repo_root` (never touches the filesystem
+/// itself — a genuinely missing directory still resolves here and is
+/// handled honestly by [`crate::extract::snapshot_source::SnapshotSource::enumerate`]'s
+/// own "missing -> empty" contract).
+fn repo_relative_runbook_dir(dir: &Path, repo_root: &Path, label: &str) -> Result<String, UltramapError> {
+    repo_relative_string(dir, repo_root).ok_or_else(|| UltramapError::Io {
+        path: dir.display().to_string(),
+        reason: format!("runbook {label} input must be inside the pinned repository root"),
+    })
 }
 
 // ============================================================================
 // TOML branch.
 // ============================================================================
 
-/// The TOML branch: every `*.toml` file directly under `toml_dir`, parsed
-/// via [`ll_runbook::parse_runbook_toml`], becomes one
+/// The TOML branch: every `*.toml` file directly under `dir_relative`,
+/// parsed via [`ll_runbook::parse_runbook_toml`], becomes one
 /// [`AnchorKind::RunbookToml`] anchor keyed by the runbook's own `id`.
-/// Files are processed in file-name order (not yet id-sorted — the caller,
-/// [`SurfaceExtractor::extract`], canonicalizes the merged result).
+/// Entries are processed in the order [`SnapshotSource::enumerate`] already
+/// returns them (ascending — the caller,
+/// [`SurfaceExtractor::extract`]/[`RunbookExtractor::extract_committed`],
+/// canonicalizes the merged result regardless). `total_files`/`total_bytes`
+/// are threaded in by reference so [`extract_runbook_core`] can share ONE
+/// [`MAX_COMMITTED_RUNBOOK_FILES`]/[`MAX_COMMITTED_RUNBOOK_BYTES`] budget
+/// across this branch AND the doc branch (see this module's own "as-built
+/// amendment (P1 pattern step..." doc, delta 3).
+///
+/// # Errors
+///
+/// Returns whatever `source.enumerate`/`source.read` returns, plus
+/// [`UltramapError::Parse`] for a malformed/incomplete `*.toml` document or
+/// an exceeded resource budget.
 // `token` is a zero-sized capability-proof marker (see
 // `crate::repo::DerivationToken`'s own doc) conventionally passed by
 // reference throughout this crate's extractor call chains — a deliberate,
 // crate-wide idiom, not a performance-sensitive path.
 #[allow(clippy::trivially_copy_pass_by_ref)]
-fn extract_toml_branch(toml_dir: &Path, repo_root: &Path, as_of: &CommitId, token: &DerivationToken) -> Result<Vec<Anchor>, UltramapError> {
-    extract_toml_branch_capped(toml_dir, repo_root, as_of, token, MAX_LIVE_RUNBOOK_DIR_ENTRIES)
-}
-
-// The `max_dir_entries` cardinality cap (A4 F1) is threaded as a parameter so a
-// regression can drive the exact production refusal path through the whole
-// branch body — filter, per-file read, parse and all — against a tiny cap,
-// without having to materialize `MAX_LIVE_RUNBOOK_DIR_ENTRIES` real files. The
-// public wrapper above always passes the real constant; only this inner fn's
-// callers can vary it, and the only caller that does is the reachability test.
-#[allow(clippy::trivially_copy_pass_by_ref)]
-fn extract_toml_branch_capped(
-    toml_dir: &Path,
-    repo_root: &Path,
+fn extract_toml_branch_core(
+    dir_relative: &str,
+    source: &dyn SnapshotSource,
     as_of: &CommitId,
     token: &DerivationToken,
-    max_dir_entries: usize,
+    total_files: &mut usize,
+    total_bytes: &mut u64,
 ) -> Result<Vec<Anchor>, UltramapError> {
+    let entries = source.enumerate(dir_relative)?;
+    let dir_path = Path::new(dir_relative);
     let mut anchors = Vec::new();
-    let Some(dir_fd) = open_dir_or_empty(toml_dir)? else {
-        return Ok(anchors);
-    };
-    let names = read_dir_names_capped(&dir_fd, toml_dir, max_dir_entries).map_err(map_fdio_err)?;
-    let mut toml_names: Vec<OsString> = names.into_iter().filter(|name| has_extension(name, "toml")).collect();
-    toml_names.sort();
-
-    for name in toml_names {
-        let display_path = toml_dir.join(&name);
-        let read_result = read_file_no_follow(&dir_fd, &name, &display_path, fdio::DEFAULT_MAX_READ_BYTES).map_err(map_fdio_err)?;
-        let Some(bytes) = read_result else {
-            continue;
-        };
-        let module_path = repo_relative_display(toml_dir, &name, repo_root);
-        anchors.push(toml_anchor_from_bytes(&module_path, &bytes, as_of, token)?);
+    for entry in direct_children_with_extension(&entries, dir_path, "toml") {
+        let bytes = read_listed_entry(source, entry)?;
+        admit_committed_runbook_size(total_files, total_bytes, bytes.len(), entry)?;
+        anchors.push(toml_anchor_from_bytes(entry, &bytes, as_of, token)?);
     }
     Ok(anchors)
 }
 
 /// Parses one TOML runbook blob and derives its anchor.
+// See `extract_toml_branch_core`'s own `#[allow]` comment above.
 #[allow(clippy::trivially_copy_pass_by_ref)]
-fn toml_anchor_from_bytes(
-    module_path: &str,
-    bytes: &[u8],
-    as_of: &CommitId,
-    token: &DerivationToken,
-) -> Result<Anchor, UltramapError> {
+fn toml_anchor_from_bytes(module_path: &str, bytes: &[u8], as_of: &CommitId, token: &DerivationToken) -> Result<Anchor, UltramapError> {
     let text = std::str::from_utf8(bytes).map_err(|err| UltramapError::Parse {
         surface: "runbook".to_string(),
         path: module_path.to_string(),
@@ -344,6 +477,7 @@ fn toml_anchor_from_bytes(
 }
 
 /// Derives one markdown runbook anchor from committed or live bytes.
+// See `extract_toml_branch_core`'s own `#[allow]` comment above.
 #[allow(clippy::trivially_copy_pass_by_ref)]
 fn doc_anchor_from_bytes(module_path: &str, name: &OsStr, bytes: &[u8], as_of: &CommitId, token: &DerivationToken) -> Anchor {
     let locator = Locator {
@@ -366,13 +500,10 @@ fn doc_anchor_from_bytes(module_path: &str, name: &OsStr, bytes: &[u8], as_of: &
     )
 }
 
-/// Accounts for one committed runbook before parser/anchor allocation.
-fn admit_committed_runbook_size(
-    total_files: &mut usize,
-    total_bytes: &mut u64,
-    incoming_bytes: usize,
-    path: &str,
-) -> Result<(), UltramapError> {
+/// Accounts for one committed OR live runbook before parser/anchor
+/// allocation — the same budget now applies to both paths (see this
+/// module's own "as-built amendment (P1 pattern step..." doc, delta 3).
+fn admit_committed_runbook_size(total_files: &mut usize, total_bytes: &mut u64, incoming_bytes: usize, path: &str) -> Result<(), UltramapError> {
     let next_files = total_files.saturating_add(1);
     let next_bytes = total_bytes.saturating_add(u64::try_from(incoming_bytes).unwrap_or(u64::MAX));
     if next_files > MAX_COMMITTED_RUNBOOK_FILES || next_bytes > MAX_COMMITTED_RUNBOOK_BYTES {
@@ -389,33 +520,6 @@ fn admit_committed_runbook_size(
     Ok(())
 }
 
-/// Converts an extractor directory to a safe repository-relative path.
-fn committed_relative_dir(dir: &Path, repo_root: &Path) -> Result<PathBuf, UltramapError> {
-    let relative = if dir.is_absolute() {
-        repo_relative_string(dir, repo_root).map(PathBuf::from)
-    } else {
-        Some(dir.to_path_buf())
-    };
-    let relative = relative.ok_or_else(|| UltramapError::Io {
-        path: dir.display().to_string(),
-        reason: "committed runbook directory must be inside the pinned repository root".to_string(),
-    })?;
-    if relative.as_os_str().is_empty()
-        || relative.components().any(|component| {
-            matches!(
-                component,
-                std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)
-            )
-        })
-    {
-        return Err(UltramapError::Io {
-            path: dir.display().to_string(),
-            reason: "committed runbook directory must be a non-empty safe repository-relative path".to_string(),
-        });
-    }
-    Ok(relative)
-}
-
 /// Renders a batch of [`MissingFieldFinding`]s into one human-readable
 /// [`UltramapError::Parse`] reason: a count plus every finding's own
 /// [`Display`](std::fmt::Display) rendering, joined with `"; "`.
@@ -428,96 +532,90 @@ fn describe_missing_fields(findings: &[MissingFieldFinding]) -> String {
 // Doc branch.
 // ============================================================================
 
-/// The doc branch: every `*.md` file directly under `doc_dir` becomes one
-/// [`AnchorKind::RunbookDoc`] anchor keyed by the file's stem.
+/// The doc branch: every `*.md` file directly under `dir_relative` becomes
+/// one [`AnchorKind::RunbookDoc`] anchor keyed by the file's stem. See
+/// [`extract_toml_branch_core`]'s own doc for the shared-budget contract
+/// `total_files`/`total_bytes` implement.
 ///
-/// # As-built amendment (2026-07-12, positive-control keystone remediation)
+/// # Errors
 ///
-/// This branch used to also give the file a coarse structural parse
-/// (leading `# ` heading + `GATE-*` tokens: `extract_title`/
-/// `extract_gate_tokens`/`normalize_doc_text`, since removed) and fold
-/// those THREE decoded fields into `content_digest` via a length-framed
-/// digest (R2-2). That formula could never be reproduced by
-/// `resolve.rs::stamp_freshness`'s raw-byte re-derivation (a genuine drift
-/// detector needs to be able to reproduce the value from bytes alone) —
-/// unlike this module's OWN TOML branch (`extract_toml_branch`, always the
-/// crate's control case), which already hashed raw bytes directly. The
-/// live main-loop positive-control finding
-/// (`tests/freshness_seed.rs`'s `seed_unmutated_anchor_at_same_head_is_fresh_for_runbook`)
-/// proved the consequence: an UNMUTATED `RunbookDoc` anchor could never
-/// stamp `Fresh` either. `content_digest` is now
-/// [`crate::anchor::content_digest_of_region`] over the file's raw bytes
-/// (`derivation_span = None`, matching the TOML branch's own convention) —
-/// see that function's own doc for the accepted, deliberate consequence
-/// (a purely cosmetic whitespace/line-ending edit, which the removed
-/// `normalize_doc_text` used to absorb, now marks the anchor stale too;
-/// conservative, never a false `Fresh`). `extract_title`/
-/// `extract_gate_tokens`/`is_gate_token`/`normalize_doc_text` had no other
-/// consumer in this crate, so they were removed rather than left computing
-/// values nothing reads.
-// `token` is a zero-sized capability-proof marker conventionally passed by
-// reference throughout this crate's extractor call chains — see
-// `extract_toml_branch`'s own `#[allow]` comment above.
+/// Returns whatever `source.enumerate`/`source.read` returns, plus
+/// [`UltramapError::Parse`] for an exceeded resource budget (this branch
+/// never itself parses/validates a document's structure — every `*.md`
+/// file directly under `dir_relative` produces an anchor unconditionally).
+// See `extract_toml_branch_core`'s own `#[allow]` comment above.
 #[allow(clippy::trivially_copy_pass_by_ref)]
-fn extract_doc_branch(doc_dir: &Path, repo_root: &Path, as_of: &CommitId, token: &DerivationToken) -> Result<Vec<Anchor>, UltramapError> {
-    extract_doc_branch_capped(doc_dir, repo_root, as_of, token, MAX_LIVE_RUNBOOK_DIR_ENTRIES)
-}
-
-// See `extract_toml_branch_capped` — the same A4 F1 cardinality cap, threaded
-// as a parameter for the same reachability-regression reason.
-#[allow(clippy::trivially_copy_pass_by_ref)]
-fn extract_doc_branch_capped(
-    doc_dir: &Path,
-    repo_root: &Path,
+fn extract_doc_branch_core(
+    dir_relative: &str,
+    source: &dyn SnapshotSource,
     as_of: &CommitId,
     token: &DerivationToken,
-    max_dir_entries: usize,
+    total_files: &mut usize,
+    total_bytes: &mut u64,
 ) -> Result<Vec<Anchor>, UltramapError> {
+    let entries = source.enumerate(dir_relative)?;
+    let dir_path = Path::new(dir_relative);
     let mut anchors = Vec::new();
-    let Some(dir_fd) = open_dir_or_empty(doc_dir)? else {
-        return Ok(anchors);
-    };
-    let names = read_dir_names_capped(&dir_fd, doc_dir, max_dir_entries).map_err(map_fdio_err)?;
-    let mut doc_names: Vec<OsString> = names.into_iter().filter(|name| has_extension(name, "md")).collect();
-    doc_names.sort();
-
-    for name in doc_names {
-        let display_path = doc_dir.join(&name);
-        let read_result = read_file_no_follow(&dir_fd, &name, &display_path, fdio::DEFAULT_MAX_READ_BYTES).map_err(map_fdio_err)?;
-        let Some(bytes) = read_result else {
-            continue;
-        };
-
-        let module_path = repo_relative_display(doc_dir, &name, repo_root);
-        anchors.push(doc_anchor_from_bytes(&module_path, &name, &bytes, as_of, token));
+    for entry in direct_children_with_extension(&entries, dir_path, "md") {
+        let bytes = read_listed_entry(source, entry)?;
+        admit_committed_runbook_size(total_files, total_bytes, bytes.len(), entry)?;
+        let name = Path::new(entry).file_name().unwrap_or_else(|| OsStr::new(entry));
+        anchors.push(doc_anchor_from_bytes(entry, name, &bytes, as_of, token));
     }
     Ok(anchors)
 }
 
 // ============================================================================
-// Shared helpers (directory/file access, path rendering, error mapping).
+// Shared helpers (entry filtering, reads, extension/stem rendering).
 // ============================================================================
 
-/// Opens `dir` via [`fdio::open_existing_dir_chain`] (non-creating, never
-/// writes), collapsing a genuinely-missing directory to `Ok(None)` — the
-/// "missing surface -> empty extraction" law both branches share. Any other
-/// failure (a symlinked component, a permission error, ...) propagates as a
-/// real [`UltramapError`].
-fn open_dir_or_empty(dir: &Path) -> Result<Option<OwnedFd>, UltramapError> {
-    match fdio::open_existing_dir_chain(dir) {
-        Ok(fd) => Ok(Some(fd)),
-        Err(err) => {
-            if err.is_not_found() {
-                Ok(None)
-            } else {
-                Err(map_fdio_err(err))
-            }
-        }
-    }
+/// Filters `entries` (as [`SnapshotSource::enumerate`] returned them —
+/// recursive, repository-root-relative, sorted ascending) down to the
+/// DIRECT children of `dir` whose extension is exactly `ext`: the "one
+/// branch, one directory, one extension" admission rule both runbook
+/// branches share (`DESIGN_ULTRAMAP_P0.md` §11). A file nested inside a
+/// subdirectory of `dir` — whose parent is therefore something other than
+/// `dir` itself — is excluded, exactly as the pre-migration flat directory
+/// listing already excluded it. Filtering preserves `entries`' own
+/// ascending order.
+fn direct_children_with_extension<'a>(entries: &'a [String], dir: &Path, ext: &str) -> Vec<&'a str> {
+    entries
+        .iter()
+        .filter(|entry| {
+            let path = Path::new(entry.as_str());
+            path.parent() == Some(dir) && path.file_name().is_some_and(|name| has_extension(name, ext))
+        })
+        .map(String::as_str)
+        .collect()
+}
+
+/// Reads one entry [`SnapshotSource::enumerate`] just listed. A listed
+/// entry [`SnapshotSource::read`] cannot find (`Ok(None)`) is treated as a
+/// hard [`UltramapError::Io`] refusal rather than a silent skip: the seam
+/// offers no way for this extractor to distinguish "a benign filesystem
+/// race" from "the entry was removed between the listing and the read to
+/// hide it", and this crate's derive-never-store discipline never silently
+/// shrinks a surface it has already discovered content for. This is
+/// strictly stricter than the pre-migration live path (which silently
+/// skipped a vanished entry) and identical in spirit to the pre-migration
+/// committed path (which hard-errored on a git-listed-but-unreadable
+/// blob) — see this module's own "as-built amendment (P1 pattern step..."
+/// doc, delta 3's sibling discussion.
+///
+/// # Errors
+///
+/// Propagates a genuine `source.read` failure verbatim; returns
+/// [`UltramapError::Io`] if `source.read` reports `Ok(None)` for `entry`.
+fn read_listed_entry(source: &dyn SnapshotSource, entry: &str) -> Result<Vec<u8>, UltramapError> {
+    source.read(entry)?.ok_or_else(|| UltramapError::Io {
+        path: entry.to_string(),
+        reason: "listed by the snapshot source's own enumeration but vanished before it could be read".to_string(),
+    })
 }
 
 /// `true` iff `name`'s file extension (per [`Path::extension`]) equals
 /// `ext` exactly (case-sensitive, no leading `.`).
+#[must_use]
 fn has_extension(name: &OsStr, ext: &str) -> bool {
     Path::new(name).extension().and_then(OsStr::to_str) == Some(ext)
 }
@@ -526,35 +624,9 @@ fn has_extension(name: &OsStr, ext: &str) -> bool {
 /// to `name` itself verbatim if it has no stem at all (never observed for a
 /// name that already passed [`has_extension`]; kept total rather than
 /// partial).
+#[must_use]
 fn file_stem_string(name: &OsStr) -> String {
     Path::new(name).file_stem().map_or_else(|| name.to_string_lossy().into_owned(), |stem| stem.to_string_lossy().into_owned())
-}
-
-/// Renders `dir.join(name)` as a stable location string: repo-root-relative
-/// (POSIX `/`-joined) when the file lexically resolves under `repo_root`
-/// (matching [`crate::anchor::Locator::module_path`]'s illustrative shape,
-/// e.g. `"docs/runbooks/burn-in-bring-up.md"`), or the given path's own
-/// display form when it does not (e.g. a disposable test fixture rooted
-/// outside the discovered repository) — never fabricated, always a real,
-/// derived location.
-///
-/// # L1#5 fix: purely lexical, never re-touches the filesystem
-///
-/// This is a pure string operation over `dir`/`name`/`repo_root` — it
-/// performs **no filesystem access of any kind** (no `canonicalize`, no
-/// re-open, no re-stat). `dir`/`name` are already known-safe: `name` came
-/// from [`read_dir_names`] listing an already-pinned directory fd, and the
-/// caller has already read `name`'s bytes through that same pinned fd
-/// chain before this function is ever called. Deriving the locator this way
-/// — lexically, from coordinates already established by the read that just
-/// happened — closes the post-read canonicalize TOCTOU the OLD
-/// implementation had (see this module's own "as-built amendment" doc):
-/// there is no window here in which a filesystem mutation could change this
-/// function's answer, because it never asks the filesystem anything.
-#[must_use]
-fn repo_relative_display(dir: &Path, name: &OsStr, repo_root: &Path) -> String {
-    let absolute = dir.join(name);
-    repo_relative_string(&absolute, repo_root).unwrap_or_else(|| absolute.display().to_string())
 }
 
 // ============================================================================
@@ -569,21 +641,26 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        admit_committed_runbook_size, describe_missing_fields, extract_doc_branch, extract_doc_branch_capped, extract_toml_branch,
-        extract_toml_branch_capped, file_stem_string, has_extension, open_dir_or_empty, repo_relative_display, RunbookExtractor,
-        MAX_COMMITTED_RUNBOOK_BYTES, MAX_COMMITTED_RUNBOOK_FILES,
+        admit_committed_runbook_size, describe_missing_fields, direct_children_with_extension, extract_doc_branch_core,
+        extract_runbook_core, extract_toml_branch_core, file_stem_string, has_extension, read_listed_entry,
+        repo_relative_runbook_dir, RunbookExtractor, MAX_COMMITTED_RUNBOOK_BYTES, MAX_COMMITTED_RUNBOOK_FILES,
     };
     use crate::anchor::{content_digest_of_region, Anchor, AnchorKind, Confidence, Locator, Surface, VersionedSurface};
     use crate::edge::Provenance;
     use crate::error::UltramapError;
+    use crate::extract::snapshot_source::{SnapshotSource, WorkTreeSource};
     use crate::extract::SurfaceExtractor;
-    use crate::repo::{DerivationToken, RepoAt};
+    use crate::repo::{CommitId, DerivationToken, RepoAt};
     use ll_runbook::MissingFieldFinding;
 
     const SAMPLE_TOML: &str = include_str!("../../tests/fixtures/f10/sample-runbook.toml");
     const MALFORMED_TOML: &str = include_str!("../../tests/fixtures/f10/malformed-runbook.toml");
     const INCOMPLETE_TOML: &str = include_str!("../../tests/fixtures/f10/incomplete-runbook.toml");
     const SAMPLE_DOC: &str = include_str!("../../tests/fixtures/f10/sample-doc.md");
+
+    fn commit(s: &str) -> CommitId {
+        CommitId::parse(s).expect("valid test commit id")
+    }
 
     // ------------------------------------------------------------------
     // Scratch git repo fixture: a disposable, temp-dir-rooted repository.
@@ -659,20 +736,47 @@ mod tests {
     /// Runs `RunbookExtractor::new(toml_dir, doc_dir).extract(handle)` — the
     /// one place every full-pipeline test below funnels `extract()`
     /// through. `repo_root` is no longer threaded to the extractor directly
-    /// (it derives its own repository root from `handle.root()` — see this
-    /// module's own "as-built amendment" doc); every call site below
-    /// already passes a `repo_root` equal to `handle`'s own root, so this
-    /// parameter stays only to avoid rewriting every call site below and is
-    /// intentionally unused.
+    /// (it derives its own repository root from `handle.root()`); every
+    /// call site below already passes a `repo_root` equal to `handle`'s own
+    /// root, so this parameter stays only to avoid rewriting every call
+    /// site below and is intentionally unused.
     fn extract_over(handle: &RepoAt, toml_dir: PathBuf, doc_dir: PathBuf, _repo_root: PathBuf) -> Result<crate::extract::Extraction, UltramapError> {
         RunbookExtractor::new(toml_dir, doc_dir).extract(handle)
+    }
+
+    /// Runs ONLY the TOML branch over `handle`'s working tree — the
+    /// low-level entry point this module's own branch-focused tests funnel
+    /// through (mirrors `just.rs`'s own `seeded_dump_path`-style test
+    /// adapter, adjusted for this fiber's two-directory, enumerate-based
+    /// shape). Uses a FRESH, call-local budget: these tests exercise ONE
+    /// branch in isolation, never the cross-branch sharing
+    /// `extract_runbook_core` itself performs (see
+    /// `extract_runbook_core_shares_one_aggregate_file_budget_across_both_branches`
+    /// below for that).
+    fn toml_branch_over(handle: &RepoAt, toml_dir: &Path) -> Result<Vec<Anchor>, UltramapError> {
+        let cap = handle.open_read_capability().expect("open capability");
+        let source = WorkTreeSource::new(&cap);
+        let relative = repo_relative_runbook_dir(toml_dir, handle.root(), "toml_dir").expect("toml_dir resolves inside the repo root");
+        let mut files = 0_usize;
+        let mut bytes = 0_u64;
+        extract_toml_branch_core(&relative, &source, handle.head(), &DerivationToken::for_test(), &mut files, &mut bytes)
+    }
+
+    /// The doc-branch counterpart of [`toml_branch_over`].
+    fn doc_branch_over(handle: &RepoAt, doc_dir: &Path) -> Result<Vec<Anchor>, UltramapError> {
+        let cap = handle.open_read_capability().expect("open capability");
+        let source = WorkTreeSource::new(&cap);
+        let relative = repo_relative_runbook_dir(doc_dir, handle.root(), "doc_dir").expect("doc_dir resolves inside the repo root");
+        let mut files = 0_usize;
+        let mut bytes = 0_u64;
+        extract_doc_branch_core(&relative, &source, handle.head(), &DerivationToken::for_test(), &mut files, &mut bytes)
     }
 
     fn single_toml_anchor(label: &str) -> (ScratchRepo, RepoAt, Anchor) {
         let (repo_fixture, handle) = seeded_repo(label);
         repo_fixture.write_file("runbooks/sample-runbook.toml", SAMPLE_TOML);
         let toml_dir = repo_fixture.path().join("runbooks");
-        let mut anchors = extract_toml_branch(&toml_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test()).expect("extract toml");
+        let mut anchors = toml_branch_over(&handle, &toml_dir).expect("extract toml");
         assert_eq!(anchors.len(), 1, "fixture setup must produce exactly one toml anchor");
         let anchor = anchors.remove(0);
         (repo_fixture, handle, anchor)
@@ -682,7 +786,7 @@ mod tests {
         let (repo_fixture, handle) = seeded_repo(label);
         repo_fixture.write_file("docs/runbooks/burn-in-bring-up.md", SAMPLE_DOC);
         let doc_dir = repo_fixture.path().join("docs/runbooks");
-        let mut anchors = extract_doc_branch(&doc_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test()).expect("extract doc");
+        let mut anchors = doc_branch_over(&handle, &doc_dir).expect("extract doc");
         assert_eq!(anchors.len(), 1, "fixture setup must produce exactly one doc anchor");
         let anchor = anchors.remove(0);
         (repo_fixture, handle, anchor)
@@ -766,99 +870,227 @@ mod tests {
     }
 
     #[test]
-    fn open_dir_or_empty_returns_none_for_a_missing_directory() {
-        let dir = std::env::temp_dir().join(format!("ll-ultramap-runbook-open-missing-{}", std::process::id()));
-        let result = open_dir_or_empty(&dir).expect("must not error on a missing directory");
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn open_dir_or_empty_returns_some_for_an_existing_directory() {
-        let (repo_fixture, _handle) = seeded_repo("open-existing");
-        let result = open_dir_or_empty(repo_fixture.path()).expect("must succeed on an existing directory");
-        assert!(result.is_some());
-    }
-
-    #[test]
     fn extract_toml_branch_returns_empty_vec_for_missing_dir() {
         let (repo_fixture, handle) = seeded_repo("toml-branch-missing");
-        let anchors = extract_toml_branch(&repo_fixture.path().join("absent"), repo_fixture.path(), handle.head(), &DerivationToken::for_test()).expect("extract");
+        let anchors = toml_branch_over(&handle, &repo_fixture.path().join("absent")).expect("extract");
         assert!(anchors.is_empty());
     }
 
     #[test]
     fn extract_doc_branch_returns_empty_vec_for_missing_dir() {
         let (repo_fixture, handle) = seeded_repo("doc-branch-missing");
-        let anchors = extract_doc_branch(&repo_fixture.path().join("absent"), repo_fixture.path(), handle.head(), &DerivationToken::for_test()).expect("extract");
+        let anchors = doc_branch_over(&handle, &repo_fixture.path().join("absent")).expect("extract");
         assert!(anchors.is_empty());
     }
 
     // ======================================================================
-    // A4 F1 — the LIVE runbook branches enforce a directory-cardinality cap.
-    //
-    // Before this fix both live branches called the UNCAPPED
-    // `fdio::read_dir_names`, fully materializing a hostile directory's entire
-    // listing into a `Vec<OsString>` before any extension filter ran — an
-    // unbounded-alloc DoS reachable through `lattice ultramap resolve`. These
-    // regressions drive the *production* branch bodies (`*_capped`, which the
-    // public `extract_*_branch` wrappers call with `MAX_LIVE_RUNBOOK_DIR_ENTRIES`)
-    // against a tiny injected cap, so a future refactor that silently reverted
-    // either branch to the uncapped primitive fails here — even though every
-    // `fdio` cap test would still pass. The cap value is injected only to avoid
-    // materializing 100_000 real files; the code path under test is identical.
+    // SnapshotSource error propagation — synthetic mock sources. Replaces
+    // the pre-migration injectable-cardinality-cap tests: the cardinality
+    // DoS guard itself now lives entirely in
+    // `crate::extract::snapshot_source` (`WorkTreeSource`'s own
+    // `MAX_ENUMERATE_ENTRIES_PER_DIR`/`MAX_ENUMERATE_TOTAL_PATHS`,
+    // exhaustively tested by that module's own suite). These tests instead
+    // prove THIS module correctly propagates whatever `source.enumerate`/
+    // `source.read` report, using a synthetic `SnapshotSource` implemented
+    // directly in this test module (legal since `SnapshotSource` is
+    // `pub(crate)`, and this module is a descendant of `crate::extract`).
     // ======================================================================
 
-    #[test]
-    fn extract_toml_branch_refuses_a_directory_that_exceeds_the_cardinality_cap() {
-        let (repo_fixture, handle) = seeded_repo("toml-branch-cardinality-cap");
-        // Four entries against a cap of two: refused during enumeration, before
-        // the whole listing is materialized (the DoS guard), not silently
-        // truncated to a smaller-looking listing.
-        for i in 0..4 {
-            repo_fixture.write_file(&format!("runbooks/r{i}.toml"), SAMPLE_TOML);
+    struct FailingEnumerateSource;
+
+    impl SnapshotSource for FailingEnumerateSource {
+        fn enumerate(&self, _rel_dir: &str) -> Result<Vec<String>, UltramapError> {
+            Err(UltramapError::Io {
+                path: "synthetic".to_string(),
+                reason: "synthetic enumerate failure".to_string(),
+            })
         }
-        let toml_dir = repo_fixture.path().join("runbooks");
-        let err = extract_toml_branch_capped(&toml_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test(), 2)
-            .expect_err("a directory over the cardinality cap must be refused, never listed unbounded");
-        match err {
-            UltramapError::Io { reason, .. } => assert!(
-                reason.contains("cardinality") || reason.contains('2'),
-                "expected the cardinality-cap refusal reason, got {reason:?}"
-            ),
-            other => panic!("expected an Io cardinality refusal, got {other:?}"),
+
+        fn read(&self, _rel_path: &str) -> Result<Option<Vec<u8>>, UltramapError> {
+            panic!("read must never be called once enumerate has already failed");
         }
     }
 
     #[test]
-    fn extract_doc_branch_refuses_a_directory_that_exceeds_the_cardinality_cap() {
-        let (repo_fixture, handle) = seeded_repo("doc-branch-cardinality-cap");
-        for i in 0..4 {
-            repo_fixture.write_file(&format!("docs/d{i}.md"), SAMPLE_DOC);
-        }
-        let doc_dir = repo_fixture.path().join("docs");
-        let err = extract_doc_branch_capped(&doc_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test(), 2)
-            .expect_err("a directory over the cardinality cap must be refused, never listed unbounded");
+    fn extract_toml_branch_core_propagates_an_enumerate_failure() {
+        let mut files = 0_usize;
+        let mut bytes = 0_u64;
+        let err = extract_toml_branch_core("runbooks", &FailingEnumerateSource, &commit("abcd1234"), &DerivationToken::for_test(), &mut files, &mut bytes)
+            .expect_err("an enumerate() failure must propagate, never be swallowed");
         match err {
-            UltramapError::Io { reason, .. } => assert!(
-                reason.contains("cardinality") || reason.contains('2'),
-                "expected the cardinality-cap refusal reason, got {reason:?}"
-            ),
-            other => panic!("expected an Io cardinality refusal, got {other:?}"),
+            UltramapError::Io { reason, .. } => assert!(reason.contains("synthetic")),
+            other => panic!("expected Io, got {other:?}"),
         }
     }
 
     #[test]
-    fn extract_toml_branch_admits_a_directory_exactly_at_the_cardinality_cap() {
-        // The cap must refuse hostile floods WITHOUT rejecting a legitimate,
-        // bounded directory: three `.toml` files under a cap of three succeed.
-        let (repo_fixture, handle) = seeded_repo("toml-branch-cardinality-at-cap");
-        for i in 0..3 {
-            repo_fixture.write_file(&format!("runbooks/r{i}.toml"), SAMPLE_TOML);
+    fn extract_doc_branch_core_propagates_an_enumerate_failure() {
+        let mut files = 0_usize;
+        let mut bytes = 0_u64;
+        let err = extract_doc_branch_core("docs/runbooks", &FailingEnumerateSource, &commit("abcd1234"), &DerivationToken::for_test(), &mut files, &mut bytes)
+            .expect_err("an enumerate() failure must propagate, never be swallowed");
+        match err {
+            UltramapError::Io { reason, .. } => assert!(reason.contains("synthetic")),
+            other => panic!("expected Io, got {other:?}"),
         }
-        let toml_dir = repo_fixture.path().join("runbooks");
-        let anchors = extract_toml_branch_capped(&toml_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test(), 3)
-            .expect("a directory exactly at the cardinality cap must still be admitted");
-        assert_eq!(anchors.len(), 3, "each of the three valid runbooks must produce one anchor");
+    }
+
+    struct ListsButVanishesSource {
+        listed: Vec<String>,
+    }
+
+    impl SnapshotSource for ListsButVanishesSource {
+        fn enumerate(&self, _rel_dir: &str) -> Result<Vec<String>, UltramapError> {
+            Ok(self.listed.clone())
+        }
+
+        fn read(&self, _rel_path: &str) -> Result<Option<Vec<u8>>, UltramapError> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn extract_toml_branch_core_hard_errors_on_an_entry_that_vanishes_between_enumerate_and_read() {
+        let source = ListsButVanishesSource {
+            listed: vec!["runbooks/ghost.toml".to_string()],
+        };
+        let mut files = 0_usize;
+        let mut bytes = 0_u64;
+        let err = extract_toml_branch_core("runbooks", &source, &commit("abcd1234"), &DerivationToken::for_test(), &mut files, &mut bytes)
+            .expect_err("a listed-but-unreadable entry must be a hard error, never a silent skip");
+        assert!(matches!(err, UltramapError::Io { .. }), "expected Io, got {err:?}");
+    }
+
+    #[test]
+    fn extract_doc_branch_core_hard_errors_on_an_entry_that_vanishes_between_enumerate_and_read() {
+        let source = ListsButVanishesSource {
+            listed: vec!["docs/runbooks/ghost.md".to_string()],
+        };
+        let mut files = 0_usize;
+        let mut bytes = 0_u64;
+        let err = extract_doc_branch_core("docs/runbooks", &source, &commit("abcd1234"), &DerivationToken::for_test(), &mut files, &mut bytes)
+            .expect_err("a listed-but-unreadable entry must be a hard error, never a silent skip");
+        assert!(matches!(err, UltramapError::Io { .. }), "expected Io, got {err:?}");
+    }
+
+    /// A dedicated always-`Some` mock proving [`read_listed_entry`]'s
+    /// success path (`ListsButVanishesSource::read` above always answers
+    /// `None` regardless of input, so it cannot exercise this branch).
+    struct AlwaysPresentSource;
+
+    impl SnapshotSource for AlwaysPresentSource {
+        fn enumerate(&self, _rel_dir: &str) -> Result<Vec<String>, UltramapError> {
+            Ok(Vec::new())
+        }
+
+        fn read(&self, _rel_path: &str) -> Result<Option<Vec<u8>>, UltramapError> {
+            Ok(Some(b"present".to_vec()))
+        }
+    }
+
+    #[test]
+    fn read_listed_entry_returns_bytes_when_the_source_has_them() {
+        let bytes = read_listed_entry(&AlwaysPresentSource, "runbooks/anything.toml").expect("present entry reads");
+        assert_eq!(bytes, b"present");
+    }
+
+    struct HugeEntrySource {
+        dir: &'static str,
+        entry: &'static str,
+        size: usize,
+    }
+
+    impl SnapshotSource for HugeEntrySource {
+        fn enumerate(&self, rel_dir: &str) -> Result<Vec<String>, UltramapError> {
+            if rel_dir == self.dir {
+                Ok(vec![self.entry.to_string()])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+
+        fn read(&self, rel_path: &str) -> Result<Option<Vec<u8>>, UltramapError> {
+            if rel_path == self.entry {
+                Ok(Some(vec![b'x'; self.size]))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    #[test]
+    fn extract_toml_branch_core_enforces_the_committed_byte_budget_regardless_of_source() {
+        // Delta 3 (see this module's own "as-built amendment (P1 pattern
+        // step..." doc): a `source: &dyn SnapshotSource` mock proves the
+        // aggregate budget fires through `extract_toml_branch_core`
+        // regardless of WHICH concrete SnapshotSource is behind it -- a
+        // single, one-entry payload one byte over
+        // `MAX_COMMITTED_RUNBOOK_BYTES` errors before any TOML parse is
+        // attempted (the size check runs first), so this test needs no
+        // valid runbook content at all.
+        let oversized = usize::try_from(MAX_COMMITTED_RUNBOOK_BYTES).expect("fits usize on this platform") + 1;
+        let source = HugeEntrySource {
+            dir: "runbooks",
+            entry: "runbooks/huge.toml",
+            size: oversized,
+        };
+        let mut files = 0_usize;
+        let mut bytes = 0_u64;
+        let err = extract_toml_branch_core("runbooks", &source, &commit("abcd1234"), &DerivationToken::for_test(), &mut files, &mut bytes)
+            .expect_err("a single entry over the aggregate byte budget must be refused");
+        match err {
+            UltramapError::Parse { reason, .. } => assert!(reason.contains("aggregate ceilings")),
+            other => panic!("expected Parse (admit_committed_runbook_size's own error shape), got {other:?}"),
+        }
+    }
+
+    struct SharedBudgetSource {
+        toml_count: usize,
+        doc_count: usize,
+    }
+
+    impl SnapshotSource for SharedBudgetSource {
+        fn enumerate(&self, rel_dir: &str) -> Result<Vec<String>, UltramapError> {
+            match rel_dir {
+                "runbooks" => Ok((0..self.toml_count).map(|n| format!("runbooks/r{n:04}.toml")).collect()),
+                "docs/runbooks" => Ok((0..self.doc_count).map(|n| format!("docs/runbooks/d{n:04}.md")).collect()),
+                _ => Ok(Vec::new()),
+            }
+        }
+
+        fn read(&self, rel_path: &str) -> Result<Option<Vec<u8>>, UltramapError> {
+            if rel_path.starts_with("runbooks/") {
+                Ok(Some(SAMPLE_TOML.as_bytes().to_vec()))
+            } else if rel_path.starts_with("docs/runbooks/") {
+                Ok(Some(b"# doc\n".to_vec()))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    #[test]
+    fn extract_runbook_core_shares_one_aggregate_file_budget_across_both_branches() {
+        // The pre-migration budget was already SHARED across toml+doc
+        // within one `extract_committed` call (one pair of
+        // `total_files`/`total_bytes` locals threaded through both loops);
+        // `extract_runbook_core` preserves that sharing while ALSO, per
+        // delta 3, applying it to the live path. The toml branch alone
+        // reaches EXACTLY the file-count ceiling (still accepted); the doc
+        // branch's own single, parse-free entry is what tips the shared
+        // counter over -- proving the two branches genuinely accumulate
+        // into ONE counter, not two independent ones.
+        let (repo_fixture, handle) = seeded_repo("shared-budget-across-branches");
+        let source = SharedBudgetSource {
+            toml_count: MAX_COMMITTED_RUNBOOK_FILES,
+            doc_count: 1,
+        };
+        let err = extract_runbook_core(&handle, &repo_fixture.path().join("runbooks"), &repo_fixture.path().join("docs/runbooks"), &source)
+            .expect_err("the doc branch's entry must push the SHARED counter over the file-count ceiling");
+        match err {
+            UltramapError::Parse { path, .. } => assert!(path.starts_with("docs/runbooks/"), "expected the doc branch's entry to be the one refused, got {path}"),
+            other => panic!("expected Parse, got {other:?}"),
+        }
     }
 
     // ======================================================================
@@ -869,8 +1101,7 @@ mod tests {
     fn extract_toml_branch_produces_exactly_one_anchor_for_a_single_valid_runbook() {
         let (repo_fixture, handle) = seeded_repo("toml-one-anchor");
         repo_fixture.write_file("runbooks/sample-runbook.toml", SAMPLE_TOML);
-        let toml_dir = repo_fixture.path().join("runbooks");
-        let anchors = extract_toml_branch(&toml_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test()).expect("extract");
+        let anchors = toml_branch_over(&handle, &repo_fixture.path().join("runbooks")).expect("extract");
         assert_eq!(anchors.len(), 1);
     }
 
@@ -962,8 +1193,7 @@ mod tests {
         let (repo_fixture, handle) = seeded_repo("toml-multi");
         repo_fixture.write_file("runbooks/zeta.toml", &SAMPLE_TOML.replace("sample-runbook", "zeta-runbook"));
         repo_fixture.write_file("runbooks/alpha.toml", &SAMPLE_TOML.replace("sample-runbook", "alpha-runbook"));
-        let toml_dir = repo_fixture.path().join("runbooks");
-        let anchors = extract_toml_branch(&toml_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test()).expect("extract");
+        let anchors = toml_branch_over(&handle, &repo_fixture.path().join("runbooks")).expect("extract");
         assert_eq!(anchors.len(), 2);
         assert_eq!(anchors[0].locator().normalized_name, "alpha-runbook");
         assert_eq!(anchors[1].locator().normalized_name, "zeta-runbook");
@@ -975,8 +1205,7 @@ mod tests {
         repo_fixture.write_file("runbooks/sample.toml", SAMPLE_TOML);
         repo_fixture.write_file("runbooks/README.md", "# not a toml runbook");
         repo_fixture.write_file("runbooks/notes.txt", "plain notes");
-        let toml_dir = repo_fixture.path().join("runbooks");
-        let anchors = extract_toml_branch(&toml_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test()).expect("extract");
+        let anchors = toml_branch_over(&handle, &repo_fixture.path().join("runbooks")).expect("extract");
         assert_eq!(anchors.len(), 1);
     }
 
@@ -985,20 +1214,34 @@ mod tests {
         let (repo_fixture, handle) = seeded_repo("toml-ignore-subdir");
         repo_fixture.write_file("runbooks/sample.toml", SAMPLE_TOML);
         std::fs::create_dir_all(repo_fixture.path().join("runbooks/nested")).expect("mkdir nested");
-        let toml_dir = repo_fixture.path().join("runbooks");
-        let anchors = extract_toml_branch(&toml_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test()).expect("extract");
+        let anchors = toml_branch_over(&handle, &repo_fixture.path().join("runbooks")).expect("extract");
         assert_eq!(anchors.len(), 1);
     }
 
     #[test]
-    fn extract_toml_branch_errors_on_a_directory_with_toml_extension() {
-        // Round-3 fdio hardening: a directory is refused as a non-regular
-        // file object (UnsafeTarget), no longer a later EISDIR Io error.
+    fn extract_ignores_a_nested_file_that_shares_the_toml_extension() {
+        let (repo_fixture, handle) = seeded_repo("toml-ignore-nested-file");
+        repo_fixture.write_file("runbooks/sample.toml", SAMPLE_TOML);
+        repo_fixture.write_file("runbooks/nested/deep.toml", &SAMPLE_TOML.replace("sample-runbook", "deep-runbook"));
+        let anchors = toml_branch_over(&handle, &repo_fixture.path().join("runbooks")).expect("extract");
+        assert_eq!(anchors.len(), 1, "a *.toml file nested inside a subdirectory of toml_dir must never be admitted as a direct child");
+        assert_eq!(anchors[0].locator().normalized_name, "sample-runbook");
+    }
+
+    #[test]
+    fn extract_ignores_a_subdirectory_whose_own_name_has_the_runbook_extension() {
+        // Delta 4 (see this module's own "as-built amendment (P1 pattern
+        // step..." doc): SnapshotSource::enumerate recurses transparently
+        // into real subdirectories and never lists a subdirectory's own
+        // name as an entry, so a directory literally named `weird.toml`
+        // can no longer be distinguished from any other ordinarily-named,
+        // ignored subdirectory -- it contributes zero anchors rather than
+        // the pre-migration hard UnsafeTarget refusal.
         let (repo_fixture, handle) = seeded_repo("toml-dir-named-toml");
+        repo_fixture.write_file("runbooks/sample.toml", SAMPLE_TOML);
         std::fs::create_dir_all(repo_fixture.path().join("runbooks/weird.toml")).expect("mkdir weird.toml");
-        let toml_dir = repo_fixture.path().join("runbooks");
-        let err = extract_toml_branch(&toml_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test()).expect_err("must fail reading a directory as a file");
-        assert!(matches!(err, UltramapError::UnsafeTarget { .. }), "expected UnsafeTarget, got {err:?}");
+        let anchors = toml_branch_over(&handle, &repo_fixture.path().join("runbooks")).expect("extract must not error over an extension-named subdirectory");
+        assert_eq!(anchors.len(), 1, "only the genuine sample.toml file, never the directory literally named weird.toml");
     }
 
     // ======================================================================
@@ -1009,8 +1252,7 @@ mod tests {
     fn extract_toml_branch_malformed_syntax_yields_parse_error() {
         let (repo_fixture, handle) = seeded_repo("malformed-toml");
         repo_fixture.write_file("runbooks/broken.toml", MALFORMED_TOML);
-        let toml_dir = repo_fixture.path().join("runbooks");
-        let err = extract_toml_branch(&toml_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test()).expect_err("must fail to parse malformed toml");
+        let err = toml_branch_over(&handle, &repo_fixture.path().join("runbooks")).expect_err("must fail to parse malformed toml");
         match err {
             UltramapError::Parse { surface, .. } => assert_eq!(surface, "runbook"),
             other => panic!("expected Parse, got {other:?}"),
@@ -1021,8 +1263,7 @@ mod tests {
     fn extract_toml_branch_incomplete_document_yields_parse_error_mentioning_missing_fields() {
         let (repo_fixture, handle) = seeded_repo("incomplete-toml");
         repo_fixture.write_file("runbooks/incomplete.toml", INCOMPLETE_TOML);
-        let toml_dir = repo_fixture.path().join("runbooks");
-        let err = extract_toml_branch(&toml_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test()).expect_err("must fail on missing required fields");
+        let err = toml_branch_over(&handle, &repo_fixture.path().join("runbooks")).expect_err("must fail on missing required fields");
         match err {
             UltramapError::Parse { surface, reason, .. } => {
                 assert_eq!(surface, "runbook");
@@ -1053,7 +1294,7 @@ mod tests {
         let toml_dir = repo_fixture.path().join("runbooks");
         std::fs::create_dir_all(&toml_dir).expect("mkdir runbooks");
         std::os::unix::fs::symlink(outside.path().join("decoy.toml"), toml_dir.join("evil.toml")).expect("seed symlink");
-        let err = extract_toml_branch(&toml_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test()).expect_err("must refuse a symlinked toml leaf");
+        let err = toml_branch_over(&handle, &toml_dir).expect_err("must refuse a symlinked toml leaf");
         assert!(matches!(err, UltramapError::UnsafeTarget { .. }), "expected UnsafeTarget, got {err:?}");
     }
 
@@ -1064,7 +1305,7 @@ mod tests {
         let linked = repo_fixture.path().join("linked-runbooks");
         std::os::unix::fs::symlink(outside.path(), &linked).expect("seed symlink ancestor");
         let toml_dir = linked.join("nested");
-        let err = extract_toml_branch(&toml_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test()).expect_err("must refuse symlinked ancestor");
+        let err = toml_branch_over(&handle, &toml_dir).expect_err("must refuse symlinked ancestor");
         assert!(matches!(err, UltramapError::UnsafeTarget { .. }), "expected UnsafeTarget, got {err:?}");
     }
 
@@ -1076,8 +1317,7 @@ mod tests {
     fn extract_doc_branch_produces_exactly_one_anchor_for_a_single_markdown_doc() {
         let (repo_fixture, handle) = seeded_repo("doc-one-anchor");
         repo_fixture.write_file("docs/runbooks/burn-in-bring-up.md", SAMPLE_DOC);
-        let doc_dir = repo_fixture.path().join("docs/runbooks");
-        let anchors = extract_doc_branch(&doc_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test()).expect("extract");
+        let anchors = doc_branch_over(&handle, &repo_fixture.path().join("docs/runbooks")).expect("extract");
         assert_eq!(anchors.len(), 1);
     }
 
@@ -1164,8 +1404,7 @@ mod tests {
         let (repo_fixture, handle) = seeded_repo("doc-multi");
         repo_fixture.write_file("docs/runbooks/zeta.md", "# Zeta\n");
         repo_fixture.write_file("docs/runbooks/alpha.md", "# Alpha\n");
-        let doc_dir = repo_fixture.path().join("docs/runbooks");
-        let anchors = extract_doc_branch(&doc_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test()).expect("extract");
+        let anchors = doc_branch_over(&handle, &repo_fixture.path().join("docs/runbooks")).expect("extract");
         assert_eq!(anchors.len(), 2);
         assert_eq!(anchors[0].locator().normalized_name, "alpha");
         assert_eq!(anchors[1].locator().normalized_name, "zeta");
@@ -1177,8 +1416,7 @@ mod tests {
         repo_fixture.write_file("docs/runbooks/one.md", SAMPLE_DOC);
         repo_fixture.write_file("docs/runbooks/notes.txt", "plain notes");
         repo_fixture.write_file("docs/runbooks/config.toml", "id = \"not-a-runbook-doc\"");
-        let doc_dir = repo_fixture.path().join("docs/runbooks");
-        let anchors = extract_doc_branch(&doc_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test()).expect("extract");
+        let anchors = doc_branch_over(&handle, &repo_fixture.path().join("docs/runbooks")).expect("extract");
         assert_eq!(anchors.len(), 1);
     }
 
@@ -1229,9 +1467,9 @@ mod tests {
         let (repo_fixture, handle) = seeded_repo("digest-title");
         repo_fixture.write_file("docs/runbooks/one.md", "# Title A\n\nGATE-X-1 body");
         let doc_dir = repo_fixture.path().join("docs/runbooks");
-        let anchors_a = extract_doc_branch(&doc_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test()).expect("extract a");
+        let anchors_a = doc_branch_over(&handle, &doc_dir).expect("extract a");
         repo_fixture.write_file("docs/runbooks/one.md", "# Title B\n\nGATE-X-1 body");
-        let anchors_b = extract_doc_branch(&doc_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test()).expect("extract b");
+        let anchors_b = doc_branch_over(&handle, &doc_dir).expect("extract b");
         assert_ne!(anchors_a[0].content_digest(), anchors_b[0].content_digest());
     }
 
@@ -1240,9 +1478,9 @@ mod tests {
         let (repo_fixture, handle) = seeded_repo("digest-tokens");
         repo_fixture.write_file("docs/runbooks/one.md", "# Title\n\nGATE-X-1 body");
         let doc_dir = repo_fixture.path().join("docs/runbooks");
-        let anchors_a = extract_doc_branch(&doc_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test()).expect("extract a");
+        let anchors_a = doc_branch_over(&handle, &doc_dir).expect("extract a");
         repo_fixture.write_file("docs/runbooks/one.md", "# Title\n\nGATE-X-2 body");
-        let anchors_b = extract_doc_branch(&doc_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test()).expect("extract b");
+        let anchors_b = doc_branch_over(&handle, &doc_dir).expect("extract b");
         assert_ne!(anchors_a[0].content_digest(), anchors_b[0].content_digest());
     }
 
@@ -1251,9 +1489,9 @@ mod tests {
         let (repo_fixture, handle) = seeded_repo("digest-body");
         repo_fixture.write_file("docs/runbooks/one.md", "# Title\n\nfirst body");
         let doc_dir = repo_fixture.path().join("docs/runbooks");
-        let anchors_a = extract_doc_branch(&doc_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test()).expect("extract a");
+        let anchors_a = doc_branch_over(&handle, &doc_dir).expect("extract a");
         repo_fixture.write_file("docs/runbooks/one.md", "# Title\n\nsecond body");
-        let anchors_b = extract_doc_branch(&doc_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test()).expect("extract b");
+        let anchors_b = doc_branch_over(&handle, &doc_dir).expect("extract b");
         assert_ne!(anchors_a[0].content_digest(), anchors_b[0].content_digest());
     }
 
@@ -1264,19 +1502,14 @@ mod tests {
         // normalization was part of the removed structural digest formula,
         // `normalize_doc_text`) -- content_digest is now a PLAIN raw-bytes
         // hash of the file, so a purely cosmetic line-ending difference
-        // legitimately changes it. This is the accepted, conservative
-        // over-reporting direction (see `crate::anchor::content_digest_of_region`'s
-        // own doc) -- the opposite of what this test asserted before the
-        // amendment.
+        // legitimately changes it.
         let (repo_fixture_a, handle_a) = seeded_repo("digest-crlf-a");
         repo_fixture_a.write_file("docs/runbooks/one.md", "# Title\r\n\r\nbody line\r\n");
-        let doc_dir_a = repo_fixture_a.path().join("docs/runbooks");
-        let anchors_a = extract_doc_branch(&doc_dir_a, repo_fixture_a.path(), handle_a.head(), &DerivationToken::for_test()).expect("extract a");
+        let anchors_a = doc_branch_over(&handle_a, &repo_fixture_a.path().join("docs/runbooks")).expect("extract a");
 
         let (repo_fixture_b, handle_b) = seeded_repo("digest-crlf-b");
         repo_fixture_b.write_file("docs/runbooks/one.md", "# Title\n\nbody line\n");
-        let doc_dir_b = repo_fixture_b.path().join("docs/runbooks");
-        let anchors_b = extract_doc_branch(&doc_dir_b, repo_fixture_b.path(), handle_b.head(), &DerivationToken::for_test()).expect("extract b");
+        let anchors_b = doc_branch_over(&handle_b, &repo_fixture_b.path().join("docs/runbooks")).expect("extract b");
 
         assert_ne!(anchors_a[0].content_digest(), anchors_b[0].content_digest());
     }
@@ -1285,8 +1518,7 @@ mod tests {
     fn doc_content_digest_is_a_hash_never_the_raw_body_bytes() {
         let (repo_fixture, handle) = seeded_repo("digest-not-raw");
         repo_fixture.write_file("docs/runbooks/one.md", "# Title\n\nbody");
-        let doc_dir = repo_fixture.path().join("docs/runbooks");
-        let anchors = extract_doc_branch(&doc_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test()).expect("extract");
+        let anchors = doc_branch_over(&handle, &repo_fixture.path().join("docs/runbooks")).expect("extract");
         assert_ne!(&anchors[0].content_digest()[..], b"# Title\n\nbody");
     }
 
@@ -1295,8 +1527,7 @@ mod tests {
         let (repo_fixture, handle) = seeded_repo("digest-matches-formula");
         let body = "# Title\n\nGATE-X-1 body";
         repo_fixture.write_file("docs/runbooks/one.md", body);
-        let doc_dir = repo_fixture.path().join("docs/runbooks");
-        let anchors = extract_doc_branch(&doc_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test()).expect("extract");
+        let anchors = doc_branch_over(&handle, &repo_fixture.path().join("docs/runbooks")).expect("extract");
         assert_eq!(*anchors[0].content_digest(), content_digest_of_region(body.as_bytes(), None));
     }
 
@@ -1304,8 +1535,7 @@ mod tests {
     fn doc_content_digest_derivation_span_is_none_matching_the_whole_file_convention() {
         let (repo_fixture, handle) = seeded_repo("digest-span-none-doc-branch");
         repo_fixture.write_file("docs/runbooks/one.md", "# Title\n\nbody");
-        let doc_dir = repo_fixture.path().join("docs/runbooks");
-        let anchors = extract_doc_branch(&doc_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test()).expect("extract");
+        let anchors = doc_branch_over(&handle, &repo_fixture.path().join("docs/runbooks")).expect("extract");
         assert!(anchors[0].derivation_span().is_none());
     }
 
@@ -1314,10 +1544,10 @@ mod tests {
         let (repo_fixture, handle) = seeded_repo("toml-digest-change");
         repo_fixture.write_file("runbooks/sample.toml", SAMPLE_TOML);
         let toml_dir = repo_fixture.path().join("runbooks");
-        let anchors_a = extract_toml_branch(&toml_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test()).expect("extract a");
+        let anchors_a = toml_branch_over(&handle, &toml_dir).expect("extract a");
         let modified = SAMPLE_TOML.replace("fixture step", "fixture step, modified");
         repo_fixture.write_file("runbooks/sample.toml", &modified);
-        let anchors_b = extract_toml_branch(&toml_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test()).expect("extract b");
+        let anchors_b = toml_branch_over(&handle, &toml_dir).expect("extract b");
         assert_ne!(anchors_a[0].content_digest(), anchors_b[0].content_digest());
     }
 
@@ -1326,64 +1556,13 @@ mod tests {
         let (repo_fixture, handle) = seeded_repo("toml-digest-stable");
         repo_fixture.write_file("runbooks/sample.toml", SAMPLE_TOML);
         let toml_dir = repo_fixture.path().join("runbooks");
-        let anchors_a = extract_toml_branch(&toml_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test()).expect("extract a");
-        let anchors_b = extract_toml_branch(&toml_dir, repo_fixture.path(), handle.head(), &DerivationToken::for_test()).expect("extract b");
+        let anchors_a = toml_branch_over(&handle, &toml_dir).expect("extract a");
+        let anchors_b = toml_branch_over(&handle, &toml_dir).expect("extract b");
         assert_eq!(anchors_a[0].content_digest(), anchors_b[0].content_digest());
     }
 
     // ======================================================================
-    // repo_relative_display — purely lexical (L1#5 fix).
-    // ======================================================================
-
-    #[test]
-    fn repo_relative_display_via_a_real_discovered_repo_ends_with_the_relative_suffix() {
-        let (repo_fixture, _handle) = seeded_repo("relative-display");
-        repo_fixture.write_file("docs/runbooks/example.md", "# Example\n");
-        let doc_dir = repo_fixture.path().join("docs/runbooks");
-        let name = OsStr::new("example.md");
-        let display = repo_relative_display(&doc_dir, name, repo_fixture.path());
-        assert_eq!(display, "docs/runbooks/example.md");
-    }
-
-    #[test]
-    fn repo_relative_display_falls_back_to_a_non_empty_string_when_outside_repo_root() {
-        let (repo_fixture, _handle) = seeded_repo("relative-outside");
-        let outside_dir = std::env::temp_dir().join(format!("ll-ultramap-runbook-outside-{}", std::process::id()));
-        std::fs::create_dir_all(&outside_dir).expect("create outside dir");
-        let name = OsStr::new("orphan.md");
-        let display = repo_relative_display(&outside_dir, name, repo_fixture.path());
-        assert!(!display.is_empty());
-        assert_eq!(display, outside_dir.join("orphan.md").display().to_string());
-        let _ = std::fs::remove_dir_all(&outside_dir);
-    }
-
-    #[test]
-    fn repo_relative_display_is_a_pure_function_of_its_three_arguments() {
-        // No filesystem access at all -- neither `dir` nor `repo_root` need
-        // to exist on disk for this to return a deterministic answer (the
-        // L1#5 fix's own discipline).
-        let dir = Path::new("/does/not/exist/docs/runbooks");
-        let root = Path::new("/does/not/exist");
-        let name = OsStr::new("phantom.md");
-        assert_eq!(repo_relative_display(dir, name, root), "docs/runbooks/phantom.md");
-        assert_eq!(repo_relative_display(dir, name, root), repo_relative_display(dir, name, root));
-    }
-
-    #[test]
-    fn repo_relative_display_rejects_an_escaping_remainder_falls_back_to_absolute() {
-        // A `dir` containing a literal ".." component after the matched
-        // `repo_root` prefix must never produce a "repo-relative-looking"
-        // string that could actually escape `repo_root` -- it degrades
-        // honestly to the raw absolute display instead.
-        let root = Path::new("/repo/root");
-        let dir = Path::new("/repo/root/foo/../escape");
-        let name = OsStr::new("evil.md");
-        let display = repo_relative_display(dir, name, root);
-        assert_eq!(display, dir.join(name).display().to_string());
-    }
-
-    // ======================================================================
-    // has_extension / file_stem_string.
+    // has_extension / file_stem_string / direct_children_with_extension.
     // ======================================================================
 
     #[test]
@@ -1414,6 +1593,27 @@ mod tests {
     #[test]
     fn file_stem_string_handles_a_name_with_multiple_dots() {
         assert_eq!(file_stem_string(OsStr::new("archive.tar.gz")), "archive.tar");
+    }
+
+    #[test]
+    fn direct_children_with_extension_excludes_a_nested_entry() {
+        let entries = vec!["runbooks/a.toml".to_string(), "runbooks/nested/b.toml".to_string()];
+        let kept = direct_children_with_extension(&entries, Path::new("runbooks"), "toml");
+        assert_eq!(kept, vec!["runbooks/a.toml"]);
+    }
+
+    #[test]
+    fn direct_children_with_extension_excludes_a_mismatched_extension() {
+        let entries = vec!["runbooks/a.toml".to_string(), "runbooks/b.md".to_string()];
+        let kept = direct_children_with_extension(&entries, Path::new("runbooks"), "toml");
+        assert_eq!(kept, vec!["runbooks/a.toml"]);
+    }
+
+    #[test]
+    fn direct_children_with_extension_preserves_input_order() {
+        let entries = vec!["runbooks/alpha.toml".to_string(), "runbooks/zeta.toml".to_string()];
+        let kept = direct_children_with_extension(&entries, Path::new("runbooks"), "toml");
+        assert_eq!(kept, vec!["runbooks/alpha.toml", "runbooks/zeta.toml"]);
     }
 
     // ======================================================================
@@ -1512,6 +1712,204 @@ mod tests {
                 anchor.source_path(),
                 "Runbook is a control case (never had the L1#1 mismatch): derivation_path must mirror source_path"
             );
+        }
+    }
+
+    // ======================================================================
+    // Hermeticity — extract_committed vs extract (mirrors census.rs's/
+    // just.rs's own INV-style suite).
+    // ======================================================================
+
+    #[test]
+    fn committed_reads_head_not_worktree_after_a_tracked_edit_toml() {
+        let (repo_fixture, _handle) = seeded_repo("hermetic-committed-tracked-edit-toml");
+        repo_fixture.write_file("runbooks/sample.toml", SAMPLE_TOML);
+        repo_fixture.commit("seed sample toml");
+        let handle = RepoAt::discover(repo_fixture.path()).expect("re-discover at new head");
+        let extractor = RunbookExtractor::new(repo_fixture.path().join("runbooks"), repo_fixture.path().join("docs/runbooks"));
+        let committed_before = extractor.extract_committed(&handle).expect("extract committed before edit");
+        assert_eq!(committed_before.anchors().len(), 1);
+        let edited = SAMPLE_TOML.replace("fixture step", "fixture step, edited on disk only");
+        repo_fixture.write_file("runbooks/sample.toml", &edited);
+        let committed_after = extractor.extract_committed(&handle).expect("extract committed after edit");
+        assert_eq!(
+            committed_before.anchors()[0].content_digest(),
+            committed_after.anchors()[0].content_digest(),
+            "extract_committed must reflect the pinned HEAD blob, never a subsequent uncommitted working-tree edit"
+        );
+        let live = extractor.extract(&handle).expect("extract live after edit");
+        assert_ne!(
+            live.anchors()[0].content_digest(),
+            committed_after.anchors()[0].content_digest(),
+            "extract (live) must observe the uncommitted edit, diverging from the committed digest"
+        );
+    }
+
+    #[test]
+    fn committed_reads_head_not_worktree_after_a_tracked_edit_doc() {
+        let (repo_fixture, _handle) = seeded_repo("hermetic-committed-tracked-edit-doc");
+        repo_fixture.write_file("docs/runbooks/sample-doc.md", SAMPLE_DOC);
+        repo_fixture.commit("seed sample doc");
+        let handle = RepoAt::discover(repo_fixture.path()).expect("re-discover at new head");
+        let extractor = RunbookExtractor::new(repo_fixture.path().join("runbooks"), repo_fixture.path().join("docs/runbooks"));
+        let committed_before = extractor.extract_committed(&handle).expect("extract committed before edit");
+        assert_eq!(committed_before.anchors().len(), 1);
+        repo_fixture.write_file("docs/runbooks/sample-doc.md", "# Edited Only On Disk\n\nnever committed\n");
+        let committed_after = extractor.extract_committed(&handle).expect("extract committed after edit");
+        assert_eq!(committed_before.anchors()[0].content_digest(), committed_after.anchors()[0].content_digest());
+        let live = extractor.extract(&handle).expect("extract live after edit");
+        assert_ne!(live.anchors()[0].content_digest(), committed_after.anchors()[0].content_digest());
+    }
+
+    #[test]
+    fn committed_ignores_an_untracked_toml_injection() {
+        let (repo_fixture, _handle) = seeded_repo("hermetic-untracked-toml-injection");
+        repo_fixture.write_file("runbooks/sample.toml", SAMPLE_TOML);
+        repo_fixture.commit("seed sample toml");
+        let handle = RepoAt::discover(repo_fixture.path()).expect("re-discover at new head");
+        let extractor = RunbookExtractor::new(repo_fixture.path().join("runbooks"), repo_fixture.path().join("docs/runbooks"));
+        let committed_before = extractor.extract_committed(&handle).expect("extract committed before injection");
+        repo_fixture.write_file("runbooks/injected.toml", &SAMPLE_TOML.replace("sample-runbook", "injected-runbook"));
+        let committed_after = extractor.extract_committed(&handle).expect("extract committed after injection");
+        assert_eq!(committed_before.anchors().len(), committed_after.anchors().len(), "an untracked new file must never appear via extract_committed");
+        let live = extractor.extract(&handle).expect("extract live after injection");
+        assert_eq!(live.anchors().len(), committed_after.anchors().len() + 1, "extract (live) must see the untracked injection");
+    }
+
+    #[test]
+    fn committed_ignores_an_untracked_doc_injection() {
+        let (repo_fixture, _handle) = seeded_repo("hermetic-untracked-doc-injection");
+        repo_fixture.write_file("docs/runbooks/sample-doc.md", SAMPLE_DOC);
+        repo_fixture.commit("seed sample doc");
+        let handle = RepoAt::discover(repo_fixture.path()).expect("re-discover at new head");
+        let extractor = RunbookExtractor::new(repo_fixture.path().join("runbooks"), repo_fixture.path().join("docs/runbooks"));
+        let committed_before = extractor.extract_committed(&handle).expect("extract committed before injection");
+        repo_fixture.write_file("docs/runbooks/injected.md", "# Injected\n\nnever committed\n");
+        let committed_after = extractor.extract_committed(&handle).expect("extract committed after injection");
+        assert_eq!(committed_before.anchors().len(), committed_after.anchors().len());
+        let live = extractor.extract(&handle).expect("extract live after injection");
+        assert_eq!(live.anchors().len(), committed_after.anchors().len() + 1);
+    }
+
+    #[test]
+    fn committed_still_sees_a_worktree_deleted_toml_file() {
+        let (repo_fixture, _handle) = seeded_repo("hermetic-worktree-deleted-toml");
+        repo_fixture.write_file("runbooks/sample.toml", SAMPLE_TOML);
+        repo_fixture.commit("seed sample toml");
+        let handle = RepoAt::discover(repo_fixture.path()).expect("re-discover at new head");
+        let extractor = RunbookExtractor::new(repo_fixture.path().join("runbooks"), repo_fixture.path().join("docs/runbooks"));
+        std::fs::remove_file(repo_fixture.path().join("runbooks/sample.toml")).expect("remove the tracked file from the working tree");
+        let committed = extractor.extract_committed(&handle).expect("extract committed after worktree deletion");
+        assert_eq!(committed.anchors().len(), 1, "extract_committed must still see a file committed at HEAD even after it is deleted from the working tree");
+        let live = extractor.extract(&handle).expect("extract live after worktree deletion");
+        assert!(live.anchors().is_empty(), "extract (live) must never see a file that no longer exists in the working tree");
+    }
+
+    #[test]
+    fn committed_still_sees_a_worktree_deleted_doc_file() {
+        let (repo_fixture, _handle) = seeded_repo("hermetic-worktree-deleted-doc");
+        repo_fixture.write_file("docs/runbooks/sample-doc.md", SAMPLE_DOC);
+        repo_fixture.commit("seed sample doc");
+        let handle = RepoAt::discover(repo_fixture.path()).expect("re-discover at new head");
+        let extractor = RunbookExtractor::new(repo_fixture.path().join("runbooks"), repo_fixture.path().join("docs/runbooks"));
+        std::fs::remove_file(repo_fixture.path().join("docs/runbooks/sample-doc.md")).expect("remove the tracked file from the working tree");
+        let committed = extractor.extract_committed(&handle).expect("extract committed after worktree deletion");
+        assert_eq!(committed.anchors().len(), 1);
+        let live = extractor.extract(&handle).expect("extract live after worktree deletion");
+        assert!(live.anchors().is_empty());
+    }
+
+    #[test]
+    fn committed_never_touches_the_worktree_path_toml_poison() {
+        // INV (poison variant, parity with census/just): even when a committed
+        // toml's worktree path is replaced by a SYMLINK that WorkTreeSource/fdio
+        // hard-refuses, extract_committed must still succeed with the committed
+        // anchor -- proof the committed path reads HEAD blobs and never opens the
+        // worktree path at all, while the live path refuses the poison.
+        let (repo_fixture, _handle) = seeded_repo("hermetic-never-touches-worktree-toml");
+        repo_fixture.write_file("runbooks/sample.toml", SAMPLE_TOML);
+        repo_fixture.commit("seed sample toml");
+        let handle = RepoAt::discover(repo_fixture.path()).expect("re-discover at new head");
+        let extractor = RunbookExtractor::new(repo_fixture.path().join("runbooks"), repo_fixture.path().join("docs/runbooks"));
+
+        let tracked = repo_fixture.path().join("runbooks/sample.toml");
+        std::fs::remove_file(&tracked).expect("remove the tracked worktree copy");
+        let outside = ScratchRepo::new("hermetic-never-touches-worktree-toml-decoy");
+        outside.write_file("runbooks/decoy.toml", &SAMPLE_TOML.replace("sample-runbook", "decoy-must-never-appear"));
+        std::os::unix::fs::symlink(outside.path().join("runbooks/decoy.toml"), &tracked)
+            .expect("poison the worktree path with a symlink WorkTreeSource would refuse");
+
+        let committed = extractor
+            .extract_committed(&handle)
+            .expect("extract_committed must succeed though the worktree path is now a refused symlink -- it never opens it");
+        assert_eq!(committed.anchors().len(), 1, "must be the committed toml anchor");
+        assert!(
+            committed.anchors()[0].locator().normalized_name.contains("sample-runbook"),
+            "must be the committed node, never the symlinked decoy's"
+        );
+
+        let live_err = extractor
+            .extract(&handle)
+            .expect_err("extract (live) must refuse the poisoned symlink, not read the decoy");
+        assert!(matches!(live_err, UltramapError::UnsafeTarget { .. }), "expected UnsafeTarget, got {live_err:?}");
+    }
+
+    #[test]
+    fn committed_toml_content_digest_equals_an_independent_direct_blob_recompute() {
+        let (repo_fixture, _handle) = seeded_repo("hermetic-independent-recompute-toml");
+        repo_fixture.write_file("runbooks/sample.toml", SAMPLE_TOML);
+        repo_fixture.commit("seed sample toml");
+        let handle = RepoAt::discover(repo_fixture.path()).expect("re-discover at new head");
+        let extractor = RunbookExtractor::new(repo_fixture.path().join("runbooks"), repo_fixture.path().join("docs/runbooks"));
+        let committed = extractor.extract_committed(&handle).expect("extract committed");
+        let blob = handle.read_blob_at_head("runbooks/sample.toml").expect("read blob").expect("blob present at head");
+        let expected = content_digest_of_region(&blob, None);
+        assert_eq!(*committed.anchors()[0].content_digest(), expected);
+    }
+
+    #[test]
+    fn committed_doc_content_digest_equals_an_independent_direct_blob_recompute() {
+        let (repo_fixture, _handle) = seeded_repo("hermetic-independent-recompute-doc");
+        repo_fixture.write_file("docs/runbooks/sample-doc.md", SAMPLE_DOC);
+        repo_fixture.commit("seed sample doc");
+        let handle = RepoAt::discover(repo_fixture.path()).expect("re-discover at new head");
+        let extractor = RunbookExtractor::new(repo_fixture.path().join("runbooks"), repo_fixture.path().join("docs/runbooks"));
+        let committed = extractor.extract_committed(&handle).expect("extract committed");
+        let blob = handle.read_blob_at_head("docs/runbooks/sample-doc.md").expect("read blob").expect("blob present at head");
+        let expected = content_digest_of_region(&blob, None);
+        assert_eq!(*committed.anchors()[0].content_digest(), expected);
+    }
+
+    #[test]
+    fn both_paths_agree_on_extraction_content_for_a_freshly_committed_clean_tree() {
+        let (repo_fixture, _handle) = seeded_repo("clean-tree-parity");
+        repo_fixture.write_file("runbooks/sample.toml", SAMPLE_TOML);
+        repo_fixture.write_file("docs/runbooks/sample-doc.md", SAMPLE_DOC);
+        repo_fixture.commit("seed runbook + doc");
+        let handle = RepoAt::discover(repo_fixture.path()).expect("re-discover at new head");
+        let extractor = RunbookExtractor::new(repo_fixture.path().join("runbooks"), repo_fixture.path().join("docs/runbooks"));
+        let live = extractor.extract(&handle).expect("extract live");
+        let committed = extractor.extract_committed(&handle).expect("extract committed");
+        assert_eq!(live, committed, "on a clean, fully-committed tree both extraction paths must agree byte-for-byte after canonicalize()");
+    }
+
+    #[test]
+    fn extract_and_extract_committed_both_refuse_a_toml_dir_outside_the_repo_root() {
+        let (_repo_fixture, handle) = seeded_repo("outside-root-refusal");
+        let outside = ScratchRepo::new("outside-root-refusal-outside");
+        let toml_dir = outside.path().join("runbooks");
+        let doc_dir = outside.path().join("docs/runbooks");
+        let extractor = RunbookExtractor::new(toml_dir.clone(), doc_dir);
+        let live_err = extractor.extract(&handle).expect_err("extract must refuse an out-of-repo toml_dir");
+        let committed_err = extractor.extract_committed(&handle).expect_err("extract_committed must refuse an out-of-repo toml_dir");
+        for err in [live_err, committed_err] {
+            match err {
+                UltramapError::Io { path, reason } => {
+                    assert_eq!(path, toml_dir.display().to_string());
+                    assert!(reason.contains("pinned repository root"), "unexpected reason: {reason}");
+                }
+                other => panic!("expected Io, got {other:?}"),
+            }
         }
     }
 }
