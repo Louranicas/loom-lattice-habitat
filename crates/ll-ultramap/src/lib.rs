@@ -49,6 +49,13 @@ pub mod fdio;
 /// self-exclusion hook. Landed by fiber F5 (`DESIGN_ULTRAMAP_P0.md`
 /// §14).
 pub mod graph;
+/// B0 — the orphan-attestation core ("severed ears"): every
+/// `Confidence::Exact` anchor with no incoming Exact attesting edge, split
+/// into the `U-11`/`r41` committed/in-flight boundary via the
+/// `SnapshotSource` seam. The frame's fourth mandated body component
+/// (`ULTRAMAP_P1BC_PLAN_S1009378B.md` §3 B0). Landed by the P1-B wave B0
+/// fiber; `audit.rs` (the frozen grader) stays byte-unchanged.
+pub mod negspace;
 /// `RepoAt`: the read-only git handle and the typed diff data it returns.
 /// Landed by fiber F2R (`DESIGN_ULTRAMAP_P0.md` §6) — the only module in
 /// this crate that shells `git`, and only its read-only plumbing.
