@@ -12,8 +12,8 @@ The revisions have distinct roles and must not be conflated:
 | Role | Repository | Revision |
 |---|---|---|
 | Scanned `crates/` source | `Louranicas/loom-lattice-habitat` | `17570d5c3c1f6f867cdd3e81e3a17143565067cc` |
-| Extractor and redaction policy | `Louranicas/habitat-graph` | `c559024ef636c09876e8913ec7319b00194a2884` |
-| Reproduction harness + generated artifacts | `Louranicas/loom-lattice-habitat` | `f4741a16d9e006f051af081aeffc4b90445649cb` |
+| Extractor and redaction policy | `Louranicas/habitat-graph` | `24ea7dabc5253af02d5d736f1a4867bcdcddf2ef` |
+| Reproduction harness + generated artifacts | `Louranicas/loom-lattice-habitat` | `86f358df96182b758eb404f91ebaaa0eaa6e6357` |
 | Machine receipt | this directory | `reproduction-receipt.json` |
 
 The reproduction revision is later than the source revision, but its `crates/` tree is byte-identical
@@ -26,9 +26,9 @@ Start from clean clones or clean worktrees at the pinned revisions:
 
 ```bash
 git -C /path/to/loom-lattice-habitat checkout \
-  f4741a16d9e006f051af081aeffc4b90445649cb
+  86f358df96182b758eb404f91ebaaa0eaa6e6357
 git -C /path/to/habitat-graph checkout \
-  c559024ef636c09876e8913ec7319b00194a2884
+  24ea7dabc5253af02d5d736f1a4867bcdcddf2ef
 
 cd /path/to/loom-lattice-habitat
 ./scripts/reproduce-habitat-graph.sh \
@@ -49,7 +49,9 @@ tracked branch is a separate reviewed operation.
   defined reproducibly as `jq -cS '.manifest' .habitat-graph-state.json | sha256sum`.
 - Obsidian projection: **10,636 node notes + `_MOC.md` + ownership manifest** (10,638 files);
   sorted tree-manifest SHA-256
-  `8e8cb768f598ac67223c6e86c4ad77a51eef7185cf16b533f9c78b033549e08b`.
+  `e00c16e625c9872c917e01db6e34c0b6a0534539d12f3506cd129a4784888af1`.
+  The extractor's signed owner-only writer lock is verified separately and excluded from this
+  public-artifact tree.
 - Full and incremental `graph.json`, `GRAPH_REPORT.md`, and `graph.html` are byte-identical.
 - `run_scan_cli` is owned by `crates/ll-gate/src/bin/scan.rs` and has `calls` edges to both
   `scan_paths` and `render_text`.
@@ -57,7 +59,7 @@ tracked branch is a separate reviewed operation.
 | Artifact | SHA-256 |
 |---|---|
 | `graph.json` | `8c8afefb87e2f57062d3e6469bad24deb30bfd1fb5be036468dc55236caf1c77` |
-| `GRAPH_REPORT.md` | `10066a901d03f62b60c614aa9d86dcae51f6c826f04167707681c7bd57cd768f` |
+| `GRAPH_REPORT.md` | `b659c60f9728812008a692afd860ffd2b3d66af0f650bcbb2fa3e8cf930b4cb1` |
 | `graph.html` | `20099cc6e0378973dfa15574861836e0f3c0b7f91705869f5ad3bc1bab9d88d6` |
 | `graph.svg` | `ae15c8f4b33f0b93f87bc63bd5b770f4a206af7c1fc9371aae5fbca9add3c1e5` |
 
