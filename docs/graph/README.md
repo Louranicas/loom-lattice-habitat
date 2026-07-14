@@ -13,7 +13,7 @@ The revisions have distinct roles and must not be conflated:
 |---|---|---|
 | Scanned `crates/` source | `Louranicas/loom-lattice-habitat` | `17570d5c3c1f6f867cdd3e81e3a17143565067cc` |
 | Extractor and redaction policy | `Louranicas/habitat-graph` | `4479bbd0a26812953d33101ba24587e464bbf104` |
-| Reproduction harness + generated artifacts | `Louranicas/loom-lattice-habitat` | `595c2dc438ac7428bc201ce8c2a2f842526cd804` |
+| Reproduction harness + generated artifacts | `Louranicas/loom-lattice-habitat` | `b2c1cb2f85e9a83adfc1f9ad264b2f26757930cd` |
 | Machine receipt | this directory | `reproduction-receipt.json` |
 
 The reproduction revision is later than the source revision, but its `crates/` tree is byte-identical
@@ -24,13 +24,30 @@ configuration such as `.cargo/config.toml`) are all rejected before the pinned b
 Untracked classification honors only in-tree `.gitignore` rules — never the verifier's global
 excludes or `.git/info/exclude` — and untracked build- or ignore-control files
 (`.cargo/config*`, `rust-toolchain*`, `.gitignore`) are rejected even when an ignore rule
-covers them.
+covers them. The pinned build itself compiles a staged copy containing only the tracked bytes of
+extractor commit `4479bbd…`, so extractor worktree state cannot reach the compiler even if a
+worktree guard were bypassed.
+
+The harness pin advances by a two-commit convention: the named reproduction revision is the commit
+that last changed the harness script, generated artifacts, or receipt bytes, and the immediately
+following documentation-only commit rewrites this table to name it. A pinned revision's own copy of
+this README therefore always names the previous harness commit; resolve the pin from the newest
+README on the branch, and expect the named commit to own script, artifact, or receipt bytes rather
+than this file.
 
 ## Canonical reproduction
 
-Requirements: Linux with Bash and GNU coreutils/findutils, plus Git, jq, ripgrep, and the
-repository-pinned Rust/Cargo toolchain. The harness removes build-mutating Rust flag/wrapper
-environment variables before compiling the extractor; unsupported platforms and missing tools fail closed.
+Requirements: Linux with Bash and GNU coreutils/findutils/tar, plus Git, jq, ripgrep, and the
+repository-pinned Rust/Cargo toolchain. The extractor is compiled from a staged copy of the pinned
+commit's tracked bytes inside the staging area, under a harness-owned `CARGO_HOME` (its `registry/`
+and `git/` caches are seeded from the ambient cargo home) and the harness-owned absolute target
+directory. Build-mutating Rust flag/wrapper environment variables are removed, and the harness fails
+closed before `cargo build` runs if `.cargo/config*` or `rust-toolchain*` files exist in any
+ancestor of the staged build root, if configuration files exist inside the harness cargo home, or if
+a rustup directory override governs the staged build root. Every ripgrep scan disables user
+configuration (`--no-config` with `RIPGREP_CONFIG_PATH` cleared), so verifier-level ripgrep
+configuration cannot exclude files from the leak guards. Unsupported platforms and missing tools
+fail closed.
 
 Start from clean clones or clean worktrees at the pinned revisions:
 
@@ -49,7 +66,9 @@ cd /path/to/loom-lattice-habitat
 
 The script does not overwrite this directory. It writes fresh outputs under
 `<staging>/full/docs`, an exact generated vault under `<staging>/full/vault`, an independent update
-under `<staging>/update`, and a machine-readable `<staging>/receipt.json`. `--verify-against`
+under `<staging>/update`, a staged pinned build context under `<staging>/extractor-src`,
+`<staging>/cargo-home`, and `<staging>/cargo-target`, and a machine-readable
+`<staging>/receipt.json`. `--verify-against`
 compares the fresh receipt against the committed receipt as canonicalized JSON and fails closed on
 any drift; the comparison is read-only and rejects missing, non-regular-file, symlink, or invalid
 JSON receipt inputs. Omit `--verify-against` when intentionally regenerating the artifacts.
