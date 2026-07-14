@@ -116,6 +116,25 @@ assert_label_absent_in_filenames() {
     fi
 }
 
+assert_no_untracked() {
+    local repo=$1 tree_desc=$2 untracked
+    shift 2
+    if ! untracked=$(git -C "$repo" ls-files --others --exclude-standard -- "$@"); then
+        fail "cannot enumerate untracked files in $tree_desc"
+    fi
+    if test -n "$untracked"; then
+        fail "$tree_desc contains untracked files"
+    fi
+}
+
+vault_tree_manifest() {
+    (
+        cd "$1" || exit 1
+        set -o pipefail
+        /usr/bin/find . -type f ! -path "./$2" -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum
+    )
+}
+
 validate_receipt_input() {
     if test -L "$1"; then
         fail "verification receipt must not be a symlink: $1"
@@ -142,7 +161,7 @@ assert_receipts_match() {
 }
 
 run_self_test() {
-    local failures=0 fixture_dir line_count
+    local failures=0 fixture_dir line_count st_repo manifest_order expected_order
 
     st_expect_fail() {
         local description=$1
@@ -174,13 +193,30 @@ run_self_test() {
     if ! fixture_dir=$(mktemp -d /tmp/loom-lattice-graph-selftest-XXXXXX); then
         fail "cannot create self-test fixture directory"
     fi
-    if ! mkdir -p "$fixture_dir/content-leak" "$fixture_dir/name-leak" "$fixture_dir/clean"; then
+    if ! mkdir -p "$fixture_dir/content-leak" "$fixture_dir/name-leak" "$fixture_dir/clean" \
+        "$fixture_dir/report-leak" "$fixture_dir/collate" \
+        "$fixture_dir/repo-clean" "$fixture_dir/repo-dirty/.cargo"; then
         fail "cannot create self-test fixture tree"
     fi
     printf 'alpha [REDACTED:api_key] beta [REDACTED:api_key]\n' > "$fixture_dir/clean/marked.txt"
     printf 'clean body\n' > "$fixture_dir/clean/note.md"
     printf 'leaky_raw_label body\n' > "$fixture_dir/content-leak/.hidden-note"
     printf 'clean body\n' > "$fixture_dir/name-leak/leaky_raw_label.md"
+    printf 'leaky_raw_label rendered into a report\n' > "$fixture_dir/report-leak/GRAPH_REPORT.md"
+    printf 'upper\n' > "$fixture_dir/collate/UPPER.md"
+    printf 'underscore\n' > "$fixture_dir/collate/_underscore.md"
+    printf 'lower\n' > "$fixture_dir/collate/lower.md"
+    printf 'lock\n' > "$fixture_dir/collate/.collate-lock"
+    for st_repo in repo-clean repo-dirty; do
+        if ! git -C "$fixture_dir/$st_repo" init -q \
+            || ! printf 'tracked\n' > "$fixture_dir/$st_repo/tracked.txt" \
+            || ! git -C "$fixture_dir/$st_repo" add tracked.txt \
+            || ! git -C "$fixture_dir/$st_repo" -c user.name=selftest -c user.email=selftest@invalid \
+                -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm fixture; then
+            fail "cannot create self-test repository fixtures"
+        fi
+    done
+    printf '[build]\nrustflags = ["--cfg", "tampered"]\n' > "$fixture_dir/repo-dirty/.cargo/config.toml"
     printf '{"b":2,"a":1}\n' > "$fixture_dir/receipt-committed.json"
     printf '{\n  "a": 1,\n  "b": 2\n}\n' > "$fixture_dir/receipt-fresh.json"
     printf '{"a":1,"b":3}\n' > "$fixture_dir/receipt-drifted.json"
@@ -227,12 +263,37 @@ run_self_test() {
     st_expect_fail "content scan of a missing path must fail" \
         assert_label_absent_in_content leaky_raw_label "$fixture_dir/absent-dir"
 
+    st_expect_fail "raw label in a report artifact must fail" \
+        assert_label_absent_in_content leaky_raw_label \
+        "$fixture_dir/clean/note.md" "$fixture_dir/report-leak/GRAPH_REPORT.md"
+
     st_expect_fail "raw label in a filename must fail" \
         assert_label_absent_in_filenames leaky_raw_label "$fixture_dir/name-leak"
     st_expect_pass "clean tree filename scan must pass" \
         assert_label_absent_in_filenames leaky_raw_label "$fixture_dir/clean"
     st_expect_fail "filename scan of a missing path must fail" \
         assert_label_absent_in_filenames leaky_raw_label "$fixture_dir/absent-dir"
+
+    expected_order=$(printf '%s\n' "./UPPER.md" "./_underscore.md" "./lower.md")
+    if ! manifest_order=$(vault_tree_manifest "$fixture_dir/collate" ".collate-lock" \
+        | awk '{print $2}') || test "$manifest_order" != "$expected_order"; then
+        printf 'self-test FAIL (locale leak): vault manifest must sort by byte value\n' >&2
+        failures=$((failures + 1))
+    fi
+    if test "$(vault_tree_manifest "$fixture_dir/collate" ".collate-lock")" \
+        != "$(LC_ALL=C vault_tree_manifest "$fixture_dir/collate" ".collate-lock")"; then
+        printf 'self-test FAIL (locale leak): vault manifest must not depend on caller locale\n' >&2
+        failures=$((failures + 1))
+    fi
+    st_expect_fail "vault manifest of a missing path must fail" \
+        vault_tree_manifest "$fixture_dir/absent-dir" ".collate-lock"
+
+    st_expect_fail "untracked hidden configuration must fail" \
+        assert_no_untracked "$fixture_dir/repo-dirty" "fixture worktree"
+    st_expect_pass "fully tracked repository must pass" \
+        assert_no_untracked "$fixture_dir/repo-clean" "fixture worktree"
+    st_expect_fail "untracked enumeration outside a repository must fail" \
+        assert_no_untracked "$fixture_dir/clean" "fixture worktree"
 
     st_expect_fail "missing receipt must be rejected" \
         validate_receipt_input "$fixture_dir/receipt-absent.json"
@@ -333,12 +394,7 @@ fi
 if ! git -C "$repo_root" diff --quiet "$SOURCE_SHA" -- crates; then
     fail "current crates/ tree differs from source commit $SOURCE_SHA"
 fi
-if ! untracked_crates=$(git -C "$repo_root" ls-files --others --exclude-standard -- crates); then
-    fail "cannot enumerate untracked files under crates/"
-fi
-if test -n "$untracked_crates"; then
-    fail "crates/ tree contains untracked files absent from source commit $SOURCE_SHA"
-fi
+assert_no_untracked "$repo_root" "crates/ tree pinned to source commit $SOURCE_SHA" crates
 
 extractor_head=$(git -C "$extractor_repo" rev-parse HEAD 2>/dev/null)
 if test "$extractor_head" != "$EXTRACTOR_SHA"; then
@@ -347,6 +403,7 @@ fi
 if ! git -C "$extractor_repo" diff --quiet || ! git -C "$extractor_repo" diff --cached --quiet; then
     fail "extractor worktree must be clean"
 fi
+assert_no_untracked "$extractor_repo" "extractor worktree"
 
 if test -z "$staging"; then
     staging=$(mktemp -d /tmp/loom-lattice-graph-reproduction-XXXXXX)
@@ -430,7 +487,7 @@ raw_labels=(
 for raw_label in "${raw_labels[@]}"; do
     assert_label_absent_in_content "$raw_label" \
         "$full_dir/docs/graph.json" "$full_dir/docs/graph.html" "$full_dir/docs/graph.svg" \
-        "$full_dir/vault"
+        "$full_dir/docs/GRAPH_REPORT.md" "$full_dir/vault"
     assert_label_absent_in_filenames "$raw_label" "$full_dir/vault"
 done
 
@@ -459,11 +516,7 @@ fi
 
 # The lock serializes writers but is not a generated public artifact. Hash only the manifest-owned
 # vault projection so a fresh extractor process and a checked-in artifact have the same tree.
-if ! (
-    cd "$full_dir/vault" || exit 1
-    set -o pipefail
-    /usr/bin/find . -type f ! -path "./$EXPECTED_VAULT_LOCK" -print0 | sort -z | xargs -0 -r sha256sum
-) > "$full_dir/vault.sha256"; then
+if ! vault_tree_manifest "$full_dir/vault" "$EXPECTED_VAULT_LOCK" > "$full_dir/vault.sha256"; then
     fail "vault tree hash generation failed"
 fi
 vault_files=$(wc -l < "$full_dir/vault.sha256")

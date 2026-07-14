@@ -18,7 +18,9 @@ The revisions have distinct roles and must not be conflated:
 
 The reproduction revision is later than the source revision, but its `crates/` tree is byte-identical
 to source `17570d5…`. The harness verifies that fact with `git diff --quiet 17570d5… -- crates`
-and rejects untracked files under `crates/` before extracting.
+and rejects untracked files under `crates/` before extracting. The extractor worktree must match
+`4479bbd…` exactly: tracked modifications, staged changes, and untracked files (including hidden
+configuration such as `.cargo/config.toml`) are all rejected before the pinned build runs.
 
 ## Canonical reproduction
 
@@ -54,8 +56,8 @@ a separate reviewed operation.
 - Manifest fingerprint: `0265de1441d6b9923ab9edc92458890870301b724708ea39af31486f222b0aa1`,
   defined reproducibly as `jq -cS '.manifest' .habitat-graph-state.json | sha256sum`.
 - Obsidian projection: **10,636 node notes + `_MOC.md` + ownership manifest** (10,638 files);
-  sorted tree-manifest SHA-256
-  `e00c16e625c9872c917e01db6e34c0b6a0534539d12f3506cd129a4784888af1`.
+  byte-sorted (`LC_ALL=C`) tree-manifest SHA-256
+  `fa4c7d9663b1b0bbee088578be7eb161b4bcb129949afb3f4dc9fed2abbaf7a0`.
   The extractor's signed owner-only writer lock is verified separately and excluded from this
   public-artifact tree.
 - Full and incremental `graph.json`, `GRAPH_REPORT.md`, and `graph.html` are byte-identical.
@@ -83,7 +85,8 @@ The harness requires:
 - exactly six marker labels in `graph.json`;
 - exactly six marker labels in `graph.svg`;
 - exactly six ID-stable, filesystem-portable redacted node filenames in the generated vault;
-- zero occurrences of the six raw labels in JSON, HTML, SVG, vault filenames, or vault content;
+- zero occurrences of the six raw labels in JSON, HTML, SVG, the Markdown report, vault
+  filenames, or vault content;
 - an idempotent canonical marker transform, including multi-tag markers.
 
 `.habitat-graph-state.json` is an internal incremental cache rather than a public artifact. The
