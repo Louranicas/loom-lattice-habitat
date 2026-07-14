@@ -173,6 +173,15 @@ assert_receipts_match() {
     fi
 }
 
+run_clean_build_env() {
+    env -u RUSTFLAGS \
+        -u CARGO_ENCODED_RUSTFLAGS \
+        -u CARGO_BUILD_RUSTFLAGS \
+        -u RUSTC_WRAPPER \
+        -u RUSTC_WORKSPACE_WRAPPER \
+        "$@"
+}
+
 run_self_test() {
     local failures=0 fixture_dir line_count st_repo manifest_order expected_order
 
@@ -344,6 +353,15 @@ run_self_test() {
     st_expect_fail "untracked enumeration outside a repository must fail" \
         assert_no_untracked "$fixture_dir/clean" "fixture worktree"
 
+    RUSTFLAGS=injected \
+        CARGO_ENCODED_RUSTFLAGS=injected \
+        CARGO_BUILD_RUSTFLAGS=injected \
+        RUSTC_WRAPPER=injected \
+        RUSTC_WORKSPACE_WRAPPER=injected \
+        st_expect_pass "build-mutating Rust environment must be removed" \
+        run_clean_build_env sh -c \
+        "test -z \"\${RUSTFLAGS+x}\${CARGO_ENCODED_RUSTFLAGS+x}\${CARGO_BUILD_RUSTFLAGS+x}\${RUSTC_WRAPPER+x}\${RUSTC_WORKSPACE_WRAPPER+x}\""
+
     st_expect_fail "missing receipt must be rejected" \
         validate_receipt_input "$fixture_dir/receipt-absent.json"
     st_expect_fail "directory receipt must be rejected" \
@@ -411,7 +429,7 @@ while test "$#" -gt 0; do
     esac
 done
 
-for required_tool in awk cargo cat cmp find git jq ln ls mkdir mktemp rg rm sha256sum sort stat wc xargs; do
+for required_tool in awk cargo cat cmp env find git jq ln ls mkdir mktemp rg rm sh sha256sum sort stat wc xargs; do
     if ! command -v "$required_tool" >/dev/null 2>&1; then
         fail "required tool is missing from PATH: $required_tool"
     fi
@@ -477,7 +495,8 @@ if ! mkdir -p "$full_dir" "$update_dir"; then
 fi
 
 printf 'building extractor %s\n' "$EXTRACTOR_SHA"
-if ! (cd "$extractor_repo" && CARGO_TARGET_DIR="$target_dir" cargo build --locked --release -p habitat-graph-cli); then
+if ! (cd "$extractor_repo" && CARGO_TARGET_DIR="$target_dir" run_clean_build_env \
+    cargo build --locked --release -p habitat-graph-cli); then
     fail "extractor release build failed"
 fi
 binary="$target_dir/release/habitat-graph"

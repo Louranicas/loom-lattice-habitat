@@ -28,6 +28,10 @@ covers them.
 
 ## Canonical reproduction
 
+Requirements: Linux with Bash and GNU coreutils/findutils, plus Git, jq, ripgrep, and the
+repository-pinned Rust/Cargo toolchain. The harness removes build-mutating Rust flag/wrapper
+environment variables before compiling the extractor; unsupported platforms and missing tools fail closed.
+
 Start from clean clones or clean worktrees at the pinned revisions:
 
 ```bash
