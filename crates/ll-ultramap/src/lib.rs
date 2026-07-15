@@ -49,6 +49,16 @@ pub mod fdio;
 /// self-exclusion hook. Landed by fiber F5 (`DESIGN_ULTRAMAP_P0.md`
 /// §14).
 pub mod graph;
+/// B1 — the `MapFrame` type for `habitat.map.frame.v1`: a `Serialize`-only,
+/// advisory-never-authoritative projection frame (graph + per-anchor
+/// freshness + attestation-SLA + negative-space), the F2 organ-gating
+/// distribution/coverage-ratio surface, and the `FrameMeta`
+/// `Deserialize`-able reader-contract seam. Split from the framework's
+/// single `emit.rs` on the no-god-module standard: this module owns the
+/// TYPE only, never the sink (`ULTRAMAP_P1BC_PLAN_S1009378B.md` §3 B1).
+/// Landed by the P1-B wave B1 fiber; `resolve.rs` and `audit.rs` (the
+/// frozen grader) stay byte-unchanged.
+pub mod frame;
 /// B0 — the orphan-attestation core ("severed ears"): every
 /// `Confidence::Exact` anchor with no incoming Exact attesting edge, split
 /// into the `U-11`/`r41` committed/in-flight boundary via the
