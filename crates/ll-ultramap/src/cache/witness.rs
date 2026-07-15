@@ -283,6 +283,57 @@ mod tests {
         CommitId::parse(s).unwrap_or_else(|e| panic!("valid test commit id {s}: {e:?}"))
     }
 
+    /// **Witness soundness invariant — serde injectivity (cross-family SHO
+    /// S1009378-B, probe A).** [`CoherenceWitness::verify`] reports `Coherent`
+    /// iff `serde_json::to_vec(cached) == serde_json::to_vec(fresh)`. That is
+    /// sound ONLY while every meaningful field of [`ResolveResult`] (and its
+    /// nested `Resolution`/`Anchor`/`Freshness`) is actually serialized: a
+    /// `#[serde(skip)]` / `skip_serializing_if` on a meaningful field would let
+    /// two genuinely-different results serialize to identical bytes and
+    /// FALSE-GREEN the witness (serialization is not injective under skips —
+    /// the exact hazard the cross-family reviewer raised). The result types
+    /// carry zero skip attributes today (verified at C3); this test pins the
+    /// invariant on the highest-risk axis — the worktree-sensitive `freshness`
+    /// verdict — plus the symbol and match count, and fails if a future edit
+    /// makes any of them invisible to serde.
+    #[test]
+    fn witness_byte_compare_stays_injective_over_meaningful_result_fields() {
+        let as_of = commit_id("aaaa1111");
+        let bytes = |r: &ResolveResult| serde_json::to_vec(r).expect("ResolveResult serializes");
+
+        let base = ResolveResult {
+            symbol: "sym".to_string(),
+            matches: vec![synthetic_resolution("sym", &as_of, Freshness::Dangling)],
+        };
+        let differs_in_freshness = ResolveResult {
+            symbol: "sym".to_string(),
+            matches: vec![synthetic_resolution("sym", &as_of, Freshness::InFlight)],
+        };
+        let differs_in_symbol = ResolveResult {
+            symbol: "other".to_string(),
+            matches: vec![synthetic_resolution("sym", &as_of, Freshness::Dangling)],
+        };
+        let differs_in_match_count = ResolveResult {
+            symbol: "sym".to_string(),
+            matches: vec![
+                synthetic_resolution("sym", &as_of, Freshness::Dangling),
+                synthetic_resolution("sym-2", &as_of, Freshness::Dangling),
+            ],
+        };
+
+        assert_ne!(bytes(&base), bytes(&differs_in_freshness), "the freshness verdict MUST be serialized (else a stale FreshAtHead could false-green the witness)");
+        assert_ne!(bytes(&base), bytes(&differs_in_symbol), "the symbol MUST be serialized");
+        assert_ne!(bytes(&base), bytes(&differs_in_match_count), "the match count MUST be serialized");
+
+        // Determinism: an identical result serializes to identical bytes — the
+        // property the byte-compare relies on in the other direction.
+        let base_again = ResolveResult {
+            symbol: "sym".to_string(),
+            matches: vec![synthetic_resolution("sym", &as_of, Freshness::Dangling)],
+        };
+        assert_eq!(bytes(&base), bytes(&base_again), "serialization of a fixed-shape result is deterministic");
+    }
+
     fn seed_repo(label: &str) -> (ScratchRepo, CommitId) {
         let repo = ScratchRepo::new(label);
         repo.init();
