@@ -494,15 +494,19 @@ mod tests {
 
     #[test]
     fn classify_dangling_is_cacheable_on_committed_purity() {
-        // Dangling ("derivation source absent AND never committed at HEAD") is
-        // a pure function of (HEAD, path): resolve::stamp_missing_derivation_source
-        // answers it via RepoAt::read_blob_at_head (committed object store) or
-        // DiffCache::diff_from (commit-to-commit) — never a working-tree read
-        // (the RB-2 2026-07-13 remediation). It is therefore invariant under
-        // worktree mutation at a fixed HEAD, so it is coherent under the
-        // HEAD-hex cache key. An untracked source that is PRESENT in the
-        // worktree stamps FreshInWorkTree (NotCacheable), not Dangling
-        // (resolve.rs untracked_source_stamps_fresh_in_work_tree).
+        // Dangling is Cacheable, but its committed-purity is MODE-CONDITIONAL
+        // (corrected after the C2 security review, cross-family SHO S1009378-B).
+        // In COMMITTED mode (HeadSource) the whole freshness derivation reads
+        // only HEAD, so Dangling is a pure function of (HEAD, path), coherent
+        // under the HEAD-hex key. In the WORKING-TREE resolve path
+        // (WorkTreeSource) reaching Dangling is worktree-sensitive: whether
+        // resolve::stamp_freshness even delegates to stamp_missing_derivation_source
+        // is gated by a LIVE worktree read (resolve.rs:725) — an untracked
+        // source PRESENT in the worktree stamps FreshInWorkTree instead, and
+        // deleting a source flips FreshAtHead -> Dangling/InFlight at an unmoved
+        // HEAD. Hence the cache is COMMITTED-MODE-ONLY (see store.rs's
+        // coherence-contract doc). classify() is correctly by-variant; the
+        // committed-mode discipline is the wave-C3 decorator's responsibility.
         assert_eq!(classify(&Freshness::Dangling), Eligibility::Cacheable);
     }
 

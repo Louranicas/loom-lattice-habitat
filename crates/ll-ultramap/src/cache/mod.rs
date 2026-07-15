@@ -31,3 +31,8 @@ pub mod eligibility;
 /// The [`budget::StalenessBudget`] policy + [`budget::decide`] serve/refresh
 /// oracle over [`generation::GenerationDistance`] (wave C1).
 pub mod budget;
+/// [`store::MapCacheStore`] — the internally synchronized cache STORE over
+/// [`crate::resolve::ResolveResult`], keyed on `(`[`store::QueryKey`]`,
+/// `[`crate::repo::CommitId`]`)` and admitted through [`eligibility::classify`]
+/// (wave C2).
+pub mod store;
