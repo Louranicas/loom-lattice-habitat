@@ -34,6 +34,18 @@ pub mod edge;
 /// The one crate error every fallible `ll-ultramap` operation returns.
 /// Landed by fiber F2R (`DESIGN_ULTRAMAP_P0.md` §3).
 pub mod error;
+/// B2 — the sink for `habitat.map.frame.v1`: [`emit::FrameSink`] plus the
+/// real, fd-relative, record-count-bounded [`emit::FileFrameSink`] that
+/// appends admitted [`frame::MapFrame`]s to a capped JSONL ledger (the
+/// post-P3 ranker's training corpus). Does not wire `resolve -> emit`
+/// (that is B3) — the durable sink only
+/// (`ULTRAMAP_P1BC_PLAN_S1009378B.md` §3 B2). Split from the framework's
+/// single `emit.rs` on the no-god-module standard, mirroring `frame.rs`'s
+/// own split doc: this module owns the SINK only, never the type
+/// (`frame.rs`, B1) or the orphan-attestation core (`negspace.rs`, B0).
+/// Landed by the P1-B wave B2 fiber; `fdio.rs`/`frame.rs`/`negspace.rs`/
+/// `audit.rs` (the frozen grader) stay byte-unchanged.
+pub mod emit;
 /// The Versioned/Live extractor contracts, the shared `Extraction`
 /// output, and the five per-surface extractors (`code`/`just`/`runbook`/
 /// `receipt`/`census`). Landed by fibers F8-F13 (`DESIGN_ULTRAMAP_P0.md`
