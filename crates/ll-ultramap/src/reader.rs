@@ -299,7 +299,16 @@ fn fold_lines(bytes: &[u8]) -> ReplayReport {
             let delta = previous_i64 - current_i64;
             report.orphans_closed_since_previous = delta;
             if delta > 0 {
-                report.total_orphans_closed += delta;
+                // Untrusted input: `series.jsonl` may be tampered, so a
+                // hostile log can present many large positive deltas (each
+                // up to `i64::MAX`, the `orphan_count` clamp above) that fit
+                // under the byte cap. A raw `+=` would overflow this i64
+                // accumulator and PANIC under debug overflow-checks (a DoS on
+                // this advisory reader) or wrap silently on release. Saturate
+                // instead: the total is an advisory monotonic ceiling, and a
+                // log claiming to close more than `i64::MAX` orphans is capped,
+                // never crashed (cross-family SHO S1009378-B, probe 2).
+                report.total_orphans_closed = report.total_orphans_closed.saturating_add(delta);
             }
         }
         previous_orphan_count = Some(meta.orphan_count);
@@ -477,6 +486,39 @@ mod tests {
         // Transitions: 10->3 (+7 closed), 3->3 (0), 3->8 (-5 opened). The
         // "since previous" field reflects only the LAST transition (-5).
         assert_eq!(report.orphans_closed_since_previous, -5);
+    }
+
+    /// **Overflow hardening — verbatim exploit vector (cross-family SHO
+    /// S1009378-B, probe 2).** `orphan_count` is attacker-controllable
+    /// (`series.jsonl` is untrusted and may be tampered). A log alternating
+    /// `usize::MAX, 0, usize::MAX, 0` presents two `+i64::MAX` closed-deltas
+    /// (each clamped through the `i64::try_from(..).unwrap_or(i64::MAX)` guard
+    /// in [`fold_lines`]); the naive `+=` accumulation overflowed the i64
+    /// total and PANICKED under the debug overflow-checks `cargo test` runs
+    /// with — a `DoS` on this advisory reader. The fold must complete and
+    /// saturate at `i64::MAX`, never panic. (64-bit only: on a 32-bit target
+    /// `usize::MAX` fits in i64, the clamp never engages, and no overflow is
+    /// reachable — so the exploit does not exist there.)
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn fold_lines_saturates_a_tampered_orphan_count_overflow_never_panics() {
+        let text = [
+            meta_line("gen1", usize::MAX, "Recall"),
+            meta_line("gen2", 0, "Recall"),
+            meta_line("gen3", usize::MAX, "Recall"),
+            meta_line("gen4", 0, "Recall"),
+        ]
+        .join("\n");
+        // Transitions: MAX->0 (+i64::MAX closed), 0->MAX (opened, not
+        // accumulated), MAX->0 (+i64::MAX closed). The second closed-delta
+        // would overflow a raw `i64 +=`; the fold must saturate instead.
+        let report = fold_lines(text.as_bytes());
+        assert_eq!(report.frame_count, 4);
+        assert_eq!(
+            report.total_orphans_closed,
+            i64::MAX,
+            "the closed-orphan accumulator must saturate, not overflow, on a tampered log"
+        );
     }
 
     #[test]
