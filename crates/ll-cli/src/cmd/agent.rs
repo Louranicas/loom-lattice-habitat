@@ -1226,7 +1226,14 @@ mod tests {
     }
 
     #[test]
-    fn schema_json_ultramap_has_exactly_the_two_real_verbs() {
+    fn schema_json_ultramap_has_exactly_the_six_real_verbs() {
+        // P1-B/B3 (`ULTRAMAP_P1BC_PLAN_S1009378B.md`) added `frame`/
+        // `replay`/`negative-space`/`attest` alongside the original
+        // `resolve`/`audit` pair -- this list is derived straight from
+        // `ll_cli::cmd::ultramap::UltramapAction`'s own clap `Subcommand`
+        // derive (`noun_command::<UltramapAction>`), so it stays honest by
+        // construction; update it again only when that enum's own variant
+        // set genuinely changes.
         let schema = schema_json();
         let ultramap = find_noun(&schema, "ultramap");
         let verbs: Vec<&str> = ultramap["verbs"]
@@ -1235,7 +1242,7 @@ mod tests {
             .iter()
             .filter_map(|v| v["verb"].as_str())
             .collect();
-        assert_eq!(verbs, vec!["resolve", "audit"]);
+        assert_eq!(verbs, vec!["resolve", "frame", "replay", "negative-space", "attest", "audit"]);
     }
 
     #[test]

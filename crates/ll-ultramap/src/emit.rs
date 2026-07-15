@@ -248,6 +248,7 @@
 //! (`hash_prev`/`hash_self`), not by the timestamp field, so this sentinel
 //! never claims a real wall-clock provenance it does not have.
 
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::File;
@@ -260,9 +261,14 @@ use rustix::fs::{flock, fstat, openat, renameat, unlinkat, AtFlags, FileType, Fl
 use rustix::io::Errno;
 use serde::Serialize;
 
-use crate::anchor::blake3_len_framed;
+use crate::anchor::{blake3_len_framed, Anchor, AnchorId};
+use crate::error::UltramapError;
 use crate::fdio::{self, FdIoError};
-use crate::frame::{FrameMeta, MapFrame};
+use crate::frame::{FrameEdge, FrameMeta, FrameScope, MapFrame};
+use crate::graph::FederatedGraph;
+use crate::negspace::compute_negative_space;
+use crate::repo::RepoAt;
+use crate::resolve::{resolve_symbol, Freshness, ResolveResult};
 
 /// The canonical GENERAL-lane leaf file name this sink is conventionally
 /// pointed at (`state/ultramap/series.jsonl`). [`FileFrameSink::create`]
@@ -1339,27 +1345,194 @@ impl FrameSink for FileFrameSink {
 }
 
 // ============================================================================
+// B3 — R2-1 wiring (`resolve -> emit`) + the FullMap builder.
+//
+// `ULTRAMAP_P1BC_PLAN_S1009378B.md` §3 B3. This section composes the pure
+// `resolve::resolve_symbol` (byte-unchanged — `resolve.rs` is never edited)
+// with `frame::MapFrame::new` (B1) and a `FrameSink` (B2, above) to close
+// the "one live query = one frame record" wiring (R2-1, grill r19/FG-1) and
+// to build the whole-graph FullMap projection. Neither function here
+// forks `resolve_symbol`'s own freshness law: `resolve_and_emit` calls it
+// directly, and `build_full_map_frame` reuses it — once per distinct
+// anchor name — rather than re-deriving `Freshness` any other way.
+// ============================================================================
+
+/// Every [`FrameEdge`] incident to `id`: the union of
+/// [`FederatedGraph::edges_from`], [`FederatedGraph::edges_to`], and
+/// [`FederatedGraph::attesting_edges`] (attesting edges are already a
+/// subset of `edges_to` — the union naturally subsumes it, listed
+/// separately here only to name the three source accessors the plan
+/// enumerates). Projected via [`FrameEdge::from_edge`], first-seen
+/// deduplicated (an edge that is simultaneously an attesting edge and an
+/// ordinary `edges_to` entry — the common case — must appear exactly once).
+fn edges_incident_to(graph: &FederatedGraph, id: AnchorId, seen: &mut HashSet<FrameEdge>, out: &mut Vec<FrameEdge>) {
+    let candidates = graph
+        .edges_from(&id)
+        .into_iter()
+        .chain(graph.edges_to(&id))
+        .chain(graph.attesting_edges(&id));
+    for edge in candidates {
+        let projected = FrameEdge::from_edge(edge);
+        if seen.insert(projected.clone()) {
+            out.push(projected);
+        }
+    }
+}
+
+/// The Recall-scope edge set for a [`resolve_symbol`] match set: every
+/// [`FrameEdge`] incident to any resolved anchor, in resolved-id order
+/// (already [`crate::anchor::AnchorId`]-sorted — [`ResolveResult::matches`]'s
+/// own documented order), first-seen deduplicated so an edge touching two
+/// distinct matches is carried exactly once.
+fn incident_frame_edges(graph: &FederatedGraph, resolved_ids: &[AnchorId]) -> Vec<FrameEdge> {
+    let mut seen: HashSet<FrameEdge> = HashSet::new();
+    let mut out = Vec::new();
+    for id in resolved_ids {
+        edges_incident_to(graph, *id, &mut seen, &mut out);
+    }
+    out
+}
+
+/// Every [`FrameEdge`] this graph stores with at least one present endpoint:
+/// iterates [`FederatedGraph::anchors`] in [`crate::anchor::AnchorId`] order
+/// (the graph's own canonical, `BTreeMap`-backed order) and unions each
+/// anchor's [`FederatedGraph::edges_from`]/[`FederatedGraph::edges_to`],
+/// first-seen deduplicated — an edge is visited twice (once from each of its
+/// two endpoints) and stored once. **Honest scope limit:** a stored edge
+/// whose BOTH endpoints are absent from `graph.anchors()` is unreachable
+/// through any per-anchor accessor this crate exposes, and `graph.rs` grants
+/// no all-edges accessor this lease may add — such an edge (already a
+/// pre-existing audit finding, never producible by any P0 extractor) is out
+/// of this function's scope, disclosed here rather than silently assumed
+/// impossible.
+fn all_frame_edges(graph: &FederatedGraph) -> Vec<FrameEdge> {
+    let mut seen: HashSet<FrameEdge> = HashSet::new();
+    let mut out = Vec::new();
+    for anchor in graph.anchors() {
+        edges_incident_to(graph, anchor.id(), &mut seen, &mut out);
+    }
+    out
+}
+
+/// Builds the Recall-scoped [`MapFrame`] for one [`resolve_symbol`] match
+/// set: `anchors` = every [`crate::resolve::Resolution::anchor`]/
+/// [`crate::resolve::Resolution::freshness`] pair, `edges` =
+/// [`incident_frame_edges`] over the resolved ids, `negative_space` =
+/// [`compute_negative_space`] over the whole graph (the frame's fourth
+/// mandated body component — never narrowed to just the resolved anchors),
+/// `generation` = `graph.as_of().clone()`.
+///
+/// # Errors
+///
+/// Returns whatever [`compute_negative_space`] or [`MapFrame::new`] returns
+/// on a genuine failure (see each of their own docs) — this function itself
+/// performs no fallible I/O.
+fn build_recall_frame(graph: &FederatedGraph, repo: &RepoAt, result: &ResolveResult) -> Result<MapFrame, UltramapError> {
+    let anchors: Vec<(Anchor, Freshness)> = result.matches.iter().map(|m| (m.anchor.clone(), m.freshness.clone())).collect();
+    let resolved_ids: Vec<AnchorId> = result.matches.iter().map(|m| m.anchor.id()).collect();
+    let edges = incident_frame_edges(graph, &resolved_ids);
+    let negative_space = compute_negative_space(graph, repo)?;
+    MapFrame::new(graph.as_of().clone(), FrameScope::Recall, anchors, edges, negative_space)
+}
+
+/// **R2-1** (grill r19/FG-1): "one live query = one frame record." Calls the
+/// PURE [`resolve_symbol`] first — a genuine resolve error propagates
+/// exactly as a direct `resolve_symbol` call would (parity with the
+/// pre-B3 `resolve` verb) — then makes a BEST-EFFORT attempt to build a
+/// Recall [`MapFrame`] ([`build_recall_frame`]) and `offer` it to `sink`.
+/// The emit attempt can never change the value this function returns: a
+/// frame-build failure (e.g. [`compute_negative_space`] hitting a genuine
+/// read error) is silently swallowed, and [`FrameSink::offer`] itself never
+/// returns a `Result` at all (see this module's own top-of-file doc,
+/// "Fail-open") — so `resolve_and_emit(..).unwrap() ==
+/// resolve_symbol(..).unwrap()` byte-for-byte whenever both succeed. Exactly
+/// one `offer` call happens per successful call to this function (never
+/// zero on a non-empty match set, never more than one) — the R2-1
+/// contract this function exists to satisfy.
+///
+/// # Errors
+///
+/// Returns whatever [`resolve_symbol`] returns for `(graph, repo, symbol)`
+/// — see its own documentation. Never returns an error for a frame-build or
+/// emit failure (both are swallowed, per this function's own doc above).
+pub fn resolve_and_emit(
+    graph: &FederatedGraph,
+    repo: &RepoAt,
+    symbol: &str,
+    sink: &mut dyn FrameSink,
+) -> Result<ResolveResult, UltramapError> {
+    let result = resolve_symbol(graph, repo, symbol)?;
+    if let Ok(frame) = build_recall_frame(graph, repo, &result) {
+        let _outcome = sink.offer(&frame);
+    }
+    Ok(result)
+}
+
+/// Builds the whole-graph `FullMap` [`MapFrame`]: every anchor this graph
+/// carries, stamped via the SAME law [`resolve_symbol`] uses (never a
+/// forked freshness derivation) — every distinct
+/// [`crate::anchor::Locator::normalized_name`] present among
+/// [`FederatedGraph::anchors`] is resolved once via [`resolve_symbol`], and
+/// every [`crate::resolve::Resolution`] it returns is folded into a
+/// [`crate::anchor::AnchorId`]-keyed map (first-seen wins, so an anchor
+/// reachable through more than one distinct name — never the common case,
+/// but not structurally excluded — is stamped exactly once, not appended
+/// twice). Because [`FederatedGraph::anchors`] already enumerates every
+/// anchor's own name into the distinct-name set this function iterates,
+/// every anchor is guaranteed to be resolved by at least its own name's
+/// query. `edges` = [`all_frame_edges`] (every stored edge with a present
+/// endpoint); `negative_space` = [`compute_negative_space`]; `generation` =
+/// `graph.as_of().clone()`.
+///
+/// # Errors
+///
+/// Returns whatever [`resolve_symbol`], [`compute_negative_space`], or
+/// [`MapFrame::new`] returns on a genuine failure (see each of their own
+/// docs) — a resolve failure for any one distinct name aborts the whole
+/// build (never a partially-stamped `FullMap` frame silently missing the
+/// anchors whose name failed to resolve).
+pub fn build_full_map_frame(graph: &FederatedGraph, repo: &RepoAt) -> Result<MapFrame, UltramapError> {
+    let names: BTreeSet<&str> = graph.anchors().map(|anchor| anchor.locator().normalized_name.as_str()).collect();
+    let mut stamped: BTreeMap<AnchorId, (Anchor, Freshness)> = BTreeMap::new();
+    for name in names {
+        let result = resolve_symbol(graph, repo, name)?;
+        for resolution in result.matches {
+            stamped.entry(resolution.anchor.id()).or_insert((resolution.anchor, resolution.freshness));
+        }
+    }
+    let anchors: Vec<(Anchor, Freshness)> = stamped.into_values().collect();
+    let edges = all_frame_edges(graph);
+    let negative_space = compute_negative_space(graph, repo)?;
+    MapFrame::new(graph.as_of().clone(), FrameScope::FullMap, anchors, edges, negative_space)
+}
+
+// ============================================================================
 // Tests.
 // ============================================================================
 
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        admit, frame_evidence, sample_key, validate_series_path, Admit, FileFrameSink, FrameSink, SinkConfig, SinkError, SinkHealth,
-        SinkOutcome, ACTION_ROTATE, DEFAULT_MAX_NEGSPACE_RECORDS, DEFAULT_MAX_RECEIPTS, DEFAULT_MAX_RECORDS,
-        DEFAULT_RECEIPT_CHECKPOINT_INTERVAL, DEFAULT_RECORDS_PER_NEGSPACE_SEGMENT, DEFAULT_RECORDS_PER_SEGMENT, DEFAULT_SAMPLE_CUTOFF,
-        NEGSPACE_FILE_NAME, SERIES_FILE_NAME,
+        admit, all_frame_edges, build_full_map_frame, frame_evidence, incident_frame_edges, resolve_and_emit, sample_key,
+        validate_series_path, Admit, FileFrameSink, FrameSink, SinkConfig, SinkError, SinkHealth, SinkOutcome, ACTION_ROTATE,
+        DEFAULT_MAX_NEGSPACE_RECORDS, DEFAULT_MAX_RECEIPTS, DEFAULT_MAX_RECORDS, DEFAULT_RECEIPT_CHECKPOINT_INTERVAL,
+        DEFAULT_RECORDS_PER_NEGSPACE_SEGMENT, DEFAULT_RECORDS_PER_SEGMENT, DEFAULT_SAMPLE_CUTOFF, NEGSPACE_FILE_NAME, SERIES_FILE_NAME,
     };
     use crate::anchor::{Anchor, AnchorKind, Confidence, Locator, Surface, VersionedSurface};
-    use crate::edge::Provenance;
+    use crate::edge::{Edge, Provenance, Relation};
+    use crate::error::UltramapError;
+    use crate::extract::Extraction;
     use crate::fdio::FdIoError;
     use crate::frame::{FrameMeta, FrameScope, MapFrame};
-    use crate::negspace::{NegativeSpaceReport, OrphanBoundary, SeveredEar};
-    use crate::repo::{CommitId, DerivationToken};
+    use crate::graph::FederatedGraph;
+    use crate::negspace::{compute_negative_space, NegativeSpaceReport, OrphanBoundary, SeveredEar};
+    use crate::repo::{CommitId, DerivationToken, RepoAt};
+    use crate::resolve::{resolve_symbol, Freshness, ResolveResult};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -1430,7 +1603,7 @@ mod tests {
     /// under commit `generation_hex` and scope `scope`.
     fn frame_fixture(generation_hex: &str, orphan_count: usize, scope: FrameScope) -> MapFrame {
         let as_of = commit(generation_hex);
-        MapFrame::new(as_of.clone(), scope, Vec::new(), negative_space_with(orphan_count, &as_of)).expect("frame builds")
+        MapFrame::new(as_of.clone(), scope, Vec::new(), Vec::new(), negative_space_with(orphan_count, &as_of)).expect("frame builds")
     }
 
     fn negative_space_frame(generation_hex: &str) -> MapFrame {
@@ -2730,5 +2903,509 @@ mod tests {
         let err = FileFrameSink::create_default_at(&dir).expect_err("must refuse the symlinked leaf");
         assert!(matches!(err, SinkError::OpenActive(_)));
         cleanup(&dir);
+    }
+
+    // ======================================================================
+    // B3 — resolve_and_emit / build_full_map_frame.
+    //
+    // A real (throwaway, temp-dir-rooted) git repository backs every test
+    // below: `resolve_and_emit`/`build_full_map_frame` both call the real
+    // `resolve_symbol`, which opens a genuine `ReadCapability` and cannot
+    // be exercised meaningfully over a fabricated repo handle. Every
+    // fixture anchor below points its `derivation_path` at a file that was
+    // never committed and never written to the working tree either, with
+    // `as_of` pinned to the fixture repo's own real `HEAD` -- a real,
+    // deterministic `stamp_freshness` walk (`head_moved == false`, no
+    // current bytes, never committed) always yields `Freshness::Dangling`
+    // for these fixtures, never a fabricated freshness value.
+    // ======================================================================
+
+    static B3_SCRATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct ScratchRepo {
+        root: PathBuf,
+    }
+
+    impl ScratchRepo {
+        fn new(label: &str) -> Self {
+            let n = B3_SCRATCH_COUNTER.fetch_add(1, Ordering::SeqCst);
+            let root = std::env::temp_dir().join(format!("ll-ultramap-emit-b3-test-{label}-{n}-{}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("create scratch dir {}: {e}", root.display()));
+            ScratchRepo { root }
+        }
+
+        fn path(&self) -> &Path {
+            &self.root
+        }
+
+        fn run_git(&self, args: &[&str]) -> Output {
+            Command::new("git")
+                .args(["-c", "user.name=ll-ultramap-emit-b3-test", "-c", "user.email=emit-b3-test@example.invalid", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main"])
+                .args(args)
+                .current_dir(&self.root)
+                .output()
+                .unwrap_or_else(|e| panic!("spawn git {args:?} in {}: {e}", self.root.display()))
+        }
+
+        fn init(&self) {
+            let out = self.run_git(&["init", "--quiet"]);
+            assert!(out.status.success(), "git init failed: {}", String::from_utf8_lossy(&out.stderr));
+        }
+
+        fn write_file(&self, rel: &str, contents: &str) {
+            let path = self.root.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap_or_else(|e| panic!("mkdir {}: {e}", parent.display()));
+            }
+            std::fs::write(&path, contents).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+        }
+
+        fn commit(&self, message: &str) -> String {
+            let add = self.run_git(&["add", "-A"]);
+            assert!(add.status.success(), "git add failed: {}", String::from_utf8_lossy(&add.stderr));
+            let commit = self.run_git(&["commit", "--quiet", "--allow-empty", "-m", message]);
+            assert!(commit.status.success(), "git commit failed: {}", String::from_utf8_lossy(&commit.stderr));
+            self.head()
+        }
+
+        fn head(&self) -> String {
+            let rev = self.run_git(&["rev-parse", "HEAD"]);
+            assert!(rev.status.success(), "git rev-parse HEAD failed: {}", String::from_utf8_lossy(&rev.stderr));
+            String::from_utf8(rev.stdout).expect("git output is utf8").trim().to_string()
+        }
+    }
+
+    impl Drop for ScratchRepo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn commit_id(s: &str) -> CommitId {
+        CommitId::parse(s).unwrap_or_else(|e| panic!("valid test commit id {s}: {e:?}"))
+    }
+
+    fn seed_repo(label: &str) -> (ScratchRepo, CommitId) {
+        let repo = ScratchRepo::new(label);
+        repo.init();
+        repo.write_file("README.md", "seed\n");
+        let sha = repo.commit("seed");
+        (repo, commit_id(&sha))
+    }
+
+    /// A real `Fn`-kind code anchor named `name`, `as_of` the given commit,
+    /// whose `derivation_path` names a file this fixture repo never wrote
+    /// or committed (see this section's own doc comment) -- always resolves
+    /// to `Freshness::Dangling`.
+    fn ghost_anchor(name: &str, as_of: &CommitId) -> Anchor {
+        let loc = Locator {
+            surface: Surface::Versioned(VersionedSurface::Code),
+            module_path: "crates/ll-ultramap/src/b3.rs".to_string(),
+            normalized_name: name.to_string(),
+            kind: AnchorKind::Fn,
+        };
+        let ghost_path = format!("crates/ll-ultramap/src/{name}-ghost.rs");
+        Anchor::new(
+            loc,
+            Confidence::Exact,
+            ghost_path.clone(),
+            None,
+            [9u8; 32],
+            as_of.clone(),
+            Provenance::CodeStructural,
+            ghost_path,
+            None,
+            &DerivationToken::for_test(),
+        )
+    }
+
+    /// Like [`ghost_anchor`], but with a `derivation_path` that escapes the
+    /// repository root via a `..` component -- `resolve_symbol` must
+    /// propagate a genuine [`UltramapError::Io`] for this fixture, never a
+    /// silent `Dangling`.
+    fn escaping_anchor(name: &str, as_of: &CommitId) -> Anchor {
+        let loc = Locator {
+            surface: Surface::Versioned(VersionedSurface::Code),
+            module_path: "crates/ll-ultramap/src/b3.rs".to_string(),
+            normalized_name: name.to_string(),
+            kind: AnchorKind::Fn,
+        };
+        Anchor::new(
+            loc,
+            Confidence::Exact,
+            "../escape.rs".to_string(),
+            None,
+            [9u8; 32],
+            as_of.clone(),
+            Provenance::CodeStructural,
+            "../escape.rs".to_string(),
+            None,
+            &DerivationToken::for_test(),
+        )
+    }
+
+    fn build_test_graph(anchors: Vec<Anchor>, edges: Vec<Edge>, as_of: &CommitId) -> FederatedGraph {
+        let extraction = Extraction::new(anchors, edges, Vec::new(), as_of.clone());
+        FederatedGraph::build(vec![extraction], as_of.clone()).expect("graph builds")
+    }
+
+    #[derive(Default)]
+    struct CountingSink {
+        frames: Vec<MapFrame>,
+    }
+
+    impl FrameSink for CountingSink {
+        fn offer(&mut self, frame: &MapFrame) -> SinkOutcome {
+            self.frames.push(frame.clone());
+            SinkOutcome::Written
+        }
+    }
+
+    struct FailingSink;
+
+    impl FrameSink for FailingSink {
+        fn offer(&mut self, _frame: &MapFrame) -> SinkOutcome {
+            SinkOutcome::WriteFailed
+        }
+    }
+
+    // ---- resolve_and_emit: R2-1, one query = one frame -------------------
+
+    #[test]
+    fn resolve_and_emit_offers_exactly_one_frame_for_a_single_match_symbol() {
+        let (repo_fixture, as_of) = seed_repo("one-frame");
+        let repo = RepoAt::discover(repo_fixture.path()).expect("discover");
+        let a = ghost_anchor("a_symbol", &as_of);
+        let b = ghost_anchor("b_symbol", &as_of);
+        let edge = Edge::new(a.id(), b.id(), Relation::Documents, Provenance::CodeStructural).expect("legal edge");
+        let graph = build_test_graph(vec![a, b], vec![edge], &as_of);
+        let mut sink = CountingSink::default();
+        resolve_and_emit(&graph, &repo, "a_symbol", &mut sink).expect("resolves");
+        assert_eq!(sink.frames.len(), 1, "exactly one frame must be offered per successful call");
+    }
+
+    #[test]
+    fn resolve_and_emit_offered_frame_scope_is_recall() {
+        let (repo_fixture, as_of) = seed_repo("scope-recall");
+        let repo = RepoAt::discover(repo_fixture.path()).expect("discover");
+        let a = ghost_anchor("scoped", &as_of);
+        let graph = build_test_graph(vec![a], Vec::new(), &as_of);
+        let mut sink = CountingSink::default();
+        resolve_and_emit(&graph, &repo, "scoped", &mut sink).expect("resolves");
+        assert_eq!(sink.frames[0].scope, FrameScope::Recall);
+    }
+
+    #[test]
+    fn resolve_and_emit_offered_frame_carries_resolved_anchors_and_freshness() {
+        let (repo_fixture, as_of) = seed_repo("carries-anchors");
+        let repo = RepoAt::discover(repo_fixture.path()).expect("discover");
+        let a = ghost_anchor("carried", &as_of);
+        let a_id = a.id();
+        let graph = build_test_graph(vec![a], Vec::new(), &as_of);
+        let mut sink = CountingSink::default();
+        resolve_and_emit(&graph, &repo, "carried", &mut sink).expect("resolves");
+        let frame = &sink.frames[0];
+        assert_eq!(frame.body.anchors.len(), 1);
+        assert_eq!(frame.body.anchors[0].anchor.id(), a_id);
+        assert_eq!(frame.body.anchors[0].freshness, Freshness::Dangling);
+    }
+
+    #[test]
+    fn resolve_and_emit_offered_frame_carries_incident_edges() {
+        let (repo_fixture, as_of) = seed_repo("carries-edges");
+        let repo = RepoAt::discover(repo_fixture.path()).expect("discover");
+        let a = ghost_anchor("edge_from", &as_of);
+        let b = ghost_anchor("edge_to", &as_of);
+        let a_id = a.id();
+        let b_id = b.id();
+        let edge = Edge::new(a_id, b_id, Relation::Documents, Provenance::CodeStructural).expect("legal edge");
+        let graph = build_test_graph(vec![a, b], vec![edge], &as_of);
+        let mut sink = CountingSink::default();
+        resolve_and_emit(&graph, &repo, "edge_from", &mut sink).expect("resolves");
+        let frame = &sink.frames[0];
+        assert!(
+            frame.body.edges.iter().any(|e| e.from == a_id && e.to == b_id && e.relation == Relation::Documents),
+            "the incident edge must be projected into the offered frame, got {:?}",
+            frame.body.edges
+        );
+    }
+
+    #[test]
+    fn resolve_and_emit_offered_frame_carries_negative_space() {
+        let (repo_fixture, as_of) = seed_repo("carries-negspace");
+        let repo = RepoAt::discover(repo_fixture.path()).expect("discover");
+        let a = ghost_anchor("ns_anchor", &as_of);
+        let graph = build_test_graph(vec![a], Vec::new(), &as_of);
+        let expected = compute_negative_space(&graph, &repo).expect("computes");
+        let mut sink = CountingSink::default();
+        resolve_and_emit(&graph, &repo, "ns_anchor", &mut sink).expect("resolves");
+        assert_eq!(sink.frames[0].body.negative_space, expected);
+    }
+
+    #[test]
+    fn resolve_and_emit_offered_frame_generation_matches_graph_as_of() {
+        let (repo_fixture, as_of) = seed_repo("generation-matches");
+        let repo = RepoAt::discover(repo_fixture.path()).expect("discover");
+        let a = ghost_anchor("gen_anchor", &as_of);
+        let graph = build_test_graph(vec![a], Vec::new(), &as_of);
+        let mut sink = CountingSink::default();
+        resolve_and_emit(&graph, &repo, "gen_anchor", &mut sink).expect("resolves");
+        assert_eq!(&sink.frames[0].generation, graph.as_of());
+    }
+
+    #[test]
+    fn resolve_and_emit_empty_match_still_offers_one_recall_frame_with_zero_anchors() {
+        let (repo_fixture, as_of) = seed_repo("empty-match");
+        let repo = RepoAt::discover(repo_fixture.path()).expect("discover");
+        let a = ghost_anchor("present", &as_of);
+        let graph = build_test_graph(vec![a], Vec::new(), &as_of);
+        let mut sink = CountingSink::default();
+        let result = resolve_and_emit(&graph, &repo, "nonexistent-symbol-xyz", &mut sink).expect("an unmatched symbol is not an error");
+        assert!(result.matches.is_empty());
+        assert_eq!(sink.frames.len(), 1, "an empty match set must still emit exactly one frame");
+        assert!(sink.frames[0].body.anchors.is_empty());
+        assert_eq!(sink.frames[0].scope, FrameScope::Recall);
+    }
+
+    #[test]
+    fn resolve_and_emit_returns_a_result_byte_identical_to_resolve_symbol() {
+        let (repo_fixture, as_of) = seed_repo("byte-parity");
+        let repo = RepoAt::discover(repo_fixture.path()).expect("discover");
+        let a = ghost_anchor("parity_anchor", &as_of);
+        let graph = build_test_graph(vec![a], Vec::new(), &as_of);
+        let direct: ResolveResult = resolve_symbol(&graph, &repo, "parity_anchor").expect("resolves directly");
+        let mut sink = CountingSink::default();
+        let via_emit = resolve_and_emit(&graph, &repo, "parity_anchor", &mut sink).expect("resolves via emit");
+        assert_eq!(direct, via_emit, "resolve_and_emit must never change the returned ResolveResult");
+    }
+
+    #[test]
+    fn resolve_and_emit_result_is_unaffected_by_a_sink_that_reports_write_failed() {
+        let (repo_fixture, as_of) = seed_repo("failing-sink");
+        let repo = RepoAt::discover(repo_fixture.path()).expect("discover");
+        let a = ghost_anchor("resilient", &as_of);
+        let graph = build_test_graph(vec![a], Vec::new(), &as_of);
+        let direct = resolve_symbol(&graph, &repo, "resilient").expect("resolves directly");
+        let mut failing = FailingSink;
+        let via_failing_sink = resolve_and_emit(&graph, &repo, "resilient", &mut failing).expect("resolves despite a failing sink");
+        assert_eq!(direct, via_failing_sink, "a sink reporting WriteFailed must never change resolve_and_emit's own return value");
+    }
+
+    #[test]
+    fn resolve_and_emit_propagates_a_genuine_resolve_error_and_offers_nothing() {
+        let (repo_fixture, as_of) = seed_repo("resolve-error");
+        let repo = RepoAt::discover(repo_fixture.path()).expect("discover");
+        let bad = escaping_anchor("escaper", &as_of);
+        let graph = build_test_graph(vec![bad], Vec::new(), &as_of);
+        let mut sink = CountingSink::default();
+        let err = resolve_and_emit(&graph, &repo, "escaper", &mut sink).expect_err("a malformed derivation_path must propagate as an error");
+        assert!(matches!(err, UltramapError::Io { .. }), "expected UltramapError::Io, got {err:?}");
+        assert!(sink.frames.is_empty(), "no frame may be offered when resolve_symbol itself fails");
+    }
+
+    // ---- incident_frame_edges / all_frame_edges (private helpers) --------
+
+    #[test]
+    fn incident_frame_edges_is_empty_for_no_resolved_ids() {
+        let as_of = commit_id("abcd1234");
+        let a = ghost_anchor("solo", &as_of);
+        let graph = build_test_graph(vec![a], Vec::new(), &as_of);
+        assert!(incident_frame_edges(&graph, &[]).is_empty());
+    }
+
+    #[test]
+    fn incident_frame_edges_dedupes_an_edge_visible_from_both_endpoints() {
+        let as_of = commit_id("abcd1234");
+        let x = ghost_anchor("x_node", &as_of);
+        let y = ghost_anchor("y_node", &as_of);
+        let x_id = x.id();
+        let y_id = y.id();
+        let edge = Edge::new(x_id, y_id, Relation::Documents, Provenance::CodeStructural).expect("legal edge");
+        let graph = build_test_graph(vec![x, y], vec![edge], &as_of);
+        // The graph stores BOTH the forward edge and its materialized
+        // reverse (`graph.rs`'s own documented merge law). Querying both
+        // endpoints' incident edges must still yield exactly those two
+        // distinct stored edges once each -- never four (each endpoint
+        // would otherwise re-observe the same two stored edges via its own
+        // `edges_from`/`edges_to` union).
+        let edges = incident_frame_edges(&graph, &[x_id, y_id]);
+        assert_eq!(edges.len(), 2, "forward + materialized reverse, each exactly once, got {edges:?}");
+    }
+
+    #[test]
+    fn all_frame_edges_returns_the_forward_and_reverse_edge_once_each() {
+        let as_of = commit_id("abcd1234");
+        let x = ghost_anchor("all_x", &as_of);
+        let y = ghost_anchor("all_y", &as_of);
+        let x_id = x.id();
+        let y_id = y.id();
+        let edge = Edge::new(x_id, y_id, Relation::Implements, Provenance::CodeStructural).expect("legal edge");
+        let graph = build_test_graph(vec![x, y], vec![edge], &as_of);
+        let edges = all_frame_edges(&graph);
+        assert_eq!(edges.len(), 2);
+        assert!(edges.iter().any(|e| e.from == x_id && e.to == y_id && e.relation == Relation::Implements));
+        assert!(edges.iter().any(|e| e.from == y_id && e.to == x_id && e.relation == Relation::ImplementedBy));
+    }
+
+    #[test]
+    fn all_frame_edges_is_empty_for_an_edgeless_graph() {
+        let as_of = commit_id("abcd1234");
+        let a = ghost_anchor("lonely", &as_of);
+        let graph = build_test_graph(vec![a], Vec::new(), &as_of);
+        assert!(all_frame_edges(&graph).is_empty());
+    }
+
+    // ---- build_full_map_frame ---------------------------------------------
+
+    #[test]
+    fn build_full_map_frame_stamps_every_anchor() {
+        let (repo_fixture, as_of) = seed_repo("stamps-every");
+        let repo = RepoAt::discover(repo_fixture.path()).expect("discover");
+        let anchors: Vec<Anchor> = (0..5).map(|i| ghost_anchor(&format!("fm_{i}"), &as_of)).collect();
+        let graph = build_test_graph(anchors, Vec::new(), &as_of);
+        let frame = build_full_map_frame(&graph, &repo).expect("builds");
+        assert_eq!(frame.body.anchors.len(), 5);
+    }
+
+    #[test]
+    fn build_full_map_frame_freshness_matches_a_direct_resolve_symbol_call() {
+        let (repo_fixture, as_of) = seed_repo("freshness-parity");
+        let repo = RepoAt::discover(repo_fixture.path()).expect("discover");
+        let a = ghost_anchor("sample_fresh", &as_of);
+        let graph = build_test_graph(vec![a], Vec::new(), &as_of);
+        let frame = build_full_map_frame(&graph, &repo).expect("builds");
+        let direct = resolve_symbol(&graph, &repo, "sample_fresh").expect("resolves directly");
+        assert_eq!(direct.matches.len(), 1);
+        let expected = &direct.matches[0].freshness;
+        let carried = &frame.body.anchors[0].freshness;
+        assert_eq!(carried, expected);
+    }
+
+    #[test]
+    fn build_full_map_frame_scope_is_full_map() {
+        let (repo_fixture, as_of) = seed_repo("scope-full");
+        let repo = RepoAt::discover(repo_fixture.path()).expect("discover");
+        let a = ghost_anchor("fm_scope", &as_of);
+        let graph = build_test_graph(vec![a], Vec::new(), &as_of);
+        let frame = build_full_map_frame(&graph, &repo).expect("builds");
+        assert_eq!(frame.scope, FrameScope::FullMap);
+    }
+
+    #[test]
+    fn build_full_map_frame_carries_all_edges() {
+        let (repo_fixture, as_of) = seed_repo("carries-all-edges");
+        let repo = RepoAt::discover(repo_fixture.path()).expect("discover");
+        let a = ghost_anchor("fm_edge_a", &as_of);
+        let b = ghost_anchor("fm_edge_b", &as_of);
+        let edge = Edge::new(a.id(), b.id(), Relation::Governs, Provenance::RunbookFsm).expect("legal edge");
+        let graph = build_test_graph(vec![a, b], vec![edge], &as_of);
+        let frame = build_full_map_frame(&graph, &repo).expect("builds");
+        assert_eq!(frame.body.edges.len(), 2, "forward + materialized reverse");
+    }
+
+    #[test]
+    fn build_full_map_frame_negative_space_matches_compute_negative_space() {
+        let (repo_fixture, as_of) = seed_repo("fm-negspace");
+        let repo = RepoAt::discover(repo_fixture.path()).expect("discover");
+        let a = ghost_anchor("fm_ns", &as_of);
+        let graph = build_test_graph(vec![a], Vec::new(), &as_of);
+        let expected = compute_negative_space(&graph, &repo).expect("computes");
+        let frame = build_full_map_frame(&graph, &repo).expect("builds");
+        assert_eq!(frame.body.negative_space, expected);
+    }
+
+    #[test]
+    fn build_full_map_frame_generation_matches_graph_as_of() {
+        let (repo_fixture, as_of) = seed_repo("fm-generation");
+        let repo = RepoAt::discover(repo_fixture.path()).expect("discover");
+        let a = ghost_anchor("fm_gen", &as_of);
+        let graph = build_test_graph(vec![a], Vec::new(), &as_of);
+        let frame = build_full_map_frame(&graph, &repo).expect("builds");
+        assert_eq!(&frame.generation, graph.as_of());
+    }
+
+    #[test]
+    fn build_full_map_frame_digest_is_deterministic_across_repeat_builds() {
+        let (repo_fixture, as_of) = seed_repo("fm-deterministic");
+        let repo = RepoAt::discover(repo_fixture.path()).expect("discover");
+        let a = ghost_anchor("fm_det_a", &as_of);
+        let b = ghost_anchor("fm_det_b", &as_of);
+        let edge = Edge::new(a.id(), b.id(), Relation::Documents, Provenance::CodeStructural).expect("legal edge");
+        let graph = build_test_graph(vec![a, b], vec![edge], &as_of);
+        let first = build_full_map_frame(&graph, &repo).expect("builds");
+        let second = build_full_map_frame(&graph, &repo).expect("builds");
+        assert_eq!(first.digest, second.digest);
+    }
+
+    #[test]
+    fn build_full_map_frame_digest_is_order_invariant_across_a_shuffled_extraction() {
+        let (repo_fixture, as_of) = seed_repo("fm-order-invariant");
+        let repo = RepoAt::discover(repo_fixture.path()).expect("discover");
+        let a = ghost_anchor("fm_ord_a", &as_of);
+        let b = ghost_anchor("fm_ord_b", &as_of);
+        let c = ghost_anchor("fm_ord_c", &as_of);
+        let edge_ab = Edge::new(a.id(), b.id(), Relation::Documents, Provenance::CodeStructural).expect("legal edge");
+        let edge_bc = Edge::new(b.id(), c.id(), Relation::Implements, Provenance::CodeStructural).expect("legal edge");
+
+        let graph_forward = build_test_graph(vec![a.clone(), b.clone(), c.clone()], vec![edge_ab.clone(), edge_bc.clone()], &as_of);
+        let graph_shuffled = build_test_graph(vec![c, a, b], vec![edge_bc, edge_ab], &as_of);
+
+        let frame_forward = build_full_map_frame(&graph_forward, &repo).expect("builds");
+        let frame_shuffled = build_full_map_frame(&graph_shuffled, &repo).expect("builds");
+        assert_eq!(
+            frame_forward.digest, frame_shuffled.digest,
+            "the graph's own canonical (id-sorted) storage order must make the FullMap frame's digest independent of extraction order"
+        );
+    }
+
+    #[test]
+    fn build_full_map_frame_dedupes_an_anchor_reachable_via_a_shared_name() {
+        let (repo_fixture, as_of) = seed_repo("shared-name");
+        let repo = RepoAt::discover(repo_fixture.path()).expect("discover");
+        // Two distinct anchors that happen to share a normalized_name (a
+        // real, legitimate shape -- e.g. two `fn new` in different
+        // modules): `build_full_map_frame`'s distinct-name set collapses
+        // "shared" to one query, but that one query's `resolve_symbol`
+        // call returns BOTH matching anchors -- neither may be dropped.
+        let shared_loc_a = Locator {
+            surface: Surface::Versioned(VersionedSurface::Code),
+            module_path: "crates/ll-ultramap/src/b3a.rs".to_string(),
+            normalized_name: "shared".to_string(),
+            kind: AnchorKind::Fn,
+        };
+        let shared_loc_b = Locator {
+            surface: Surface::Versioned(VersionedSurface::Code),
+            module_path: "crates/ll-ultramap/src/b3b.rs".to_string(),
+            normalized_name: "shared".to_string(),
+            kind: AnchorKind::Fn,
+        };
+        let a = Anchor::new(
+            shared_loc_a,
+            Confidence::Exact,
+            "crates/ll-ultramap/src/b3a-ghost.rs".to_string(),
+            None,
+            [1u8; 32],
+            as_of.clone(),
+            Provenance::CodeStructural,
+            "crates/ll-ultramap/src/b3a-ghost.rs".to_string(),
+            None,
+            &DerivationToken::for_test(),
+        );
+        let b = Anchor::new(
+            shared_loc_b,
+            Confidence::Exact,
+            "crates/ll-ultramap/src/b3b-ghost.rs".to_string(),
+            None,
+            [2u8; 32],
+            as_of.clone(),
+            Provenance::CodeStructural,
+            "crates/ll-ultramap/src/b3b-ghost.rs".to_string(),
+            None,
+            &DerivationToken::for_test(),
+        );
+        assert_ne!(a.id(), b.id(), "the two anchors must be genuinely distinct despite sharing a name");
+        let graph = build_test_graph(vec![a, b], Vec::new(), &as_of);
+        let frame = build_full_map_frame(&graph, &repo).expect("builds");
+        assert_eq!(frame.body.anchors.len(), 2, "both anchors sharing one name must be stamped, neither dropped nor doubled");
     }
 }

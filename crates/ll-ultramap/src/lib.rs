@@ -61,6 +61,14 @@ pub mod fdio;
 /// self-exclusion hook. Landed by fiber F5 (`DESIGN_ULTRAMAP_P0.md`
 /// §14).
 pub mod graph;
+/// B3.5 — the fold/replay reader: this crate's first live in-substrate
+/// consumer of `emit.rs`'s `series.jsonl` corpus (the exit-(d) "consumed by
+/// ≥1 non-agent organ" closure), reading only the `Deserialize`-able
+/// [`frame::FrameMeta`] header — never an authoritative `MapFrame` — with a
+/// fail-closed per-record schema accept-gate and the F6 orphans-closed delta
+/// (`ULTRAMAP_P1BC_PLAN_S1009378B.md` §3 B3.5). Landed by the P1-B wave B3
+/// fiber; `frame.rs`/`fdio.rs` stay byte-unchanged.
+pub mod reader;
 /// B1 — the `MapFrame` type for `habitat.map.frame.v1`: a `Serialize`-only,
 /// advisory-never-authoritative projection frame (graph + per-anchor
 /// freshness + attestation-SLA + negative-space), the F2 organ-gating

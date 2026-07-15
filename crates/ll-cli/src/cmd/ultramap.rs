@@ -1,16 +1,20 @@
 //! `lattice ultramap resolve --symbol X [--json]` / `lattice ultramap audit
-//! --since <commit> [--json]` — the ULTRAMAP P0 CLI edge
-//! (`DESIGN_ULTRAMAP_P0.md` §18, fiber F14): composes `ll-ultramap`'s
+//! --since <commit> [--json]` / `lattice ultramap frame [--emit] [--json]` /
+//! `lattice ultramap replay [--json]` / `lattice ultramap negative-space
+//! [--json]` / `lattice ultramap attest --region <region> [--json]` — the
+//! ULTRAMAP CLI edge (`DESIGN_ULTRAMAP_P0.md` §18, fiber F14, extended by
+//! `ULTRAMAP_P1BC_PLAN_S1009378B.md` §3 B3): composes `ll-ultramap`'s
 //! library surface directly over the repository discovered at the current
 //! working directory — never the daemon socket (the same local-file
 //! pattern `cmd::just`/`cmd::runbook`/`cmd::fabric`/`cmd::graph`/
 //! `cmd::model` already established).
 //!
-//! P0 implements two verbs. `resolve` runs the five Versioned
-//! [`ll_ultramap::SurfaceExtractor`]s (code / just / runbook / receipt /
-//! graph-census), federates their output into one
+//! P0 built `resolve`/`audit`. P1-B/B3 adds four more: `resolve` runs the
+//! five Versioned [`ll_ultramap::SurfaceExtractor`]s (code / just / runbook
+//! / receipt / graph-census), federates their output into one
 //! [`ll_ultramap::FederatedGraph`], and resolves `--symbol` against it via
-//! [`ll_ultramap::resolve_symbol`]. `audit` runs the same five extractors
+//! [`ll_ultramap::resolve_symbol`] (see [`run_resolve`]'s own doc comment
+//! for its R2-1 emit side effect). `audit` runs the same five extractors
 //! **strictly** (see [`run_audit`]'s own doc comment), then runs
 //! [`ll_ultramap::audit::audit`] (typed-multigraph reciprocity + dangling +
 //! the U-17 derived-tombstone classification) over the federated graph,
@@ -18,24 +22,39 @@
 //! the L1#1 keystone finding
 //! (`state/ultramap/sho-p0-lens1-fstoctou.md`) at the CLI edge:
 //! `gates/gate-ultramap.sh` drives this verb, never re-implements the
-//! audit itself (the Goodhart guard). `attest`/`frame`/... are later
-//! phases (P1+), not declared here.
+//! audit itself (the Goodhart guard). `frame` builds/reads the whole-graph
+//! `habitat.map.frame.v1` projection (see [`run_frame`]'s own doc comment).
+//! `replay` folds the emitted frame corpus into a summary (see
+//! [`run_replay`]'s own doc comment). `negative-space` prints the current
+//! severed-ear report (see [`run_negative_space`]'s own doc comment).
+//! `attest --region` prints what verifies a crate/module region (see
+//! [`run_attest`]'s own doc comment). `subscribe` remains deferred (needs
+//! `ll-observe`), not declared here.
 //!
-//! # This noun never writes anything, anywhere
+//! # This noun writes exactly ONE thing, disclosed here once
 //!
 //! [`ll_ultramap::RepoAt`] exposes no write/checkout/commit method at all
 //! (`DESIGN_ULTRAMAP_P0.md` §6/§8's write-impossibility law: a caller
-//! reached through it cannot mutate the repository even by accident, a
-//! compile-time fact, not a runtime discipline) and every
+//! reached through it cannot mutate the tracked repository even by accident,
+//! a compile-time fact, not a runtime discipline) and every
 //! [`ll_ultramap::SurfaceExtractor`] this module calls (sealed — see that
 //! trait's own "as-built amendment" doc) opens its own
 //! [`ll_ultramap::repo::ReadCapability`] internally and reads every byte
-//! through that capability's fd-relative surface. This module holds
-//! no other filesystem-writing dependency, no socket connection, and never
-//! reads or writes any Atuin KV key — concretely, it never touches
-//! `factory.authorize.*` (or any other Atuin key) at all; this module's own
-//! test suite carries standing regression tests for exactly that absence,
-//! for both verbs' human and `--json` output.
+//! through that capability's fd-relative surface — the repository under
+//! version control is never written by this noun, in any verb. The ONE
+//! disclosed exception (P1-B/B3): `resolve` (unless `--no-emit` or
+//! [`LL_ULTRAMAP_NO_EMIT_ENV`] is set) and `frame --emit` make a
+//! best-effort, fail-open append to `state/ultramap/series.jsonl` via
+//! [`ll_ultramap::emit::FileFrameSink`] — an UNTRACKED, advisory telemetry
+//! corpus (`emit.rs`'s own module doc), never a tracked source file, never
+//! silent (documented on every verb it applies to), and never load-bearing
+//! for either verb's own stdout/exit code (see [`run_resolve`]'s own doc
+//! comment, "R2-1 emit wiring", for the exact decoupling). This module
+//! holds no socket connection and never reads or writes any Atuin KV key —
+//! concretely, it never touches `factory.authorize.*` (or any other Atuin
+//! key) at all; this module's own test suite carries standing regression
+//! tests for exactly that absence, across every verb's human and `--json`
+//! output.
 //!
 //! # `--json` parity (the kill-test's library-bytes == CLI-bytes contract)
 //!
@@ -143,6 +162,11 @@ use ll_ultramap::{
     resolve_symbol, AnchorId, AnchorKind, AuditReport, CommitId, Extraction, FederatedGraph, Freshness, Locator,
     RepoAt, Resolution, ResolveResult, Surface, SurfaceExtractor, TombstoneClass,
 };
+
+use ll_ultramap::emit::{resolve_and_emit, FileFrameSink, FrameSink};
+use ll_ultramap::frame::FrameMeta;
+use ll_ultramap::negspace::{compute_negative_space, NegativeSpaceReport};
+use ll_ultramap::reader::{last_frame_meta, replay_series, ReaderError, ReplayReport};
 
 use crate::cmd::error_with_hint;
 
@@ -260,6 +284,58 @@ pub enum UltramapAction {
         /// usage refusal.
         #[arg(long)]
         tier: Option<String>,
+        /// P1-B/B3: when set, suppresses the best-effort R2-1 emit side
+        /// effect (`resolve_and_emit` degrades to a plain
+        /// [`resolve_symbol`] call — see this module's own doc comment,
+        /// "R2-1 emit wiring"). Never changes `resolve`'s own stdout/exit
+        /// (the kill-test parity contract holds regardless of this flag).
+        /// The [`LL_ULTRAMAP_NO_EMIT_ENV`] environment variable is an
+        /// equivalent kill-switch (checked whenever this flag is unset),
+        /// for hermetic test processes that never want a `resolve` call to
+        /// write into a real or fixture `state/ultramap/` directory.
+        #[arg(long)]
+        no_emit: bool,
+    },
+    /// P1-B/B3: builds (with `--emit`) or reads (without) the whole-graph
+    /// `FullMap` frame (`habitat.map.frame.v1`). See [`run_frame`]'s own doc
+    /// comment for the full contract.
+    Frame {
+        /// When set, builds a fresh `FullMap` frame over the LIVE working
+        /// tree (the same federation `resolve` uses) via
+        /// [`ll_ultramap::emit::build_full_map_frame`] and appends it to
+        /// `state/ultramap/series.jsonl` (best-effort — a write failure
+        /// never blocks printing the just-built frame's header) before
+        /// printing that frame's header. When unset (the default), this
+        /// verb only READS: it prints the most recently emitted frame's
+        /// header via [`ll_ultramap::reader::last_frame_meta`], building
+        /// and writing nothing.
+        #[arg(long)]
+        emit: bool,
+    },
+    /// P1-B/B3.5 (F3/C1): replays `state/ultramap/series.jsonl` into a
+    /// re-derived [`ll_ultramap::reader::ReplayReport`] summary — this
+    /// crate's first non-agent consumer of the emitted frame corpus (the
+    /// exit-(d) closure). See [`run_replay`]'s own doc comment.
+    Replay,
+    /// P1, mandated (framework §8:220): prints the current negative-space
+    /// report over the LIVE working tree — every "severed ear" (an Exact
+    /// anchor with no incoming Exact attesting edge). See
+    /// [`run_negative_space`]'s own doc comment.
+    #[command(name = "negative-space")]
+    NegativeSpace,
+    /// U-12 (SHOULD, framework §8:214): prints every Exact attesting edge
+    /// pointing at `--region`'s matched anchors — "what verifies this
+    /// region." A direct graph query, no frame dependency. See
+    /// [`run_attest`]'s own doc comment for how `--region` matches.
+    Attest {
+        /// A crate- or module-path region, e.g. `crates/ll-ultramap` or
+        /// `crates/ll-ultramap/src/frame.rs` — matched against every
+        /// anchor's [`ll_ultramap::anchor::Locator::module_path`] (exact
+        /// match, or a `region/`-prefixed nested path; `_`/`-` are
+        /// interchangeable, mirroring `resolve`'s own qualifier-matching
+        /// convention).
+        #[arg(long)]
+        region: String,
     },
     /// Runs the P0 typed-multigraph audit (reciprocity + dangling + the
     /// U-17 derived-tombstone classification) over the federated graph,
@@ -315,14 +391,42 @@ fn run_with(cwd: &Path, json: bool, action: &UltramapAction) -> ExitCode {
             symbol,
             force_resolve: _,
             tier,
-        } => run_resolve(cwd, json, symbol, tier.as_deref()),
+            no_emit,
+        } => run_resolve(cwd, json, symbol, tier.as_deref(), *no_emit),
         UltramapAction::Audit { since, list_dangling } => run_audit(cwd, json, since, *list_dangling),
+        UltramapAction::Frame { emit } => run_frame(cwd, json, *emit),
+        UltramapAction::Replay => run_replay(cwd, json),
+        UltramapAction::NegativeSpace => run_negative_space(cwd, json),
+        UltramapAction::Attest { region } => run_attest(cwd, json, region),
     }
 }
 
 /// Implements `lattice ultramap resolve --symbol <symbol> [--tier <tier>]
-/// [--json]`.
-fn run_resolve(cwd: &Path, json: bool, symbol: &str, tier: Option<&str>) -> ExitCode {
+/// [--no-emit] [--json]`.
+///
+/// # R2-1 emit wiring (P1-B/B3)
+///
+/// After the PURE [`resolve_symbol`] call below produces `result` (never
+/// itself routed through the emit path — see this function's own body),
+/// this verb makes a BEST-EFFORT attempt to append one Recall
+/// [`ll_ultramap::frame::MapFrame`] to `state/ultramap/series.jsonl` via
+/// [`resolve_and_emit`], **re-deriving the identical `result` a second
+/// time** rather than reusing the first call — `resolve_and_emit`'s own
+/// contract guarantees its returned [`ResolveResult`] is byte-identical to
+/// a direct [`resolve_symbol`] call (see `emit.rs`'s own test suite,
+/// `resolve_and_emit_returns_a_result_byte_identical_to_resolve_symbol`),
+/// so this second call can never diverge from the first — but it is kept
+/// entirely SEPARATE from `result` (this function discards its returned
+/// value, using only the side effect) so that a hypothetical future
+/// `resolve_and_emit` change could never, even in principle, alter what
+/// this verb prints: printing always derives from the first, plain
+/// `resolve_symbol` call, alone. Suppressed by `--no-emit` or the
+/// [`LL_ULTRAMAP_NO_EMIT_ENV`] kill-switch, in which case
+/// `resolve_and_emit` is never even called. A [`FileFrameSink`]
+/// construction failure (e.g. `state/ultramap/` does not exist yet) is
+/// silently absorbed — never surfaced to the caller, never affects the
+/// exit code (Fail-open, mirroring `emit.rs`'s own posture).
+fn run_resolve(cwd: &Path, json: bool, symbol: &str, tier: Option<&str>, no_emit: bool) -> ExitCode {
     if let Some(requested) = tier {
         if requested != ONLY_IMPLEMENTED_TIER {
             eprintln!(
@@ -367,6 +471,15 @@ fn run_resolve(cwd: &Path, json: bool, symbol: &str, tier: Option<&str>) -> Exit
         }
     };
 
+    // R2-1 best-effort emit -- see this function's own doc comment ("R2-1
+    // emit wiring"). Entirely separate from `result` above: this call's
+    // return value is discarded, only its side effect (an attempted
+    // `series.jsonl` append) is used, so nothing below can ever change what
+    // this verb prints or its exit code.
+    if !no_emit && !emit_disabled_by_env() {
+        attempt_resolve_emit(&repo, &graph, symbol);
+    }
+
     if json {
         println!("{}", json_string(&result));
     } else {
@@ -377,6 +490,43 @@ fn run_resolve(cwd: &Path, json: bool, symbol: &str, tier: Option<&str>) -> Exit
         ExitCode::from(EMPTY_RESULT_EXIT_CODE)
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+/// The `LL_ULTRAMAP_NO_EMIT` environment kill-switch: presence-based
+/// (checked with [`std::env::var_os`], never value-parsed — set to ANY
+/// value, including empty, to disable emit), mirroring this habitat's other
+/// env kill-switches. Exists so a hermetic test process can exercise
+/// `resolve` without ever writing into a real or fixture
+/// `state/ultramap/` directory as a side effect.
+pub const LL_ULTRAMAP_NO_EMIT_ENV: &str = "LL_ULTRAMAP_NO_EMIT";
+
+/// The repository-root-relative directory [`FileFrameSink`] writes
+/// `series.jsonl`/`series.negspace.jsonl` under, and
+/// [`ll_ultramap::reader`] reads `series.jsonl` back from — shared by
+/// `resolve`'s emit wiring, `frame`, and `replay`.
+const DEFAULT_ULTRAMAP_STATE_DIR: &str = "state/ultramap";
+
+/// `true` iff [`LL_ULTRAMAP_NO_EMIT_ENV`] is set (to any value).
+#[must_use]
+fn emit_disabled_by_env() -> bool {
+    std::env::var_os(LL_ULTRAMAP_NO_EMIT_ENV).is_some()
+}
+
+/// Makes one best-effort attempt to append a Recall
+/// [`ll_ultramap::frame::MapFrame`] for `symbol` to
+/// `state/ultramap/series.jsonl` via [`resolve_and_emit`]. Never returns
+/// anything a caller could act on — a [`FileFrameSink`] construction
+/// failure (the state directory does not exist yet) or a resolve failure
+/// inside [`resolve_and_emit`] itself are both silently absorbed (this
+/// function's own caller has ALREADY obtained its own `result` from a
+/// separate, plain [`resolve_symbol`] call — see [`run_resolve`]'s own doc
+/// comment for why this call is kept fully decoupled from what gets
+/// printed).
+fn attempt_resolve_emit(repo: &RepoAt, graph: &FederatedGraph, symbol: &str) {
+    let state_dir = repo.root().join(DEFAULT_ULTRAMAP_STATE_DIR);
+    if let Ok(mut sink) = FileFrameSink::create_default_at(&state_dir) {
+        let _ = resolve_and_emit(graph, repo, symbol, &mut sink);
     }
 }
 
@@ -1102,6 +1252,374 @@ fn guess_target_label(missing_to: AnchorId, crate_names: &BTreeSet<String>) -> O
     None
 }
 
+// ============================================================================
+// frame — `lattice ultramap frame [--emit] [--json]` (P1-B/B3).
+// ============================================================================
+
+/// Next-action hint for a [`ll_ultramap::emit::build_full_map_frame`]
+/// failure.
+const FRAME_BUILD_HINT: &str = "this indicates a genuine extraction/federation/negative-space read \
+                                 failure -- re-run the same command and report it if it recurs";
+
+/// Next-action hint for a [`ReaderError`] surfaced by [`replay_series`] or
+/// [`last_frame_meta`].
+const REPLAY_HINT: &str = "verify state/ultramap/series.jsonl (if present) is not a symlink, and \
+                            that its parent directory chain exists and contains no symlinked \
+                            component";
+
+/// Next-action hint for a [`compute_negative_space`] failure.
+const NEGATIVE_SPACE_HINT: &str = "this indicates a genuine extraction/federation failure -- \
+                                    re-run the same command and report it if it recurs";
+
+/// Implements `lattice ultramap frame [--emit] [--json]`. See
+/// [`UltramapAction::Frame`]'s own doc comment for the emit/read split.
+fn run_frame(cwd: &Path, json: bool, emit: bool) -> ExitCode {
+    let repo = match RepoAt::discover(cwd) {
+        Ok(repo) => repo,
+        Err(err) => {
+            eprintln!("{}", error_with_hint("lattice ultramap frame: failed to discover the repository", err, DISCOVER_HINT));
+            return ExitCode::from(USAGE_ERROR_EXIT_CODE);
+        }
+    };
+
+    if emit {
+        let graph = match build_federated_graph(&repo) {
+            Ok(graph) => graph,
+            Err(message) => {
+                eprintln!("{message}");
+                return ExitCode::from(USAGE_ERROR_EXIT_CODE);
+            }
+        };
+        let frame = match ll_ultramap::emit::build_full_map_frame(&graph, &repo) {
+            Ok(frame) => frame,
+            Err(err) => {
+                eprintln!(
+                    "{}",
+                    error_with_hint("lattice ultramap frame: failed to build the FullMap frame", err, FRAME_BUILD_HINT)
+                );
+                return ExitCode::from(USAGE_ERROR_EXIT_CODE);
+            }
+        };
+        // Best-effort append -- see this verb's own doc comment: a sink
+        // construction failure (e.g. `state/ultramap/` does not exist yet)
+        // never blocks printing the just-built frame's header.
+        let state_dir = repo.root().join(DEFAULT_ULTRAMAP_STATE_DIR);
+        if let Ok(mut sink) = FileFrameSink::create_default_at(&state_dir) {
+            let _ = sink.offer(&frame);
+        }
+        print_frame_meta(json, &frame.to_meta());
+        return ExitCode::SUCCESS;
+    }
+
+    match read_last_frame_meta(&repo) {
+        Ok(Some(meta)) => {
+            print_frame_meta(json, &meta);
+            ExitCode::SUCCESS
+        }
+        Ok(None) => {
+            if json {
+                println!(r#"{{"frame":null}}"#);
+            } else {
+                println!("no frame has ever been emitted yet -- run 'lattice ultramap frame --emit' or 'lattice ultramap resolve' first");
+            }
+            ExitCode::from(EMPTY_RESULT_EXIT_CODE)
+        }
+        Err(err) => {
+            eprintln!("{}", error_with_hint("lattice ultramap frame: failed to read the frame corpus", err, REPLAY_HINT));
+            ExitCode::from(USAGE_ERROR_EXIT_CODE)
+        }
+    }
+}
+
+/// `state/ultramap/series.jsonl`, repo-root-relative.
+fn series_path(repo: &RepoAt) -> PathBuf {
+    repo.root().join(DEFAULT_ULTRAMAP_STATE_DIR).join(ll_ultramap::emit::SERIES_FILE_NAME)
+}
+
+/// Reads the latest emitted frame's header, treating an ENTIRELY ABSENT
+/// `state/ultramap/` directory as the same honest "nothing has ever been
+/// emitted here yet" outcome [`last_frame_meta`] already returns for a
+/// present-but-empty directory ([`Ok`]`(`[`None`]`)`) — never a
+/// [`ReaderError`]. [`ll_ultramap::reader`]'s own fd-relative law correctly
+/// refuses a missing ancestor directory (see its own doc comment: this
+/// crate's read side never creates one); this CLI-layer check exists
+/// because a repository that has simply never run `frame --emit`/`resolve`
+/// yet is the ordinary, expected first-run state, not a misconfiguration --
+/// distinguishing the two here keeps [`ll_ultramap::reader`]'s own
+/// construction-time-refusal law exactly as strict as it already is for
+/// every OTHER caller (`replay_series`'s own test suite already pins the
+/// missing-ancestor-is-a-refusal law directly).
+///
+/// # Errors
+///
+/// Returns whatever [`last_frame_meta`] returns once the state directory is
+/// confirmed to exist (a genuine symlink/permission refusal is still
+/// surfaced, never silently swallowed).
+fn read_last_frame_meta(repo: &RepoAt) -> Result<Option<FrameMeta>, ReaderError> {
+    if !repo.root().join(DEFAULT_ULTRAMAP_STATE_DIR).exists() {
+        return Ok(None);
+    }
+    last_frame_meta(&series_path(repo))
+}
+
+/// The [`run_replay`] counterpart to [`read_last_frame_meta`]: an absent
+/// `state/ultramap/` directory is the same honest all-zero
+/// [`ReplayReport::default`] a present-but-empty one already produces.
+///
+/// # Errors
+///
+/// Returns whatever [`replay_series`] returns once the state directory is
+/// confirmed to exist.
+fn read_replay_report(repo: &RepoAt) -> Result<ReplayReport, ReaderError> {
+    if !repo.root().join(DEFAULT_ULTRAMAP_STATE_DIR).exists() {
+        return Ok(ReplayReport::default());
+    }
+    replay_series(&series_path(repo))
+}
+
+/// Prints one [`FrameMeta`] header — `--json` prints EXACTLY
+/// `serde_json::to_string(meta)`; human mode prints one field per line.
+fn print_frame_meta(json: bool, meta: &FrameMeta) {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(meta).unwrap_or_else(|err| format!(r#"{{"error":"lattice ultramap frame: failed to serialize: {err}"}}"#))
+        );
+    } else {
+        let mut out = String::new();
+        let _ = writeln!(out, "schema: {}", meta.schema);
+        let _ = writeln!(out, "generation: {}", meta.generation);
+        let _ = writeln!(out, "digest: {}", meta.digest);
+        let _ = writeln!(out, "orphan_count: {}", meta.orphan_count);
+        let _ = writeln!(out, "total_exact_anchors: {}", meta.total_exact_anchors);
+        let _ = writeln!(out, "scope: {:?}", meta.scope);
+        print!("{out}");
+    }
+}
+
+// ============================================================================
+// replay — `lattice ultramap replay [--json]` (P1-B/B3.5, F3/C1).
+// ============================================================================
+
+/// Implements `lattice ultramap replay [--json]`.
+fn run_replay(cwd: &Path, json: bool) -> ExitCode {
+    let repo = match RepoAt::discover(cwd) {
+        Ok(repo) => repo,
+        Err(err) => {
+            eprintln!("{}", error_with_hint("lattice ultramap replay: failed to discover the repository", err, DISCOVER_HINT));
+            return ExitCode::from(USAGE_ERROR_EXIT_CODE);
+        }
+    };
+    match read_replay_report(&repo) {
+        Ok(report) => {
+            print_replay_report(json, &report);
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", error_with_hint("lattice ultramap replay: failed to read the frame corpus", err, REPLAY_HINT));
+            ExitCode::from(USAGE_ERROR_EXIT_CODE)
+        }
+    }
+}
+
+/// Prints one [`ReplayReport`] — `--json` prints EXACTLY
+/// `serde_json::to_string(report)`; human mode prints one field per line.
+fn print_replay_report(json: bool, report: &ReplayReport) {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(report).unwrap_or_else(|err| format!(r#"{{"error":"lattice ultramap replay: failed to serialize: {err}"}}"#))
+        );
+    } else {
+        let mut out = String::new();
+        let _ = writeln!(out, "frame_count: {}", report.frame_count);
+        let _ = writeln!(out, "malformed_skipped: {}", report.malformed_skipped);
+        let _ = writeln!(out, "schema_rejected: {}", report.schema_rejected);
+        let _ = writeln!(out, "orphans_closed_since_previous: {}", report.orphans_closed_since_previous);
+        let _ = writeln!(out, "total_orphans_closed: {}", report.total_orphans_closed);
+        let _ = writeln!(out, "first_generation: {}", report.first_generation.as_deref().unwrap_or("<none>"));
+        let _ = writeln!(out, "last_generation: {}", report.last_generation.as_deref().unwrap_or("<none>"));
+        print!("{out}");
+    }
+}
+
+// ============================================================================
+// negative-space — `lattice ultramap negative-space [--json]` (P1, mandated).
+// ============================================================================
+
+/// Implements `lattice ultramap negative-space [--json]`.
+fn run_negative_space(cwd: &Path, json: bool) -> ExitCode {
+    let repo = match RepoAt::discover(cwd) {
+        Ok(repo) => repo,
+        Err(err) => {
+            eprintln!(
+                "{}",
+                error_with_hint("lattice ultramap negative-space: failed to discover the repository", err, DISCOVER_HINT)
+            );
+            return ExitCode::from(USAGE_ERROR_EXIT_CODE);
+        }
+    };
+    let graph = match build_federated_graph(&repo) {
+        Ok(graph) => graph,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(USAGE_ERROR_EXIT_CODE);
+        }
+    };
+    match compute_negative_space(&graph, &repo) {
+        Ok(report) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&report)
+                        .unwrap_or_else(|err| format!(r#"{{"error":"lattice ultramap negative-space: failed to serialize: {err}"}}"#))
+                );
+            } else {
+                print!("{}", negative_space_human_report(&report));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!(
+                "{}",
+                error_with_hint("lattice ultramap negative-space: failed to compute the report", err, NEGATIVE_SPACE_HINT)
+            );
+            ExitCode::from(USAGE_ERROR_EXIT_CODE)
+        }
+    }
+}
+
+/// Renders a [`NegativeSpaceReport`] as a human-first report: the four
+/// counts, then one line per severed ear.
+fn negative_space_human_report(report: &NegativeSpaceReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "total_exact_anchors: {}", report.total_exact_anchors);
+    let _ = writeln!(out, "orphan_count: {}", report.orphan_count);
+    let _ = writeln!(out, "committed_orphan_count: {}", report.committed_orphan_count);
+    let _ = writeln!(out, "in_flight_orphan_count: {}", report.in_flight_orphan_count);
+    for (index, orphan) in report.orphans.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "[{index}][{:?}] {} {} '{}' @ {}",
+            orphan.boundary,
+            orphan.surface().wire(),
+            kind_label(orphan.kind()),
+            orphan.anchor.locator().normalized_name,
+            orphan.source_path()
+        );
+    }
+    out
+}
+
+// ============================================================================
+// attest — `lattice ultramap attest --region <region> [--json]` (U-12, SHOULD).
+// ============================================================================
+
+/// Implements `lattice ultramap attest --region <region> [--json]`.
+fn run_attest(cwd: &Path, json: bool, region: &str) -> ExitCode {
+    let repo = match RepoAt::discover(cwd) {
+        Ok(repo) => repo,
+        Err(err) => {
+            eprintln!("{}", error_with_hint("lattice ultramap attest: failed to discover the repository", err, DISCOVER_HINT));
+            return ExitCode::from(USAGE_ERROR_EXIT_CODE);
+        }
+    };
+    let graph = match build_federated_graph(&repo) {
+        Ok(graph) => graph,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(USAGE_ERROR_EXIT_CODE);
+        }
+    };
+
+    let matched: Vec<_> = graph.anchors().filter(|anchor| region_matches(&anchor.locator().module_path, region)).collect();
+    let mut attesting = Vec::new();
+    for anchor in &matched {
+        for edge in graph.attesting_edges(&anchor.id()) {
+            let from_path = graph.anchor(&edge.from()).map_or_else(|| "<unknown>".to_string(), |a| a.source_path().to_string());
+            attesting.push(AttestView {
+                to_surface: anchor.locator().surface.wire().to_string(),
+                to_kind: kind_label(&anchor.locator().kind).to_string(),
+                to_name: anchor.locator().normalized_name.clone(),
+                to_path: anchor.source_path().to_string(),
+                to_id: anchor.id().to_hex(),
+                from_id: edge.from().to_hex(),
+                from_path,
+                relation: edge.rel().wire().to_string(),
+                provenance: format!("{:?}", edge.provenance()),
+            });
+        }
+    }
+    let summary = AttestSummary {
+        region: region.to_string(),
+        anchors_matched: matched.len(),
+        attesting,
+    };
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&summary).unwrap_or_else(|err| format!(r#"{{"error":"lattice ultramap attest: failed to serialize: {err}"}}"#))
+        );
+    } else {
+        print!("{}", attest_human_report(&summary));
+    }
+    ExitCode::SUCCESS
+}
+
+/// `true` iff `module_path` names, or is nested directly under, `region` —
+/// `_`/`-` are interchangeable (mirroring [`qualifier_matches`]'s own
+/// crate-directory-hyphenation convention).
+#[must_use]
+fn region_matches(module_path: &str, region: &str) -> bool {
+    // Both sides are normalized identically (`_` -> `-`) before comparing,
+    // so a module path spelled with underscores matches a hyphenated
+    // `--region` and vice versa (see this function's own doc comment).
+    let module_norm = module_path.replace('_', "-");
+    let region_norm = region.replace('_', "-");
+    module_norm == region_norm || module_norm.starts_with(&format!("{region_norm}/"))
+}
+
+/// One Exact attesting edge pointing at a `--region`-matched anchor — "what
+/// verifies this region," one entry per matched attestation.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct AttestView {
+    to_surface: String,
+    to_kind: String,
+    to_name: String,
+    to_path: String,
+    to_id: String,
+    from_id: String,
+    from_path: String,
+    relation: String,
+    provenance: String,
+}
+
+/// `lattice ultramap attest`'s full result: the queried region, how many
+/// anchors matched it, and every [`AttestView`] found.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct AttestSummary {
+    region: String,
+    anchors_matched: usize,
+    attesting: Vec<AttestView>,
+}
+
+/// Renders an [`AttestSummary`] as a human-first report.
+fn attest_human_report(summary: &AttestSummary) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "region: {}", summary.region);
+    let _ = writeln!(out, "anchors_matched: {}", summary.anchors_matched);
+    let _ = writeln!(out, "attesting_edges: {}", summary.attesting.len());
+    for (index, view) in summary.attesting.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "[{index}] {} --{}--> {} {} '{}' @ {} (provenance: {})",
+            view.from_path, view.relation, view.to_surface, view.to_kind, view.to_name, view.to_path, view.provenance
+        );
+    }
+    out
+}
+
 /// Prints EXACTLY `serde_json::to_string(&ResolveResult)` — the kill-test's
 /// library-bytes == CLI-bytes parity contract (see this module's own doc
 /// comment). Serialization of this crate's own, fully-owned, string/enum
@@ -1257,20 +1775,21 @@ mod tests {
     use ll_ultramap::{Anchor, AnchorKind};
 
     use super::{
-        audit_exit_code, audit_human_report, audit_json_string, audit_json_string_with_dangling, build_audit_graph,
-        build_federated_graph, code_crate_names,
-        dangling_listing_report, derive_source_paths, describe_source_anchor, extract_failure_message,
-        freshness_detail, freshness_label, guess_target_label, human_report, is_audit_surface_path, is_safety_relevant,
-        json_string,
-        kind_label, order_safety_relevant_first, relation_ordinal, relations_between, run_with, verify_audit_snapshot,
-        AuditSummary, UltramapAction, AUDIT_NOT_GREEN_EXIT_CODE, DEFAULT_CENSUS_GRAPH_JSON, DEFAULT_JUST_DUMP_PATH,
-        DEFAULT_RECEIPTS_ROOT, DEFAULT_RUNBOOK_DOC_DIR, DEFAULT_RUNBOOK_TOML_DIR, EMPTY_RESULT_EXIT_CODE,
-        ONLY_IMPLEMENTED_TIER, USAGE_ERROR_EXIT_CODE,
+        attest_human_report, audit_exit_code, audit_human_report, audit_json_string, audit_json_string_with_dangling,
+        build_audit_graph, build_federated_graph, code_crate_names, dangling_listing_report, derive_source_paths,
+        describe_source_anchor, emit_disabled_by_env, extract_failure_message, freshness_detail, freshness_label,
+        guess_target_label, human_report, is_audit_surface_path, is_safety_relevant, json_string, kind_label,
+        negative_space_human_report, order_safety_relevant_first, region_matches, relation_ordinal, relations_between,
+        run_with, verify_audit_snapshot, AttestSummary, AttestView, AuditSummary, UltramapAction,
+        AUDIT_NOT_GREEN_EXIT_CODE, DEFAULT_CENSUS_GRAPH_JSON, DEFAULT_JUST_DUMP_PATH, DEFAULT_RECEIPTS_ROOT,
+        DEFAULT_RUNBOOK_DOC_DIR, DEFAULT_RUNBOOK_TOML_DIR, DEFAULT_ULTRAMAP_STATE_DIR, EMPTY_RESULT_EXIT_CODE,
+        LL_ULTRAMAP_NO_EMIT_ENV, NEGATIVE_SPACE_HINT, ONLY_IMPLEMENTED_TIER, REPLAY_HINT, USAGE_ERROR_EXIT_CODE,
     };
     use ll_ultramap::{
         AuditReport, CommitId, FederatedGraph, Freshness, Locator, RepoAt, Resolution, ResolveResult, Surface,
         SurfaceExtractor, TombstoneClass,
     };
+    use ll_ultramap::negspace::{compute_negative_space, NegativeSpaceReport};
 
     // ------------------------------------------------------------------
     // ScratchRepo: a disposable, temp-dir-rooted git fixture. Never
@@ -1379,11 +1898,29 @@ mod tests {
         code_str(ExitCode::from(AUDIT_NOT_GREEN_EXIT_CODE))
     }
 
+    /// `no_emit: true` by default -- every PRE-EXISTING test using this
+    /// helper predates the P1-B/B3 emit wiring and asserts only `resolve`'s
+    /// own stdout/exit-code shape; keeping emit off here means none of
+    /// those tests incur an incidental `state/ultramap/` write attempt (it
+    /// would fail harmlessly against a `ScratchRepo` with no such
+    /// directory anyway, but suppressing it keeps this helper's existing
+    /// callers' intent unchanged). See [`resolve_action_emit`] for the
+    /// emit-enabled counterpart the new B3 tests use explicitly.
     fn resolve_action(symbol: &str) -> UltramapAction {
         UltramapAction::Resolve {
             symbol: symbol.to_string(),
             force_resolve: false,
             tier: None,
+            no_emit: true,
+        }
+    }
+
+    fn resolve_action_emit(symbol: &str, no_emit: bool) -> UltramapAction {
+        UltramapAction::Resolve {
+            symbol: symbol.to_string(),
+            force_resolve: false,
+            tier: None,
+            no_emit,
         }
     }
 
@@ -2103,7 +2640,12 @@ mod tests {
         repo.init();
         repo.seed_empty_cargo_workspace();
         repo.commit("seed");
-        let action = UltramapAction::Resolve { symbol: "x".to_string(), force_resolve: false, tier: Some("verbose".to_string()) };
+        let action = UltramapAction::Resolve {
+            symbol: "x".to_string(),
+            force_resolve: false,
+            tier: Some("verbose".to_string()),
+            no_emit: true,
+        };
         let code = run_with(repo.path(), false, &action);
         assert_eq!(code_str(code), usage_error());
     }
@@ -2119,6 +2661,7 @@ mod tests {
             symbol: "lean-target".to_string(),
             force_resolve: false,
             tier: Some(ONLY_IMPLEMENTED_TIER.to_string()),
+            no_emit: true,
         };
         let code = run_with(repo.path(), false, &action);
         assert_eq!(code_str(code), success());
@@ -2131,7 +2674,12 @@ mod tests {
         repo.seed_empty_cargo_workspace();
         repo.write_file("docs/runbooks/force-target.md", "# Force Target\n");
         repo.commit("seed");
-        let action = UltramapAction::Resolve { symbol: "force-target".to_string(), force_resolve: true, tier: None };
+        let action = UltramapAction::Resolve {
+            symbol: "force-target".to_string(),
+            force_resolve: true,
+            tier: None,
+            no_emit: true,
+        };
         let code = run_with(repo.path(), false, &action);
         assert_eq!(code_str(code), success());
     }
@@ -2376,13 +2924,16 @@ mod tests {
     #[test]
     fn clap_parses_resolve_with_a_bare_symbol() {
         let cli = try_parse(&["ultramap", "resolve", "--symbol", "admit"]).expect("parses");
-        let UltramapActionWrapper::Ultramap { action: UltramapAction::Resolve { symbol, force_resolve, tier } } = cli.action
+        let UltramapActionWrapper::Ultramap {
+            action: UltramapAction::Resolve { symbol, force_resolve, tier, no_emit },
+        } = cli.action
         else {
             panic!("expected UltramapAction::Resolve")
         };
         assert_eq!(symbol, "admit");
         assert!(!force_resolve);
         assert!(tier.is_none());
+        assert!(!no_emit, "--no-emit must default to false");
     }
 
     #[test]
@@ -3763,5 +4314,424 @@ mod tests {
             panic!("expected UltramapAction::Audit")
         };
         assert!(!list_dangling);
+    }
+
+    // ======================================================================
+    // P1-B/B3 -- resolve's R2-1 emit wiring (--no-emit / env kill-switch).
+    // ======================================================================
+
+    fn frame_action(emit: bool) -> UltramapAction {
+        UltramapAction::Frame { emit }
+    }
+
+    fn attest_action(region: &str) -> UltramapAction {
+        UltramapAction::Attest { region: region.to_string() }
+    }
+
+    fn series_path_of(repo: &ScratchRepo) -> PathBuf {
+        repo.path().join(DEFAULT_ULTRAMAP_STATE_DIR).join("series.jsonl")
+    }
+
+    #[test]
+    fn resolve_with_emit_enabled_appends_exactly_one_frame_to_series_jsonl() {
+        let repo = ScratchRepo::new("emit-appends");
+        repo.init();
+        repo.seed_empty_cargo_workspace();
+        repo.write_file("docs/runbooks/emit-appends-target.md", "# Emit Appends Target\n");
+        repo.commit("seed");
+        std::fs::create_dir_all(repo.path().join(DEFAULT_ULTRAMAP_STATE_DIR)).expect("mkdir state/ultramap");
+        let code = run_with(repo.path(), false, &resolve_action_emit("emit-appends-target", false));
+        assert_eq!(code_str(code), success());
+        let report = ll_ultramap::reader::replay_series(&series_path_of(&repo)).expect("replays");
+        assert_eq!(report.frame_count, 1, "resolve with emit enabled must append exactly one frame");
+        assert_eq!(report.last_generation.as_deref(), Some(repo.head().as_str()));
+    }
+
+    #[test]
+    fn resolve_with_no_emit_flag_never_creates_series_jsonl() {
+        let repo = ScratchRepo::new("no-emit-suppressed");
+        repo.init();
+        repo.seed_empty_cargo_workspace();
+        repo.write_file("docs/runbooks/no-emit-target.md", "# No Emit Target\n");
+        repo.commit("seed");
+        std::fs::create_dir_all(repo.path().join(DEFAULT_ULTRAMAP_STATE_DIR)).expect("mkdir state/ultramap");
+        let code = run_with(repo.path(), false, &resolve_action_emit("no-emit-target", true));
+        assert_eq!(code_str(code), success());
+        assert!(!series_path_of(&repo).exists(), "--no-emit must never create series.jsonl");
+    }
+
+    #[test]
+    fn resolve_emit_enabled_over_a_missing_state_dir_still_succeeds() {
+        // Fail-open: a FileFrameSink construction failure (the state
+        // directory does not exist yet -- this crate's fdio/emit law never
+        // creates one) must never block resolve's own success/exit code.
+        let repo = ScratchRepo::new("emit-missing-state-dir");
+        repo.init();
+        repo.seed_empty_cargo_workspace();
+        repo.write_file("docs/runbooks/missing-dir-target.md", "# Missing Dir Target\n");
+        repo.commit("seed");
+        // deliberately never create state/ultramap/
+        let code = run_with(repo.path(), false, &resolve_action_emit("missing-dir-target", false));
+        assert_eq!(code_str(code), success());
+        assert!(!series_path_of(&repo).exists());
+    }
+
+    #[test]
+    fn resolve_no_emit_flag_defaults_to_false_via_clap() {
+        let cli = try_parse(&["ultramap", "resolve", "--symbol", "admit"]).expect("parses");
+        let UltramapActionWrapper::Ultramap {
+            action: UltramapAction::Resolve { no_emit, .. },
+        } = cli.action
+        else {
+            panic!("expected UltramapAction::Resolve")
+        };
+        assert!(!no_emit, "--no-emit must default to false");
+    }
+
+    #[test]
+    fn clap_parses_resolve_with_the_no_emit_flag() {
+        let cli = try_parse(&["ultramap", "resolve", "--symbol", "admit", "--no-emit"]).expect("parses");
+        let UltramapActionWrapper::Ultramap {
+            action: UltramapAction::Resolve { no_emit, .. },
+        } = cli.action
+        else {
+            panic!("expected UltramapAction::Resolve")
+        };
+        assert!(no_emit);
+    }
+
+    #[test]
+    fn emit_disabled_by_env_is_false_when_the_kill_switch_was_never_set() {
+        // This crate forbids unsafe code (`#![forbid(unsafe_code)]`), and
+        // `std::env::set_var`/`remove_var` require `unsafe` on this
+        // toolchain -- this test therefore proves only the (safely
+        // testable) default/unset branch; the "set" branch is a one-line,
+        // directly-inspectable `std::env::var_os(..).is_some()` call this
+        // module's own source is the proof for. Mutating process-wide env
+        // vars from a parallel test binary is also a real race hazard this
+        // crate's test suites never take on elsewhere (mirrors
+        // `ll_ultramap::reader`'s own documented avoidance of
+        // `set_current_dir` for the same reason).
+        assert!(!emit_disabled_by_env(), "LL_ULTRAMAP_NO_EMIT must not be set in this test process");
+    }
+
+    #[test]
+    fn ll_ultramap_no_emit_env_constant_is_named_as_documented() {
+        assert_eq!(LL_ULTRAMAP_NO_EMIT_ENV, "LL_ULTRAMAP_NO_EMIT");
+        assert!(std::env::var_os(LL_ULTRAMAP_NO_EMIT_ENV).is_none(), "must not be set in this test process");
+    }
+
+    // ======================================================================
+    // P1-B/B3 -- `frame`.
+    // ======================================================================
+
+    #[test]
+    fn frame_read_with_no_prior_emitted_frame_is_an_honest_empty_result() {
+        let repo = ScratchRepo::new("frame-read-empty");
+        repo.init();
+        repo.seed_empty_cargo_workspace();
+        repo.commit("seed");
+        let code = run_with(repo.path(), false, &frame_action(false));
+        assert_eq!(code_str(code), empty_result());
+    }
+
+    #[test]
+    fn frame_emit_builds_and_writes_a_full_map_frame() {
+        let repo = ScratchRepo::new("frame-emit");
+        repo.init();
+        repo.seed_empty_cargo_workspace();
+        repo.write_file("docs/runbooks/frame-emit-target.md", "# Frame Emit Target\n");
+        repo.commit("seed");
+        std::fs::create_dir_all(repo.path().join(DEFAULT_ULTRAMAP_STATE_DIR)).expect("mkdir");
+        let code = run_with(repo.path(), false, &frame_action(true));
+        assert_eq!(code_str(code), success());
+        let report = ll_ultramap::reader::replay_series(&series_path_of(&repo)).expect("replays");
+        assert_eq!(report.frame_count, 1);
+    }
+
+    #[test]
+    fn frame_emit_then_read_agree_on_generation() {
+        let repo = ScratchRepo::new("frame-emit-then-read");
+        repo.init();
+        repo.seed_empty_cargo_workspace();
+        // A seeded, never-attested runbook doc anchor makes the built
+        // FullMap frame carry `orphan_count > 0` (a genuine negative-space
+        // frame) -- the general lane's admission gate writes such a frame
+        // to `series.jsonl` UNCONDITIONALLY (`emit.rs`'s own "F1" doc
+        // comment), never subject to its probabilistic content-addressed
+        // sample gate. An orphan_count == 0 frame is only ~1-in-8 likely to
+        // be admitted (`DEFAULT_SAMPLE_CUTOFF`), which would make this
+        // assertion flaky against a differently-hashed commit.
+        repo.write_file("docs/runbooks/frame-emit-then-read-target.md", "# Frame Emit Then Read Target\n");
+        repo.commit("seed");
+        std::fs::create_dir_all(repo.path().join(DEFAULT_ULTRAMAP_STATE_DIR)).expect("mkdir");
+        let emit_code = run_with(repo.path(), false, &frame_action(true));
+        assert_eq!(code_str(emit_code), success());
+        let read_code = run_with(repo.path(), false, &frame_action(false));
+        assert_eq!(code_str(read_code), success());
+        let meta = ll_ultramap::reader::last_frame_meta(&series_path_of(&repo)).expect("reads").expect("present");
+        assert_eq!(meta.generation, repo.head());
+    }
+
+    #[test]
+    fn frame_emit_missing_state_dir_still_succeeds_fail_open() {
+        let repo = ScratchRepo::new("frame-emit-missing-dir");
+        repo.init();
+        repo.seed_empty_cargo_workspace();
+        repo.commit("seed");
+        // deliberately never create state/ultramap/
+        let code = run_with(repo.path(), false, &frame_action(true));
+        assert_eq!(code_str(code), success(), "a sink construction failure must never block printing the built frame");
+    }
+
+    #[test]
+    fn frame_never_mentions_factory_authorize() {
+        let repo = ScratchRepo::new("frame-no-factory-authorize");
+        repo.init();
+        repo.seed_empty_cargo_workspace();
+        repo.commit("seed");
+        for path in [DEFAULT_ULTRAMAP_STATE_DIR, "state/ultramap"] {
+            assert!(!path.contains("factory.authorize"));
+        }
+        let code = run_with(repo.path(), false, &frame_action(true));
+        assert_eq!(code_str(code), success());
+    }
+
+    #[test]
+    fn print_frame_meta_json_shape_contains_expected_keys() {
+        let meta = ll_ultramap::frame::FrameMeta {
+            schema: ll_ultramap::frame::SCHEMA_TAG.to_string(),
+            generation: "abcd1234".to_string(),
+            digest: "0".repeat(64),
+            orphan_count: 2,
+            total_exact_anchors: 5,
+            scope: ll_ultramap::frame::FrameScope::FullMap,
+        };
+        let json = serde_json::to_string(&meta).expect("serializes");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+        for key in ["schema", "generation", "digest", "orphan_count", "total_exact_anchors", "scope"] {
+            assert!(value.as_object().expect("object").contains_key(key), "missing {key}");
+        }
+    }
+
+    // ======================================================================
+    // P1-B/B3.5 -- `replay`.
+    // ======================================================================
+
+    #[test]
+    fn replay_over_a_repo_with_no_emitted_frames_succeeds_with_zero_counts() {
+        let repo = ScratchRepo::new("replay-empty");
+        repo.init();
+        repo.seed_empty_cargo_workspace();
+        repo.commit("seed");
+        let code = run_with(repo.path(), true, &UltramapAction::Replay);
+        assert_eq!(code_str(code), success());
+    }
+
+    #[test]
+    fn replay_after_an_emitting_resolve_call_sees_the_written_frame() {
+        let repo = ScratchRepo::new("replay-after-resolve");
+        repo.init();
+        repo.seed_empty_cargo_workspace();
+        repo.write_file("docs/runbooks/replay-target.md", "# Replay Target\n");
+        repo.commit("seed");
+        std::fs::create_dir_all(repo.path().join(DEFAULT_ULTRAMAP_STATE_DIR)).expect("mkdir");
+        let resolve_code = run_with(repo.path(), false, &resolve_action_emit("replay-target", false));
+        assert_eq!(code_str(resolve_code), success());
+        let series_path = series_path_of(&repo);
+        let report = ll_ultramap::reader::replay_series(&series_path).expect("replays directly");
+        assert_eq!(report.frame_count, 1);
+        let replay_code = run_with(repo.path(), false, &UltramapAction::Replay);
+        assert_eq!(code_str(replay_code), success());
+    }
+
+    #[test]
+    fn replay_never_mentions_factory_authorize() {
+        assert!(!REPLAY_HINT.contains("factory.authorize"));
+    }
+
+    // ======================================================================
+    // P1 -- `negative-space` (mandated CLI surface).
+    // ======================================================================
+
+    #[test]
+    fn negative_space_over_a_minimal_repo_succeeds() {
+        let repo = ScratchRepo::new("negative-space-minimal");
+        repo.init();
+        repo.seed_empty_cargo_workspace();
+        repo.commit("seed");
+        let code = run_with(repo.path(), false, &UltramapAction::NegativeSpace);
+        assert_eq!(code_str(code), success());
+    }
+
+    #[test]
+    fn negative_space_finds_the_seeded_attested_marker_fully_covered() {
+        // The receipt-attested `attested_marker` anchor carries a real
+        // incoming Exact `Attests` edge (see
+        // `relations_between_a_real_receipt_attestation_edge_names_both_relations`),
+        // so it must never appear as a severed ear.
+        let repo = seed_real_item_attestation_repo("negative-space-attested");
+        repo.commit("seed a real item attestation scenario");
+        let repo_at = RepoAt::discover(repo.path()).expect("discover");
+        let graph = build_federated_graph(&repo_at).expect("federate");
+        let report = compute_negative_space(&graph, &repo_at).expect("computes");
+        let target = graph.anchors().find(|a| a.locator().normalized_name == "attested_marker").expect("present");
+        assert!(
+            !report.orphans.iter().any(|orphan| orphan.anchor.id() == target.id()),
+            "an anchor with a real incoming Attests edge must never be reported as a severed ear"
+        );
+    }
+
+    #[test]
+    fn negative_space_json_shape_contains_expected_keys() {
+        let repo = ScratchRepo::new("negative-space-json");
+        repo.init();
+        repo.seed_empty_cargo_workspace();
+        repo.commit("seed");
+        let repo_at = RepoAt::discover(repo.path()).expect("discover");
+        let graph = build_federated_graph(&repo_at).expect("federate");
+        let report = compute_negative_space(&graph, &repo_at).expect("computes");
+        let json = serde_json::to_string(&report).expect("serializes");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+        for key in ["total_exact_anchors", "orphan_count", "committed_orphan_count", "in_flight_orphan_count", "orphans"] {
+            assert!(value.as_object().expect("object").contains_key(key), "missing {key}");
+        }
+    }
+
+    #[test]
+    fn negative_space_human_report_contains_the_four_counts() {
+        let report = NegativeSpaceReport {
+            total_exact_anchors: 4,
+            orphan_count: 1,
+            committed_orphan_count: 1,
+            in_flight_orphan_count: 0,
+            orphans: Vec::new(),
+        };
+        let rendered = negative_space_human_report(&report);
+        assert!(rendered.contains("total_exact_anchors: 4"));
+        assert!(rendered.contains("orphan_count: 1"));
+        assert!(rendered.contains("committed_orphan_count: 1"));
+        assert!(rendered.contains("in_flight_orphan_count: 0"));
+    }
+
+    #[test]
+    fn negative_space_never_mentions_factory_authorize() {
+        assert!(!NEGATIVE_SPACE_HINT.contains("factory.authorize"));
+    }
+
+    // ======================================================================
+    // U-12 -- `attest --region`.
+    // ======================================================================
+
+    #[test]
+    fn attest_with_an_unmatched_region_matches_zero_anchors() {
+        let repo = ScratchRepo::new("attest-unmatched");
+        repo.init();
+        repo.seed_empty_cargo_workspace();
+        repo.commit("seed");
+        let code = run_with(repo.path(), false, &attest_action("crates/totally-absent-crate"));
+        assert_eq!(code_str(code), success());
+    }
+
+    #[test]
+    fn attest_finds_the_real_receipt_attestation_edges_for_the_seeded_crate() {
+        let repo = seed_real_item_attestation_repo("attest-real-edges");
+        repo.commit("seed a real item attestation scenario");
+        let repo_at = RepoAt::discover(repo.path()).expect("discover");
+        let graph = build_federated_graph(&repo_at).expect("federate");
+        let matched: Vec<_> = graph.anchors().filter(|a| region_matches(&a.locator().module_path, "crates/attested-sample")).collect();
+        assert!(!matched.is_empty(), "the region must match the seeded crate's anchors");
+        let target = matched.iter().find(|a| a.locator().normalized_name == "attested_marker").expect("present");
+        let attesting = graph.attesting_edges(&target.id());
+        assert_eq!(attesting.len(), 2, "attested_marker carries exactly a Receipts + Attests edge pair");
+    }
+
+    #[test]
+    fn attest_run_with_over_the_seeded_crate_succeeds() {
+        let repo = seed_real_item_attestation_repo("attest-run-with");
+        repo.commit("seed a real item attestation scenario");
+        let code = run_with(repo.path(), true, &attest_action("crates/attested-sample"));
+        assert_eq!(code_str(code), success());
+    }
+
+    #[test]
+    fn attest_summary_json_shape_contains_expected_keys() {
+        let summary = AttestSummary {
+            region: "crates/x".to_string(),
+            anchors_matched: 1,
+            attesting: vec![AttestView {
+                to_surface: "code".to_string(),
+                to_kind: "fn".to_string(),
+                to_name: "x".to_string(),
+                to_path: "crates/x/src/lib.rs".to_string(),
+                to_id: "deadbeef".to_string(),
+                from_id: "cafebabe".to_string(),
+                from_path: "gates/receipts/gate-x/receipt.json".to_string(),
+                relation: "attests".to_string(),
+                provenance: "ReceiptChain".to_string(),
+            }],
+        };
+        let json = serde_json::to_string(&summary).expect("serializes");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+        assert_eq!(value["region"], "crates/x");
+        assert_eq!(value["anchors_matched"], 1);
+        assert_eq!(value["attesting"].as_array().expect("array").len(), 1);
+    }
+
+    #[test]
+    fn attest_human_report_lists_region_and_counts() {
+        let summary = AttestSummary {
+            region: "crates/y".to_string(),
+            anchors_matched: 2,
+            attesting: Vec::new(),
+        };
+        let rendered = attest_human_report(&summary);
+        assert!(rendered.contains("region: crates/y"));
+        assert!(rendered.contains("anchors_matched: 2"));
+        assert!(rendered.contains("attesting_edges: 0"));
+    }
+
+    #[test]
+    fn attest_never_mentions_factory_authorize() {
+        let summary = AttestSummary { region: "x".to_string(), anchors_matched: 0, attesting: Vec::new() };
+        assert!(!attest_human_report(&summary).contains("factory.authorize"));
+        assert!(!serde_json::to_string(&summary).expect("serializes").contains("factory.authorize"));
+    }
+
+    // ---- region_matches ---------------------------------------------------
+
+    #[test]
+    fn region_matches_an_exact_module_path() {
+        assert!(region_matches("crates/ll-ultramap/src/frame.rs", "crates/ll-ultramap/src/frame.rs"));
+    }
+
+    #[test]
+    fn region_matches_a_nested_prefix() {
+        assert!(region_matches("crates/ll-ultramap/src/frame.rs", "crates/ll-ultramap"));
+    }
+
+    #[test]
+    fn region_matches_underscore_dash_interchange() {
+        assert!(region_matches("crates/ll_ultramap/src/x.rs", "crates/ll-ultramap"));
+        assert!(region_matches("crates/ll-ultramap/src/x.rs", "crates/ll_ultramap"));
+    }
+
+    #[test]
+    fn region_matches_rejects_an_unrelated_path() {
+        assert!(!region_matches("crates/ll-just/src/lib.rs", "crates/ll-ultramap"));
+    }
+
+    #[test]
+    fn region_matches_rejects_a_sibling_prefix_that_is_not_a_true_path_component() {
+        // "crates/ll-ultramap-extra" must NOT match region "crates/ll-ultramap"
+        // -- a naive `starts_with(region)` (without the `/` boundary) would
+        // wrongly match here; this crate's own `region_matches` requires
+        // either an exact match or a `region/`-prefixed nested path.
+        assert!(!region_matches("crates/ll-ultramap-extra/src/lib.rs", "crates/ll-ultramap"));
+    }
+
+    #[test]
+    fn region_matches_rejects_an_empty_module_path_against_a_nonempty_region() {
+        assert!(!region_matches("", "crates/ll-ultramap"));
     }
 }

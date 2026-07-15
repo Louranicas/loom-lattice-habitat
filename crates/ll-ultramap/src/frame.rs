@@ -110,12 +110,54 @@
 //! wave's lease) — but it is present on every wire record from day one, per
 //! FF-2/r15's own "a future reader must never have to distinguish
 //! 'complete' from 'this field did not exist yet.'"
+//!
+//! # B3 — the frame gains edges (the graph superset fix)
+//!
+//! An anti-reduction audit against the framework (`ULTRAMAP_P1BC_PLAN_S1009378B.md`
+//! §1b, finding 4) caught a real narrowing: the framework's own frame spec
+//! (§7) is a *"superset of **the graph** + per-anchor freshness +
+//! attestation-SLA + negative-space,"* and the graph is (anchors + edges) —
+//! but this module's [`MapFrameBody`] carried anchors and no edge set at
+//! all, so a consumer could never see *which* anchor attests *which* (the
+//! dependency structure itself). [`FrameEdge`] closes this: a
+//! `Serialize`-only projection of one [`crate::edge::Edge`]
+//! (`from`/`to`/`relation`/`provenance`), and [`MapFrameBody::edges`]
+//! carries the relevant set (the builder in `emit.rs`, wave B3, decides
+//! WHICH edges are relevant per [`FrameScope`] — this module only ever
+//! stores what it is handed, exactly as it already does for `anchors`/
+//! `negative_space`; see this module's own top-of-file doc, "the frame TYPE
+//! never traverses a graph"). [`MapFrame::digest`] already hashes the whole
+//! [`MapFrameBody`], so a changed edge changes the digest with zero digest
+//! code changed — see this module's own test suite
+//! (`digest_changes_when_a_single_edges_relation_differs`,
+//! `digest_changes_when_edges_go_from_empty_to_present`) for the direct
+//! proof. [`FrameEdge`] is `Serialize`-only by **deliberate derive
+//! omission** (unlike [`Anchor`], whose non-`Deserialize`-ness is
+//! structural): every one of `from`/`to`/`relation`/`provenance` is itself
+//! `Deserialize`-able, so the forgery closure here is the simple, direct
+//! one — this module never derives `Deserialize` for [`FrameEdge`], proven
+//! by [`FrameEdge`]'s own `compile_fail` doctest rather than merely
+//! asserted in prose. [`FrameEdge`] derives `Eq`/`Hash` (every one of its
+//! four fields already implements both — [`crate::anchor::AnchorId`]
+//! derives `Hash + Eq + Ord`, [`crate::edge::Relation`]/
+//! [`crate::edge::Provenance`] both derive `Hash + Eq`) so a builder can
+//! dedup a `Vec<FrameEdge>` via a `HashSet<FrameEdge>` first-seen guard
+//! while iterating a deterministic order — never `Ord` (`Relation`/
+//! `Provenance` do not derive it, and `edge.rs` is frozen), so output order
+//! is the builder's own deterministic traversal order, not a sort this
+//! module performs.
+//!
+//! [`FrameMeta`] (the reader-contract seam) does NOT gain edges — it stays
+//! the minimal, non-authoritative header this module's own doc comment
+//! already describes ("The reader contract seam"); see
+//! `frame_meta_never_carries_an_edges_key` in this module's own test suite.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::anchor::{blake3_len_framed, hex_encode, Anchor};
+use crate::anchor::{blake3_len_framed, hex_encode, Anchor, AnchorId};
+use crate::edge::{Edge, Provenance, Relation};
 use crate::error::UltramapError;
 use crate::negspace::NegativeSpaceReport;
 use crate::repo::CommitId;
@@ -297,11 +339,76 @@ impl AnchorFreshness {
 }
 
 // ============================================================================
+// FrameEdge — the B3 graph-superset fix.
+// ============================================================================
+
+/// A `Serialize`-only projection of one [`crate::edge::Edge`] — one entry of
+/// [`MapFrameBody::edges`]. See this module's own top-of-file doc comment
+/// ("B3 — the frame gains edges") for why this exists and why it is
+/// `Serialize`-only by deliberate derive omission rather than a structural
+/// impossibility.
+///
+/// # `Serialize` only (proven, not merely asserted)
+///
+/// Every field here — [`crate::anchor::AnchorId`], [`crate::edge::Relation`],
+/// [`crate::edge::Provenance`] — already implements `Deserialize` itself, so
+/// (unlike [`MapFrame`], whose non-`Deserialize`-ness is forced by embedding
+/// the structurally `Serialize`-only [`Anchor`]) this type could compile
+/// with a derived `Deserialize` impl. It deliberately does not carry one:
+///
+/// ```compile_fail
+/// use ll_ultramap::frame::FrameEdge;
+///
+/// fn forge(json: &str) -> FrameEdge {
+///     // E0277: the trait bound `FrameEdge: serde::Deserialize<'_>` is not
+///     // satisfied — no production code path in this crate ever needs to
+///     // parse a `FrameEdge` back from bytes (the eventual B3 sink builds
+///     // one in-process from a real, graph-derived `Edge` via
+///     // `FrameEdge::from_edge` and appends its JSON).
+///     serde_json::from_str(json).expect("must not type-check")
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+pub struct FrameEdge {
+    /// [`crate::edge::Edge::from`] — the source anchor's id.
+    pub from: AnchorId,
+    /// [`crate::edge::Edge::to`] — the target anchor's id.
+    pub to: AnchorId,
+    /// [`crate::edge::Edge::rel`] — the forward relation `from` bears
+    /// toward `to`. Serializes to its variant name (mirroring
+    /// [`AnchorFreshness::freshness_tag`]'s own convention already carried
+    /// elsewhere in this frame).
+    pub relation: Relation,
+    /// [`crate::edge::Edge::provenance`] — which extractor/surface produced
+    /// this edge.
+    pub provenance: Provenance,
+}
+
+impl FrameEdge {
+    /// Projects `edge` into a [`FrameEdge`] via its public accessors only —
+    /// never a raw field read (`edge.rs`'s own fields are `pub(crate)`, not
+    /// `pub`; this module reads them the same way any other in-crate
+    /// consumer does). Infallible: every [`crate::edge::Edge`] this crate
+    /// can construct already carries a valid `(from, to, rel, provenance)`
+    /// tuple (`Edge::new`'s own D-SELF/L2#4 refusals ran at construction
+    /// time), so there is nothing left for this projection to reject.
+    #[must_use]
+    pub fn from_edge(edge: &Edge) -> FrameEdge {
+        FrameEdge {
+            from: edge.from(),
+            to: edge.to(),
+            relation: edge.rel(),
+            provenance: edge.provenance(),
+        }
+    }
+}
+
+// ============================================================================
 // MapFrameBody.
 // ============================================================================
 
 /// The four mandated body components (`ULTRAMAP_P1BC_PLAN_S1009378B.md` §3
-/// B1) plus the F2-folded organ-gating surface. See this module's own
+/// B1) plus the B3 edge set and the F2-folded organ-gating surface. See this module's own
 /// top-of-file doc comment for the full rationale behind
 /// [`MapFrameBody::source_mode_distribution`]/[`MapFrameBody::coverage_ratio`]
 /// (the organ-gating surface) vs [`MapFrameBody::worst_observed`] (summary
@@ -322,6 +429,18 @@ pub struct MapFrameBody {
     /// module's own doc comment for why this, not a worst-of scalar, is the
     /// organ-gating surface).
     pub anchors: Vec<AnchorFreshness>,
+    /// The B3 graph-superset fix: the relevant [`FrameEdge`]s for this
+    /// frame's own [`FrameScope`] (the builder in `emit.rs` decides which —
+    /// [`FrameScope::Recall`] carries every edge incident to
+    /// [`MapFrameBody::anchors`], [`FrameScope::FullMap`] carries every
+    /// stored edge with at least one present
+    /// endpoint). Carried verbatim, never re-derived or deduplicated by
+    /// this module (the caller already deduplicates before handing this
+    /// constructor a `Vec` — see this module's own top-of-file doc,
+    /// "B3 — the frame gains edges"). Always empty on a frame no caller
+    /// has yet supplied edges to (e.g. every pre-B3 fixture in this
+    /// module's own test suite).
+    pub edges: Vec<FrameEdge>,
     /// The **whole graph's** [`crate::anchor::Confidence::Exact`]
     /// attestation coverage: `(negative_space.total_exact_anchors -
     /// negative_space.orphan_count) / negative_space.total_exact_anchors`,
@@ -550,18 +669,24 @@ impl MapFrame {
     /// organ-gating surface ([`MapFrameBody::source_mode_distribution`],
     /// [`MapFrameBody::coverage_ratio`], [`MapFrameBody::worst_observed`])
     /// from the resulting list, derives [`MapFrameBody::attestation_sla`]
-    /// from `negative_space`, sets [`MapFrameBody::truncated_below_complete`]
+    /// from `negative_space`, stores `edges` verbatim into
+    /// [`MapFrameBody::edges`] (the B3 graph-superset fix — see this
+    /// module's own top-of-file doc comment), sets
+    /// [`MapFrameBody::truncated_below_complete`]
     /// to `false` (see [`MapFrame::with_truncated_below_complete`] to opt
-    /// in), and computes [`MapFrame::digest`] over the assembled body.
+    /// in), and computes [`MapFrame::digest`] over the assembled body
+    /// (which therefore covers `edges` too, automatically — a changed edge
+    /// changes the digest with zero digest code changed).
     ///
-    /// This constructor never calls [`crate::resolve::resolve_symbol`] or
-    /// [`crate::negspace::compute_negative_space`] itself — `anchors` and
-    /// `negative_space` must already be stamped/computed by the caller (see
-    /// this module's own top-of-file doc comment: the frame TYPE is never
-    /// the frame SINK). `generation` is ordinarily
-    /// `graph.as_of().clone()` for whichever
-    /// [`crate::graph::FederatedGraph`] `anchors`/`negative_space` were
-    /// derived from.
+    /// This constructor never calls [`crate::resolve::resolve_symbol`],
+    /// [`crate::negspace::compute_negative_space`], nor walks
+    /// [`crate::graph::FederatedGraph`] to derive `edges` itself — `anchors`,
+    /// `edges`, and `negative_space` must already be stamped/computed/
+    /// projected by the caller (see this module's own top-of-file doc
+    /// comment: the frame TYPE is never the frame SINK, and never traverses
+    /// a graph). `generation` is ordinarily `graph.as_of().clone()` for
+    /// whichever [`crate::graph::FederatedGraph`]
+    /// `anchors`/`edges`/`negative_space` were derived from.
     ///
     /// # Errors
     ///
@@ -577,6 +702,7 @@ impl MapFrame {
         generation: CommitId,
         scope: FrameScope,
         anchors: Vec<(Anchor, Freshness)>,
+        edges: Vec<FrameEdge>,
         negative_space: NegativeSpaceReport,
     ) -> Result<MapFrame, UltramapError> {
         let anchors: Vec<AnchorFreshness> = anchors
@@ -590,6 +716,7 @@ impl MapFrame {
 
         let body = MapFrameBody {
             anchors,
+            edges,
             attestation_sla,
             negative_space,
             truncated_below_complete: false,
@@ -716,13 +843,15 @@ impl FrameMeta {
 mod tests {
     use std::collections::BTreeMap;
 
+    use std::collections::HashSet;
+
     use super::{
         build_distribution, compute_attestation_sla, compute_coverage_ratio, frame_digest, is_all_clear_tag,
-        parse_schema_tag, ratio_of, worst_observed_tag, AnchorFreshness, FrameMeta, FrameScope, MapFrame,
+        parse_schema_tag, ratio_of, worst_observed_tag, AnchorFreshness, FrameEdge, FrameMeta, FrameScope, MapFrame,
         FRESHNESS_SEVERITY_ORDER, SCHEMA_TAG,
     };
-    use crate::anchor::{blake3_len_framed, hex_encode, Anchor, AnchorKind, Confidence, Locator, Surface, VersionedSurface};
-    use crate::edge::Provenance;
+    use crate::anchor::{blake3_len_framed, hex_encode, Anchor, AnchorId, AnchorKind, Confidence, Locator, Surface, VersionedSurface};
+    use crate::edge::{Edge, Provenance, Relation};
     use crate::error::UltramapError;
     use crate::graph::FederatedGraph;
     use crate::extract::Extraction;
@@ -1250,21 +1379,21 @@ mod tests {
     #[test]
     fn map_frame_new_stamps_the_canonical_schema_tag() {
         let as_of = commit("abcd1234");
-        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), empty_negative_space()).expect("builds");
+        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), Vec::new(), empty_negative_space()).expect("builds");
         assert_eq!(frame.schema, SCHEMA_TAG);
     }
 
     #[test]
     fn map_frame_new_advisory_is_always_true() {
         let as_of = commit("abcd1234");
-        let frame = MapFrame::new(as_of, FrameScope::Recall, Vec::new(), empty_negative_space()).expect("builds");
+        let frame = MapFrame::new(as_of, FrameScope::Recall, Vec::new(), Vec::new(), empty_negative_space()).expect("builds");
         assert!(frame.advisory);
     }
 
     #[test]
     fn map_frame_generation_matches_the_supplied_commit_id() {
         let as_of = commit("deadbeef");
-        let frame = MapFrame::new(as_of.clone(), FrameScope::FullMap, Vec::new(), empty_negative_space()).expect("builds");
+        let frame = MapFrame::new(as_of.clone(), FrameScope::FullMap, Vec::new(), Vec::new(), empty_negative_space()).expect("builds");
         assert_eq!(frame.generation, as_of);
     }
 
@@ -1272,21 +1401,21 @@ mod tests {
     fn map_frame_generation_matches_a_real_federated_graphs_as_of() {
         let as_of = commit("cafebabe");
         let graph = build_graph_with(vec![anchor_n(1, &as_of)], &as_of);
-        let frame = MapFrame::new(graph.as_of().clone(), FrameScope::FullMap, Vec::new(), empty_negative_space()).expect("builds");
+        let frame = MapFrame::new(graph.as_of().clone(), FrameScope::FullMap, Vec::new(), Vec::new(), empty_negative_space()).expect("builds");
         assert_eq!(&frame.generation, graph.as_of());
     }
 
     #[test]
     fn map_frame_new_full_map_scope_is_set() {
         let as_of = commit("abcd1234");
-        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), empty_negative_space()).expect("builds");
+        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), Vec::new(), empty_negative_space()).expect("builds");
         assert_eq!(frame.scope, FrameScope::FullMap);
     }
 
     #[test]
     fn map_frame_new_recall_scope_is_set() {
         let as_of = commit("abcd1234");
-        let frame = MapFrame::new(as_of, FrameScope::Recall, Vec::new(), empty_negative_space()).expect("builds");
+        let frame = MapFrame::new(as_of, FrameScope::Recall, Vec::new(), Vec::new(), empty_negative_space()).expect("builds");
         assert_eq!(frame.scope, FrameScope::Recall);
     }
 
@@ -1304,35 +1433,35 @@ mod tests {
     #[test]
     fn empty_map_frame_has_zero_anchors() {
         let as_of = commit("abcd1234");
-        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), empty_negative_space()).expect("builds");
+        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), Vec::new(), empty_negative_space()).expect("builds");
         assert!(frame.body.anchors.is_empty());
     }
 
     #[test]
     fn empty_map_frame_attestation_sla_is_one() {
         let as_of = commit("abcd1234");
-        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), empty_negative_space()).expect("builds");
+        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), Vec::new(), empty_negative_space()).expect("builds");
         assert!((frame.body.attestation_sla - 1.0).abs() < f64::EPSILON);
     }
 
     #[test]
     fn empty_map_frame_coverage_ratio_is_one() {
         let as_of = commit("abcd1234");
-        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), empty_negative_space()).expect("builds");
+        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), Vec::new(), empty_negative_space()).expect("builds");
         assert!((frame.body.coverage_ratio - 1.0).abs() < f64::EPSILON);
     }
 
     #[test]
     fn empty_map_frame_worst_observed_is_empty_string() {
         let as_of = commit("abcd1234");
-        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), empty_negative_space()).expect("builds");
+        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), Vec::new(), empty_negative_space()).expect("builds");
         assert_eq!(frame.body.worst_observed, "");
     }
 
     #[test]
     fn empty_map_frame_distribution_is_empty() {
         let as_of = commit("abcd1234");
-        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), empty_negative_space()).expect("builds");
+        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), Vec::new(), empty_negative_space()).expect("builds");
         assert!(frame.body.source_mode_distribution.is_empty());
     }
 
@@ -1340,7 +1469,7 @@ mod tests {
     fn non_empty_map_frame_carries_every_supplied_anchor() {
         let as_of = commit("abcd1234");
         let anchors = vec![(anchor_n(1, &as_of), fresh_at_head()), (anchor_n(2, &as_of), dangling())];
-        let frame = MapFrame::new(as_of, FrameScope::FullMap, anchors, empty_negative_space()).expect("builds");
+        let frame = MapFrame::new(as_of, FrameScope::FullMap, anchors, Vec::new(), empty_negative_space()).expect("builds");
         assert_eq!(frame.body.anchors.len(), 2);
     }
 
@@ -1351,14 +1480,14 @@ mod tests {
     #[test]
     fn truncated_below_complete_defaults_to_false() {
         let as_of = commit("abcd1234");
-        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), empty_negative_space()).expect("builds");
+        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), Vec::new(), empty_negative_space()).expect("builds");
         assert!(!frame.body.truncated_below_complete);
     }
 
     #[test]
     fn with_truncated_below_complete_sets_true() {
         let as_of = commit("abcd1234");
-        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), empty_negative_space())
+        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), Vec::new(), empty_negative_space())
             .expect("builds")
             .with_truncated_below_complete(true)
             .expect("recomputes digest");
@@ -1368,7 +1497,7 @@ mod tests {
     #[test]
     fn with_truncated_below_complete_false_is_a_no_op_on_the_flag() {
         let as_of = commit("abcd1234");
-        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), empty_negative_space())
+        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), Vec::new(), empty_negative_space())
             .expect("builds")
             .with_truncated_below_complete(false)
             .expect("recomputes digest");
@@ -1378,7 +1507,7 @@ mod tests {
     #[test]
     fn truncated_below_complete_is_present_in_json_even_at_its_default_value() {
         let as_of = commit("abcd1234");
-        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), empty_negative_space()).expect("builds");
+        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), Vec::new(), empty_negative_space()).expect("builds");
         let value = serde_json::to_value(&frame.body).expect("serializes");
         let object = value.as_object().expect("object");
         assert_eq!(object.get("truncated_below_complete"), Some(&serde_json::json!(false)));
@@ -1393,8 +1522,8 @@ mod tests {
         let as_of = commit("abcd1234");
         let anchors = vec![(anchor_n(1, &as_of), fresh_at_head())];
         let ns = negative_space(1, Vec::new());
-        let first = MapFrame::new(as_of.clone(), FrameScope::FullMap, anchors.clone(), ns.clone()).expect("builds");
-        let second = MapFrame::new(as_of, FrameScope::FullMap, anchors, ns).expect("builds");
+        let first = MapFrame::new(as_of.clone(), FrameScope::FullMap, anchors.clone(), Vec::new(), ns.clone()).expect("builds");
+        let second = MapFrame::new(as_of, FrameScope::FullMap, anchors, Vec::new(), ns).expect("builds");
         assert_eq!(first.digest, second.digest);
     }
 
@@ -1402,7 +1531,7 @@ mod tests {
     fn digest_re_derives_byte_identically_via_an_independent_recomputation() {
         let as_of = commit("abcd1234");
         let anchors = vec![(anchor_n(1, &as_of), fresh_at_head()), (anchor_n(2, &as_of), dangling())];
-        let frame = MapFrame::new(as_of, FrameScope::FullMap, anchors, empty_negative_space()).expect("builds");
+        let frame = MapFrame::new(as_of, FrameScope::FullMap, anchors, Vec::new(), empty_negative_space()).expect("builds");
 
         let independently_recomputed = frame_digest(&frame.body).expect("recomputes");
         assert_eq!(frame.digest, independently_recomputed);
@@ -1418,7 +1547,7 @@ mod tests {
     #[test]
     fn digest_is_a_64_character_lowercase_hex_string() {
         let as_of = commit("abcd1234");
-        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), empty_negative_space()).expect("builds");
+        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), Vec::new(), empty_negative_space()).expect("builds");
         assert_eq!(frame.digest.len(), 64);
         assert!(frame.digest.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
     }
@@ -1426,7 +1555,7 @@ mod tests {
     #[test]
     fn digest_changes_when_truncated_below_complete_flips() {
         let as_of = commit("abcd1234");
-        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), empty_negative_space()).expect("builds");
+        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), Vec::new(), empty_negative_space()).expect("builds");
         let before = frame.digest.clone();
         let after = frame.with_truncated_below_complete(true).expect("recomputes").digest;
         assert_ne!(before, after, "a single-field body mutation must change the digest");
@@ -1436,8 +1565,8 @@ mod tests {
     fn digest_changes_when_a_single_anchors_freshness_variant_differs() {
         let as_of = commit("abcd1234");
         let anchor = anchor_n(1, &as_of);
-        let frame_a = MapFrame::new(as_of.clone(), FrameScope::FullMap, vec![(anchor.clone(), fresh_at_head())], empty_negative_space()).expect("builds");
-        let frame_b = MapFrame::new(as_of, FrameScope::FullMap, vec![(anchor, dangling())], empty_negative_space()).expect("builds");
+        let frame_a = MapFrame::new(as_of.clone(), FrameScope::FullMap, vec![(anchor.clone(), fresh_at_head())], Vec::new(), empty_negative_space()).expect("builds");
+        let frame_b = MapFrame::new(as_of, FrameScope::FullMap, vec![(anchor, dangling())], Vec::new(), empty_negative_space()).expect("builds");
         assert_ne!(frame_a.digest, frame_b.digest);
     }
 
@@ -1445,16 +1574,16 @@ mod tests {
     fn digest_is_unaffected_by_scope_or_generation_only_the_body_matters() {
         let anchors = vec![(anchor_n(1, &commit("abcd1234")), fresh_at_head())];
         let ns = empty_negative_space();
-        let frame_a = MapFrame::new(commit("abcd1234"), FrameScope::FullMap, anchors.clone(), ns.clone()).expect("builds");
-        let frame_b = MapFrame::new(commit("deadbeef"), FrameScope::Recall, anchors, ns).expect("builds");
+        let frame_a = MapFrame::new(commit("abcd1234"), FrameScope::FullMap, anchors.clone(), Vec::new(), ns.clone()).expect("builds");
+        let frame_b = MapFrame::new(commit("deadbeef"), FrameScope::Recall, anchors, Vec::new(), ns).expect("builds");
         assert_eq!(frame_a.digest, frame_b.digest, "digest hashes the body only, never schema/generation/advisory/scope");
     }
 
     #[test]
     fn digest_differs_for_genuinely_different_negative_space_reports() {
         let as_of = commit("abcd1234");
-        let frame_a = MapFrame::new(as_of.clone(), FrameScope::FullMap, Vec::new(), empty_negative_space()).expect("builds");
-        let frame_b = MapFrame::new(as_of.clone(), FrameScope::FullMap, Vec::new(), negative_space(3, vec![severed_ear(&as_of, 1, OrphanBoundary::Committed)])).expect("builds");
+        let frame_a = MapFrame::new(as_of.clone(), FrameScope::FullMap, Vec::new(), Vec::new(), empty_negative_space()).expect("builds");
+        let frame_b = MapFrame::new(as_of.clone(), FrameScope::FullMap, Vec::new(), Vec::new(), negative_space(3, vec![severed_ear(&as_of, 1, OrphanBoundary::Committed)])).expect("builds");
         assert_ne!(frame_a.digest, frame_b.digest);
     }
 
@@ -1482,7 +1611,7 @@ mod tests {
         let as_of = commit("abcd1234");
         let anchors = vec![(anchor_n(1, &as_of), fresh_at_head())];
         let ns = negative_space(4, vec![severed_ear(&as_of, 9, OrphanBoundary::InFlight)]);
-        let frame = MapFrame::new(as_of.clone(), FrameScope::Recall, anchors, ns).expect("builds");
+        let frame = MapFrame::new(as_of.clone(), FrameScope::Recall, anchors, Vec::new(), ns).expect("builds");
         let meta = frame.to_meta();
 
         assert_eq!(meta.schema, frame.schema);
@@ -1604,7 +1733,7 @@ mod tests {
     #[test]
     fn map_frame_json_contains_expected_top_level_keys() {
         let as_of = commit("abcd1234");
-        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), empty_negative_space()).expect("builds");
+        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), Vec::new(), empty_negative_space()).expect("builds");
         let value = serde_json::to_value(&frame).expect("serializes");
         let object = value.as_object().expect("object");
         for key in ["schema", "generation", "advisory", "scope", "body", "digest"] {
@@ -1615,11 +1744,12 @@ mod tests {
     #[test]
     fn map_frame_body_json_contains_expected_keys() {
         let as_of = commit("abcd1234");
-        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), empty_negative_space()).expect("builds");
+        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), Vec::new(), empty_negative_space()).expect("builds");
         let value = serde_json::to_value(&frame.body).expect("serializes");
         let object = value.as_object().expect("object");
         for key in [
             "anchors",
+            "edges",
             "attestation_sla",
             "negative_space",
             "truncated_below_complete",
@@ -1634,7 +1764,7 @@ mod tests {
     #[test]
     fn map_frame_advisory_field_serializes_as_json_true() {
         let as_of = commit("abcd1234");
-        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), empty_negative_space()).expect("builds");
+        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), Vec::new(), empty_negative_space()).expect("builds");
         let value = serde_json::to_value(&frame).expect("serializes");
         assert_eq!(value["advisory"], serde_json::json!(true));
     }
@@ -1644,7 +1774,7 @@ mod tests {
         let as_of = commit("abcd1234");
         let anchors = vec![(anchor_n(1, &as_of), fresh_at_head()), (anchor_n(2, &as_of), dangling())];
         let ns = negative_space(3, vec![severed_ear(&as_of, 9, OrphanBoundary::Committed)]);
-        let frame = MapFrame::new(as_of, FrameScope::Recall, anchors, ns).expect("builds");
+        let frame = MapFrame::new(as_of, FrameScope::Recall, anchors, Vec::new(), ns).expect("builds");
         let json = serde_json::to_string(&frame).expect("serializes");
         assert!(!json.is_empty());
         assert!(json.contains("habitat.map.frame.v1"));
@@ -1657,14 +1787,14 @@ mod tests {
     #[test]
     fn map_frame_debug_is_nonempty() {
         let as_of = commit("abcd1234");
-        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), empty_negative_space()).expect("builds");
+        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), Vec::new(), empty_negative_space()).expect("builds");
         assert!(!format!("{frame:?}").is_empty());
     }
 
     #[test]
     fn map_frame_clone_preserves_every_field() {
         let as_of = commit("abcd1234");
-        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), empty_negative_space()).expect("builds");
+        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), Vec::new(), empty_negative_space()).expect("builds");
         let cloned = frame.clone();
         assert_eq!(frame, cloned);
     }
@@ -1673,16 +1803,16 @@ mod tests {
     fn map_frame_body_partial_eq_holds_for_identically_constructed_bodies() {
         let as_of = commit("abcd1234");
         let anchors = vec![(anchor_n(1, &as_of), fresh_at_head())];
-        let frame_a = MapFrame::new(as_of.clone(), FrameScope::FullMap, anchors.clone(), empty_negative_space()).expect("builds");
-        let frame_b = MapFrame::new(as_of, FrameScope::FullMap, anchors, empty_negative_space()).expect("builds");
+        let frame_a = MapFrame::new(as_of.clone(), FrameScope::FullMap, anchors.clone(), Vec::new(), empty_negative_space()).expect("builds");
+        let frame_b = MapFrame::new(as_of, FrameScope::FullMap, anchors, Vec::new(), empty_negative_space()).expect("builds");
         assert_eq!(frame_a.body, frame_b.body);
     }
 
     #[test]
     fn two_frames_with_different_anchor_sets_are_not_equal() {
         let as_of = commit("abcd1234");
-        let frame_a = MapFrame::new(as_of.clone(), FrameScope::FullMap, vec![(anchor_n(1, &as_of), fresh_at_head())], empty_negative_space()).expect("builds");
-        let frame_b = MapFrame::new(as_of.clone(), FrameScope::FullMap, vec![(anchor_n(2, &as_of), fresh_at_head())], empty_negative_space()).expect("builds");
+        let frame_a = MapFrame::new(as_of.clone(), FrameScope::FullMap, vec![(anchor_n(1, &as_of), fresh_at_head())], Vec::new(), empty_negative_space()).expect("builds");
+        let frame_b = MapFrame::new(as_of.clone(), FrameScope::FullMap, vec![(anchor_n(2, &as_of), fresh_at_head())], Vec::new(), empty_negative_space()).expect("builds");
         assert_ne!(frame_a, frame_b);
     }
 
@@ -1708,11 +1838,264 @@ mod tests {
                 (anchor_n(i, &as_of), freshness)
             })
             .collect();
-        let frame = MapFrame::new(as_of, FrameScope::FullMap, anchors, empty_negative_space()).expect("builds");
+        let frame = MapFrame::new(as_of, FrameScope::FullMap, anchors, Vec::new(), empty_negative_space()).expect("builds");
         assert_eq!(frame.body.anchors.len(), 40);
         let total: usize = frame.body.source_mode_distribution.values().sum();
         assert_eq!(total, 40);
         assert_eq!(frame.body.source_mode_distribution.get("Dangling").copied(), Some(10));
         assert_eq!(frame.body.source_mode_distribution.get("FreshAtHead").copied(), Some(30));
+    }
+
+    // ======================================================================
+    // B3 — FrameEdge + MapFrameBody::edges.
+    // ======================================================================
+
+    /// A real, derivation-backed [`AnchorId`] for these tests (mirrors
+    /// `edge.rs`'s own `sample_anchor_id` idiom — never a fabricated byte
+    /// array).
+    fn edge_anchor_id(name: &str) -> AnchorId {
+        Locator {
+            surface: Surface::Versioned(VersionedSurface::Code),
+            module_path: "crates/ll-ultramap/src/frame.rs".to_string(),
+            normalized_name: name.to_string(),
+            kind: AnchorKind::Fn,
+        }
+        .anchor_id()
+    }
+
+    fn sample_edge(from: &str, to: &str, rel: Relation, provenance: Provenance) -> Edge {
+        Edge::new(edge_anchor_id(from), edge_anchor_id(to), rel, provenance).expect("legal test edge")
+    }
+
+    #[test]
+    fn from_edge_preserves_from() {
+        let edge = sample_edge("a", "b", Relation::Documents, Provenance::CodeStructural);
+        let fe = FrameEdge::from_edge(&edge);
+        assert_eq!(fe.from, edge.from());
+    }
+
+    #[test]
+    fn from_edge_preserves_to() {
+        let edge = sample_edge("a", "b", Relation::Documents, Provenance::CodeStructural);
+        let fe = FrameEdge::from_edge(&edge);
+        assert_eq!(fe.to, edge.to());
+    }
+
+    #[test]
+    fn from_edge_preserves_relation() {
+        let edge = sample_edge("a", "b", Relation::Governs, Provenance::RunbookFsm);
+        let fe = FrameEdge::from_edge(&edge);
+        assert_eq!(fe.relation, Relation::Governs);
+    }
+
+    #[test]
+    fn from_edge_preserves_provenance() {
+        let edge = sample_edge("a", "b", Relation::Governs, Provenance::RunbookFsm);
+        let fe = FrameEdge::from_edge(&edge);
+        assert_eq!(fe.provenance, Provenance::RunbookFsm);
+    }
+
+    #[test]
+    fn from_edge_projects_an_attestation_relation_faithfully() {
+        let edge = sample_edge("attester", "attested", Relation::Attests, Provenance::ReceiptChain);
+        let fe = FrameEdge::from_edge(&edge);
+        assert_eq!(fe.relation, Relation::Attests);
+        assert_eq!(fe.provenance, Provenance::ReceiptChain);
+    }
+
+    #[test]
+    fn from_edge_projects_a_selfmap_edge_faithfully() {
+        // D-SELF: a SelfMap edge is legal as long as its relation is not
+        // attestation-bearing (Edge::new's own refusal, edge.rs) -- the
+        // projection must still carry that provenance through unchanged.
+        let edge = sample_edge("map", "habitat-coordinate", Relation::Documents, Provenance::SelfMap);
+        let fe = FrameEdge::from_edge(&edge);
+        assert_eq!(fe.provenance, Provenance::SelfMap);
+    }
+
+    #[test]
+    fn frame_edge_json_contains_expected_keys() {
+        let edge = sample_edge("a", "b", Relation::Tests, Provenance::CodeStructural);
+        let fe = FrameEdge::from_edge(&edge);
+        let value = serde_json::to_value(&fe).expect("serializes");
+        let object = value.as_object().expect("object");
+        for key in ["from", "to", "relation", "provenance"] {
+            assert!(object.contains_key(key), "missing key {key}");
+        }
+    }
+
+    #[test]
+    fn frame_edge_relation_serializes_as_the_variant_name() {
+        let edge = sample_edge("a", "b", Relation::Documents, Provenance::CodeStructural);
+        let fe = FrameEdge::from_edge(&edge);
+        let value = serde_json::to_value(&fe).expect("serializes");
+        assert_eq!(value["relation"], serde_json::json!("Documents"));
+    }
+
+    #[test]
+    fn frame_edge_provenance_serializes_as_the_variant_name() {
+        let edge = sample_edge("a", "b", Relation::Documents, Provenance::JustClassify);
+        let fe = FrameEdge::from_edge(&edge);
+        let value = serde_json::to_value(&fe).expect("serializes");
+        assert_eq!(value["provenance"], serde_json::json!("JustClassify"));
+    }
+
+    #[test]
+    fn frame_edge_partial_eq_is_sensitive_to_from() {
+        let a = FrameEdge::from_edge(&sample_edge("x1", "shared-to", Relation::Documents, Provenance::CodeStructural));
+        let b = FrameEdge::from_edge(&sample_edge("x2", "shared-to", Relation::Documents, Provenance::CodeStructural));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn frame_edge_partial_eq_is_sensitive_to_to() {
+        let a = FrameEdge::from_edge(&sample_edge("shared-from", "y1", Relation::Documents, Provenance::CodeStructural));
+        let b = FrameEdge::from_edge(&sample_edge("shared-from", "y2", Relation::Documents, Provenance::CodeStructural));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn frame_edge_partial_eq_is_sensitive_to_relation() {
+        let a = FrameEdge::from_edge(&sample_edge("a", "b", Relation::Documents, Provenance::CodeStructural));
+        let b = FrameEdge::from_edge(&sample_edge("a", "b", Relation::Implements, Provenance::CodeStructural));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn frame_edge_partial_eq_is_sensitive_to_provenance() {
+        let a = FrameEdge::from_edge(&sample_edge("a", "b", Relation::Documents, Provenance::CodeStructural));
+        let b = FrameEdge::from_edge(&sample_edge("a", "b", Relation::Documents, Provenance::JustClassify));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn frame_edge_clone_produces_an_equal_value() {
+        let fe = FrameEdge::from_edge(&sample_edge("a", "b", Relation::Documents, Provenance::CodeStructural));
+        assert_eq!(fe.clone(), fe);
+    }
+
+    #[test]
+    fn frame_edge_debug_is_nonempty() {
+        let fe = FrameEdge::from_edge(&sample_edge("a", "b", Relation::Documents, Provenance::CodeStructural));
+        assert!(!format!("{fe:?}").is_empty());
+    }
+
+    #[test]
+    fn frame_edge_is_usable_as_a_hashset_member_for_first_seen_dedup() {
+        let a = FrameEdge::from_edge(&sample_edge("a", "b", Relation::Documents, Provenance::CodeStructural));
+        let a_again = FrameEdge::from_edge(&sample_edge("a", "b", Relation::Documents, Provenance::CodeStructural));
+        let c = FrameEdge::from_edge(&sample_edge("c", "d", Relation::Documents, Provenance::CodeStructural));
+        let mut set: HashSet<FrameEdge> = HashSet::new();
+        assert!(set.insert(a));
+        assert!(!set.insert(a_again), "an identical FrameEdge must not insert twice into a HashSet");
+        assert!(set.insert(c));
+        assert_eq!(set.len(), 2);
+    }
+
+    #[test]
+    fn map_frame_carries_supplied_edges_recall_scope() {
+        let as_of = commit("abcd1234");
+        let edges = vec![
+            FrameEdge::from_edge(&sample_edge("a", "b", Relation::Documents, Provenance::CodeStructural)),
+            FrameEdge::from_edge(&sample_edge("b", "c", Relation::Implements, Provenance::CodeStructural)),
+        ];
+        let frame = MapFrame::new(as_of, FrameScope::Recall, Vec::new(), edges.clone(), empty_negative_space()).expect("builds");
+        assert_eq!(frame.body.edges, edges);
+        assert_eq!(frame.scope, FrameScope::Recall);
+    }
+
+    #[test]
+    fn map_frame_carries_supplied_edges_full_map_scope() {
+        let as_of = commit("abcd1234");
+        let edges = vec![
+            FrameEdge::from_edge(&sample_edge("a", "b", Relation::Documents, Provenance::CodeStructural)),
+            FrameEdge::from_edge(&sample_edge("b", "c", Relation::Implements, Provenance::CodeStructural)),
+            FrameEdge::from_edge(&sample_edge("c", "d", Relation::Governs, Provenance::RunbookFsm)),
+        ];
+        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), edges.clone(), empty_negative_space()).expect("builds");
+        assert_eq!(frame.body.edges.len(), 3);
+        assert_eq!(frame.body.edges, edges);
+        assert_eq!(frame.scope, FrameScope::FullMap);
+    }
+
+    #[test]
+    fn map_frame_with_no_supplied_edges_has_an_empty_edges_vec() {
+        let as_of = commit("abcd1234");
+        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), Vec::new(), empty_negative_space()).expect("builds");
+        assert!(frame.body.edges.is_empty());
+    }
+
+    #[test]
+    fn digest_changes_when_a_single_edges_relation_differs() {
+        let as_of = commit("abcd1234");
+        let edges_a = vec![FrameEdge::from_edge(&sample_edge("a", "b", Relation::Documents, Provenance::CodeStructural))];
+        let edges_b = vec![FrameEdge::from_edge(&sample_edge("a", "b", Relation::Implements, Provenance::CodeStructural))];
+        let frame_a = MapFrame::new(as_of.clone(), FrameScope::FullMap, Vec::new(), edges_a, empty_negative_space()).expect("builds");
+        let frame_b = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), edges_b, empty_negative_space()).expect("builds");
+        assert_ne!(frame_a.digest, frame_b.digest, "a changed edge relation must change the digest");
+    }
+
+    #[test]
+    fn digest_changes_when_edges_go_from_empty_to_present() {
+        let as_of = commit("abcd1234");
+        let edges = vec![FrameEdge::from_edge(&sample_edge("a", "b", Relation::Documents, Provenance::CodeStructural))];
+        let frame_empty = MapFrame::new(as_of.clone(), FrameScope::FullMap, Vec::new(), Vec::new(), empty_negative_space()).expect("builds");
+        let frame_with_edges = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), edges, empty_negative_space()).expect("builds");
+        assert_ne!(frame_empty.digest, frame_with_edges.digest, "edges-present vs edges-empty must produce different digests");
+    }
+
+    #[test]
+    fn digest_is_identical_for_identical_edges_in_identical_order() {
+        let as_of = commit("abcd1234");
+        let edges_a = vec![
+            FrameEdge::from_edge(&sample_edge("a", "b", Relation::Documents, Provenance::CodeStructural)),
+            FrameEdge::from_edge(&sample_edge("b", "c", Relation::Implements, Provenance::CodeStructural)),
+        ];
+        let edges_b = vec![
+            FrameEdge::from_edge(&sample_edge("a", "b", Relation::Documents, Provenance::CodeStructural)),
+            FrameEdge::from_edge(&sample_edge("b", "c", Relation::Implements, Provenance::CodeStructural)),
+        ];
+        let frame_a = MapFrame::new(as_of.clone(), FrameScope::FullMap, Vec::new(), edges_a, empty_negative_space()).expect("builds");
+        let frame_b = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), edges_b, empty_negative_space()).expect("builds");
+        assert_eq!(frame_a.digest, frame_b.digest);
+    }
+
+    #[test]
+    fn digest_differs_when_edge_order_differs() {
+        // The digest hashes the canonical JSON serialization of the body,
+        // which preserves `Vec` insertion order (see `frame_digest`'s own
+        // doc comment) -- two frames carrying the same two edges in
+        // opposite order are not guaranteed to hash identically, and this
+        // crate never claims order-insensitivity for `MapFrameBody::edges`
+        // (the caller, not this module, owns producing a deterministic
+        // order -- see this module's own top-of-file doc comment).
+        let as_of = commit("abcd1234");
+        let e1 = FrameEdge::from_edge(&sample_edge("a", "b", Relation::Documents, Provenance::CodeStructural));
+        let e2 = FrameEdge::from_edge(&sample_edge("b", "c", Relation::Implements, Provenance::CodeStructural));
+        let frame_a = MapFrame::new(as_of.clone(), FrameScope::FullMap, Vec::new(), vec![e1.clone(), e2.clone()], empty_negative_space()).expect("builds");
+        let frame_b = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), vec![e2, e1], empty_negative_space()).expect("builds");
+        assert_ne!(frame_a.digest, frame_b.digest, "edge order is part of the hashed canonical body");
+    }
+
+    #[test]
+    fn frame_meta_never_carries_an_edges_key() {
+        let as_of = commit("abcd1234");
+        let edges = vec![FrameEdge::from_edge(&sample_edge("a", "b", Relation::Documents, Provenance::CodeStructural))];
+        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), edges, empty_negative_space()).expect("builds");
+        let meta = frame.to_meta();
+        let value = serde_json::to_value(&meta).expect("serializes");
+        let object = value.as_object().expect("object");
+        assert!(!object.contains_key("edges"), "FrameMeta must stay the minimal non-authoritative header");
+    }
+
+    #[test]
+    fn map_frame_body_json_edges_array_reflects_supplied_edges() {
+        let as_of = commit("abcd1234");
+        let edges = vec![FrameEdge::from_edge(&sample_edge("a", "b", Relation::Tests, Provenance::CodeStructural))];
+        let frame = MapFrame::new(as_of, FrameScope::Recall, Vec::new(), edges, empty_negative_space()).expect("builds");
+        let value = serde_json::to_value(&frame.body).expect("serializes");
+        let edges_json = value["edges"].as_array().expect("edges is a JSON array");
+        assert_eq!(edges_json.len(), 1);
+        assert_eq!(edges_json[0]["relation"], serde_json::json!("Tests"));
     }
 }

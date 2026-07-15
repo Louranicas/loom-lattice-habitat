@@ -240,6 +240,7 @@ mod tests {
             symbol: "x".to_string(),
             force_resolve: false,
             tier: None,
+            no_emit: false,
         };
         // `metabolize` has no verb sub-enum (a flag pair on the noun
         // itself, per its own module docs) -- reachability is a function
