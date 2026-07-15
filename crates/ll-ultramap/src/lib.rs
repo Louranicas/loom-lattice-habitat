@@ -28,6 +28,10 @@ pub mod anchor;
 /// Typed-multigraph reciprocity, dangling-edge, and the U-17 derived
 /// tombstone audit. Landed by fiber F6 (`DESIGN_ULTRAMAP_P0.md` §15).
 pub mod audit;
+/// P1-C: the cache generation key + eligibility classifier over
+/// [`resolve::Freshness`] (wave C0 — the eviction budget, store, witness,
+/// and `MapCache` itself land in later C1-C3 waves).
+pub mod cache;
 /// The attestation-bearing `Edge` and the attestation-impossible
 /// `CensusEdge`. Landed by fiber F2 (`DESIGN_ULTRAMAP_P0.md` §5).
 pub mod edge;
