@@ -491,6 +491,22 @@ pub struct MapFrameBody {
     /// (`worst_observed_is_a_lossy_summary_the_distribution_still_carries_the_full_breakdown`)
     /// for the direct proof.
     pub worst_observed: &'static str,
+    /// F5a (wave-C3 `cache` module): `true` iff this frame reports a cache
+    /// HIT served by [`crate::cache::MapCache::resolve_cached`] rather than
+    /// a fresh [`crate::resolve::resolve_symbol`] derivation. Always `false`
+    /// on every frame [`MapFrame::new`] builds directly (including every
+    /// frame [`crate::emit::resolve_and_emit`] offers — that path never
+    /// consults the cache); [`MapFrame::with_served_from_cache`] is the only
+    /// way to set it `true`. **Not itself an authority signal** — like every
+    /// other field on this `Serialize`-only, advisory-never-authoritative
+    /// frame, a reader may observe it but must never treat `false` as proof
+    /// a value was freshly re-derived from committed authority (that
+    /// guarantee still lives entirely in the carried [`AnchorFreshness::freshness_tag`]
+    /// values, unaffected by this field). Present purely so a future
+    /// corpus/ranker consumer can distinguish "cache-accelerated" from
+    /// "freshly resolved" records in the wire log without any other
+    /// out-of-band bookkeeping.
+    pub served_from_cache: bool,
 }
 
 /// The severity order [`worst_observed_tag`] walks, most-severe first — the
@@ -723,6 +739,7 @@ impl MapFrame {
             source_mode_distribution,
             coverage_ratio,
             worst_observed,
+            served_from_cache: false,
         };
         let digest = frame_digest(&body)?;
 
@@ -750,6 +767,28 @@ impl MapFrame {
     /// (practically unreachable) reason.
     pub fn with_truncated_below_complete(mut self, truncated: bool) -> Result<MapFrame, UltramapError> {
         self.body.truncated_below_complete = truncated;
+        self.digest = frame_digest(&self.body)?;
+        Ok(self)
+    }
+
+    /// Consumes `self`, sets [`MapFrameBody::served_from_cache`] to
+    /// `served_from_cache`, and recomputes [`MapFrame::digest`] over the
+    /// mutated body (same digest-freshness discipline as
+    /// [`MapFrame::with_truncated_below_complete`] — a digest is a
+    /// fingerprint of the body's CURRENT content, so a body mutation that
+    /// did not also recompute it would make the digest a stale lie). F5a
+    /// (wave-C3 `cache` module): [`crate::cache::MapCache::resolve_cached`]
+    /// calls this with `true` on a cache HIT and `false` on a cache MISS;
+    /// every other caller (including [`crate::emit::resolve_and_emit`],
+    /// whose own frame already defaults to `false` via [`MapFrame::new`])
+    /// has no reason to call this at all.
+    ///
+    /// # Errors
+    ///
+    /// See [`MapFrame::new`] — recomputing the digest can fail for the same
+    /// (practically unreachable) reason.
+    pub fn with_served_from_cache(mut self, served_from_cache: bool) -> Result<MapFrame, UltramapError> {
+        self.body.served_from_cache = served_from_cache;
         self.digest = frame_digest(&self.body)?;
         Ok(self)
     }
@@ -1511,6 +1550,86 @@ mod tests {
         let value = serde_json::to_value(&frame.body).expect("serializes");
         let object = value.as_object().expect("object");
         assert_eq!(object.get("truncated_below_complete"), Some(&serde_json::json!(false)));
+    }
+
+    // ======================================================================
+    // served_from_cache (F5a, wave-C3 `cache` module).
+    // ======================================================================
+
+    #[test]
+    fn served_from_cache_defaults_to_false() {
+        let as_of = commit("abcd1234");
+        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), Vec::new(), empty_negative_space()).expect("builds");
+        assert!(!frame.body.served_from_cache);
+    }
+
+    #[test]
+    fn with_served_from_cache_sets_true() {
+        let as_of = commit("abcd1234");
+        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), Vec::new(), empty_negative_space())
+            .expect("builds")
+            .with_served_from_cache(true)
+            .expect("recomputes digest");
+        assert!(frame.body.served_from_cache);
+    }
+
+    #[test]
+    fn with_served_from_cache_false_is_a_no_op_on_the_flag() {
+        let as_of = commit("abcd1234");
+        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), Vec::new(), empty_negative_space())
+            .expect("builds")
+            .with_served_from_cache(false)
+            .expect("recomputes digest");
+        assert!(!frame.body.served_from_cache);
+    }
+
+    #[test]
+    fn served_from_cache_is_present_in_json_even_at_its_default_value() {
+        let as_of = commit("abcd1234");
+        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), Vec::new(), empty_negative_space()).expect("builds");
+        let value = serde_json::to_value(&frame.body).expect("serializes");
+        let object = value.as_object().expect("object");
+        assert_eq!(object.get("served_from_cache"), Some(&serde_json::json!(false)));
+    }
+
+    #[test]
+    fn digest_changes_when_served_from_cache_flips() {
+        let as_of = commit("abcd1234");
+        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), Vec::new(), empty_negative_space()).expect("builds");
+        let before = frame.digest.clone();
+        let after = frame.with_served_from_cache(true).expect("recomputes").digest;
+        assert_ne!(before, after, "a single-field body mutation must change the digest");
+    }
+
+    #[test]
+    fn with_served_from_cache_false_on_an_already_false_frame_leaves_the_digest_unchanged() {
+        let as_of = commit("abcd1234");
+        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), Vec::new(), empty_negative_space()).expect("builds");
+        let before = frame.digest.clone();
+        let after = frame.with_served_from_cache(false).expect("recomputes").digest;
+        assert_eq!(before, after, "setting the flag to the value it already held must not change the digest");
+    }
+
+    #[test]
+    fn with_served_from_cache_true_then_false_round_trips_the_digest() {
+        let as_of = commit("abcd1234");
+        let original = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), Vec::new(), empty_negative_space()).expect("builds");
+        let original_digest = original.digest.clone();
+        let round_tripped = original.with_served_from_cache(true).expect("recomputes").with_served_from_cache(false).expect("recomputes again");
+        assert_eq!(round_tripped.digest, original_digest);
+    }
+
+    #[test]
+    fn with_served_from_cache_does_not_disturb_truncated_below_complete() {
+        let as_of = commit("abcd1234");
+        let frame = MapFrame::new(as_of, FrameScope::FullMap, Vec::new(), Vec::new(), empty_negative_space())
+            .expect("builds")
+            .with_truncated_below_complete(true)
+            .expect("recomputes")
+            .with_served_from_cache(true)
+            .expect("recomputes again");
+        assert!(frame.body.truncated_below_complete, "an unrelated builder call must never reset a previously set flag");
+        assert!(frame.body.served_from_cache);
     }
 
     // ======================================================================

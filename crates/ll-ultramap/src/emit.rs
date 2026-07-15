@@ -1435,6 +1435,29 @@ fn build_recall_frame(graph: &FederatedGraph, repo: &RepoAt, result: &ResolveRes
     MapFrame::new(graph.as_of().clone(), FrameScope::Recall, anchors, edges, negative_space)
 }
 
+/// Builds a Recall-scoped [`MapFrame`] for `result` ([`build_recall_frame`]),
+/// tags it [`MapFrame::with_served_from_cache`]`(served_from_cache)` (F5a),
+/// and `offer`s it to `sink` — best-effort throughout, mirroring
+/// [`resolve_and_emit`]'s own fail-open frame-emit posture (see this
+/// module's own top-of-file doc, "Fail-open"): a frame-build or
+/// digest-recompute failure here is silently swallowed and never surfaces to
+/// any caller. Returns nothing; the only caller-visible effect is the
+/// (itself fail-open) `sink.offer` call.
+///
+/// `pub(crate)`: [`resolve_and_emit`] (below, `served_from_cache = false`)
+/// and the wave-C3 `MapCache` decorator (`cache/mod.rs`'s own
+/// `MapCache::resolve_cached`, both `served_from_cache = true` on a cache
+/// hit and `served_from_cache = false` on a cache miss/refresh) are this
+/// function's only two callers — no organ outside this crate calls it
+/// directly.
+pub(crate) fn emit_recall_frame(graph: &FederatedGraph, repo: &RepoAt, result: &ResolveResult, served_from_cache: bool, sink: &mut dyn FrameSink) {
+    if let Ok(frame) = build_recall_frame(graph, repo, result) {
+        if let Ok(tagged) = frame.with_served_from_cache(served_from_cache) {
+            let _outcome = sink.offer(&tagged);
+        }
+    }
+}
+
 /// **R2-1** (grill r19/FG-1): "one live query = one frame record." Calls the
 /// PURE [`resolve_symbol`] first — a genuine resolve error propagates
 /// exactly as a direct `resolve_symbol` call would (parity with the
@@ -1462,9 +1485,7 @@ pub fn resolve_and_emit(
     sink: &mut dyn FrameSink,
 ) -> Result<ResolveResult, UltramapError> {
     let result = resolve_symbol(graph, repo, symbol)?;
-    if let Ok(frame) = build_recall_frame(graph, repo, &result) {
-        let _outcome = sink.offer(&frame);
-    }
+    emit_recall_frame(graph, repo, &result, false, sink);
     Ok(result)
 }
 
@@ -3201,6 +3222,70 @@ mod tests {
         let err = resolve_and_emit(&graph, &repo, "escaper", &mut sink).expect_err("a malformed derivation_path must propagate as an error");
         assert!(matches!(err, UltramapError::Io { .. }), "expected UltramapError::Io, got {err:?}");
         assert!(sink.frames.is_empty(), "no frame may be offered when resolve_symbol itself fails");
+    }
+
+    // ---- F5a: emit_recall_frame / served_from_cache -----------------------
+
+    #[test]
+    fn resolve_and_emit_always_tags_served_from_cache_false() {
+        let (repo_fixture, as_of) = seed_repo("f5a-resolve-and-emit-false");
+        let repo = RepoAt::discover(repo_fixture.path()).expect("discover");
+        let a = ghost_anchor("f5a_default", &as_of);
+        let graph = build_test_graph(vec![a], Vec::new(), &as_of);
+        let mut sink = CountingSink::default();
+        resolve_and_emit(&graph, &repo, "f5a_default", &mut sink).expect("resolves");
+        assert!(!sink.frames[0].body.served_from_cache, "resolve_and_emit never consults the cache -- it must always tag false");
+    }
+
+    #[test]
+    fn emit_recall_frame_tags_served_from_cache_true_when_asked() {
+        let (repo_fixture, as_of) = seed_repo("f5a-true");
+        let repo = RepoAt::discover(repo_fixture.path()).expect("discover");
+        let a = ghost_anchor("f5a_true", &as_of);
+        let graph = build_test_graph(vec![a], Vec::new(), &as_of);
+        let result = resolve_symbol(&graph, &repo, "f5a_true").expect("resolves");
+        let mut sink = CountingSink::default();
+        super::emit_recall_frame(&graph, &repo, &result, true, &mut sink);
+        assert_eq!(sink.frames.len(), 1);
+        assert!(sink.frames[0].body.served_from_cache);
+    }
+
+    #[test]
+    fn emit_recall_frame_tags_served_from_cache_false_when_asked() {
+        let (repo_fixture, as_of) = seed_repo("f5a-false");
+        let repo = RepoAt::discover(repo_fixture.path()).expect("discover");
+        let a = ghost_anchor("f5a_false", &as_of);
+        let graph = build_test_graph(vec![a], Vec::new(), &as_of);
+        let result = resolve_symbol(&graph, &repo, "f5a_false").expect("resolves");
+        let mut sink = CountingSink::default();
+        super::emit_recall_frame(&graph, &repo, &result, false, &mut sink);
+        assert_eq!(sink.frames.len(), 1);
+        assert!(!sink.frames[0].body.served_from_cache);
+    }
+
+    #[test]
+    fn emit_recall_frame_offers_exactly_one_frame_per_call_regardless_of_the_tag() {
+        let (repo_fixture, as_of) = seed_repo("f5a-one-frame");
+        let repo = RepoAt::discover(repo_fixture.path()).expect("discover");
+        let a = ghost_anchor("f5a_one", &as_of);
+        let graph = build_test_graph(vec![a], Vec::new(), &as_of);
+        let result = resolve_symbol(&graph, &repo, "f5a_one").expect("resolves");
+        let mut sink = CountingSink::default();
+        super::emit_recall_frame(&graph, &repo, &result, true, &mut sink);
+        super::emit_recall_frame(&graph, &repo, &result, false, &mut sink);
+        assert_eq!(sink.frames.len(), 2, "one offer per emit_recall_frame call, in either tag direction");
+    }
+
+    #[test]
+    fn emit_recall_frame_is_scope_recall_regardless_of_the_served_from_cache_tag() {
+        let (repo_fixture, as_of) = seed_repo("f5a-scope-recall");
+        let repo = RepoAt::discover(repo_fixture.path()).expect("discover");
+        let a = ghost_anchor("f5a_scope", &as_of);
+        let graph = build_test_graph(vec![a], Vec::new(), &as_of);
+        let result = resolve_symbol(&graph, &repo, "f5a_scope").expect("resolves");
+        let mut sink = CountingSink::default();
+        super::emit_recall_frame(&graph, &repo, &result, true, &mut sink);
+        assert_eq!(sink.frames[0].scope, FrameScope::Recall);
     }
 
     // ---- incident_frame_edges / all_frame_edges (private helpers) --------
