@@ -28,3 +28,6 @@
 pub mod generation;
 /// The [`eligibility::Eligibility`] classifier over [`crate::resolve::Freshness`].
 pub mod eligibility;
+/// The [`budget::StalenessBudget`] policy + [`budget::decide`] serve/refresh
+/// oracle over [`generation::GenerationDistance`] (wave C1).
+pub mod budget;
