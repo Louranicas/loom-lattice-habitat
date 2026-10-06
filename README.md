@@ -1,5 +1,7 @@
 # LoomLattice Habitat
 
+Local Herdr integration: [Poteto Weave](</mnt/storage-10tb/hee4-evidence/prototypes/turso-tool-context/assimilation-20261005/README.md>) retrieves LoomLattice design context and links back here. HEEv4 retains receipt-chain discipline from LoomLattice while selecting herdr as its runtime floor; this reference does not install the LoomLattice runtime.
+
 **A terminal-native, agent-first work environment — where agentic work is a
 first-class, receipted primitive, not a scrollback you hope to reconstruct.**
 
