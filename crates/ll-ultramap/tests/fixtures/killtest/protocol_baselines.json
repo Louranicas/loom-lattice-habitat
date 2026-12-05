@@ -1,0 +1,40 @@
+{
+  "_provenance": "Manual baselines captured live 2026-07-11 (S1009375), pre-registered before any ll-ultramap code existed. Ground truth per loom-lattice/ULTRAMAP_KILL_TEST_PROTOCOL_20260711.md §1. Goodhart guard: this fixture mirrors the protocol file; it is never edited to make a test pass -- if a derived value disagrees with a field here, the test is expected to fail honestly.",
+  "kt1": {
+    "task": "Find everything that attests ll_memory::store::admit",
+    "manual_rounds": 5,
+    "manual_bytes": 85187,
+    "symbol": "admit",
+    "code_anchor_source_path": "crates/ll-memory/src/store.rs",
+    "receipt_gates": ["gate-ll-4", "gate-ll-6"],
+    "inferred_evidence_test_files": [
+      "crates/ll-daemon/tests/mvp_loop.rs",
+      "crates/ll-loom/tests/metabolize.rs",
+      "crates/ll-comms/tests/envelopes.rs",
+      "crates/ll-gate/tests/stride.rs"
+    ],
+    "p_live_residual_paths": [
+      "DESIGN_P2.md",
+      "DESIGN_P4.md",
+      "DESIGN_P7.md",
+      "docs/agent-guide.md"
+    ]
+  },
+  "kt2": {
+    "task": "What runbook governs the burn-in bring-up",
+    "manual_rounds": 2,
+    "manual_bytes": 19492,
+    "symbol": "burn-in-bring-up",
+    "runbook_doc_path": "docs/runbooks/burn-in-bring-up.md"
+  },
+  "kt3": {
+    "task": "Which just recipes deploy/stop the daemon, and their safety class",
+    "manual_rounds": 3,
+    "manual_bytes": 105000,
+    "symbol": "burnin-drill",
+    "justfile_path": "justfile",
+    "justfile_dump_fixture": "justfile-dump.json",
+    "false_lead_recipe": "ll-status",
+    "false_lead_reason": "round 1 grepped for the literal word 'daemon' in the justfile and hit only a comment above ll-status ('Requires a running lattice-daemon'); burnin-drill was found only via rounds 2-3 by following docs/runbooks/burn-in-bring-up.md -> scripts/burnin-drill.sh -> the recipe that wraps it"
+  }
+}

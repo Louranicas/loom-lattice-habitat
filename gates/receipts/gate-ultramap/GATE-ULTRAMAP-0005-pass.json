@@ -1,0 +1,60 @@
+{
+  "schema": "fable.receipt.v1",
+  "id": "GATE-ULTRAMAP-0005",
+  "ts": "2026-07-11T19:58:08Z",
+  "actor": "gates/gate-ultramap.sh (ULTRAMAP P0 stub)",
+  "action": "GATE-ULTRAMAP:audit-assert",
+  "permission_class": "read",
+  "verdict": "pass",
+  "gate": "GATE-ULTRAMAP",
+  "phase": "P0",
+  "evidence": [
+    {
+      "kind": "validation_cmd",
+      "value": "lattice ultramap audit --json"
+    },
+    {
+      "kind": "gate_path",
+      "value": "snapshot (U-07 hybrid; state/ultramap/)"
+    },
+    {
+      "kind": "assert_1_zero_dangling",
+      "value": "evaluated"
+    },
+    {
+      "kind": "assert_2_reciprocity",
+      "value": "evaluated"
+    },
+    {
+      "kind": "assert_6_churn_break",
+      "value": "evaluated"
+    },
+    {
+      "kind": "assert_3_drift_sla",
+      "value": "not_evaluated (no drift model at P0 — lands P2)"
+    },
+    {
+      "kind": "assert_4_cache_coherence",
+      "value": "not_evaluated (no cache at P0 — lands P1)"
+    },
+    {
+      "kind": "assert_5_no_ml_actuation",
+      "value": "not_evaluated (no ML at P0 — lands P3)"
+    },
+    {
+      "kind": "audit_summary",
+      "value": "{\"is_green\":true,\"reciprocal\":true,\"edges_checked\":11976,\"dangling_total\":0,\"tombstones_total\":0,\"green_churn\":0,\"red_break\":0,\"anchors_total\":25991,\"as_of\":\"40ebb9721498356697be859f01a762e48d8a8ca2\",\"since\":\"68a964beff3b9f000f5235fafbc465d806edde67\"}"
+    },
+    {
+      "kind": "head",
+      "value": "40ebb9721498356697be859f01a762e48d8a8ca2"
+    },
+    {
+      "kind": "detail",
+      "value": "asserts 1,2,6 hold (reciprocal=true edges=11976 dangling=0 explained=0 churn=0 break=0)"
+    }
+  ],
+  "links": [],
+  "hash_prev": "03ec4ef5bc58db1cf63c4457525e62940366e168feaec14c521ea34acb1e1ff5",
+  "hash_self": "5929a33ba392b8e384cf96dd3693f18ce1f3ccc8bfca87379e6de1d1382a5e66"
+}

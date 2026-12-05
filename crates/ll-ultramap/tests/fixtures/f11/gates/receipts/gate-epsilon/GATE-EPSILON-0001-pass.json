@@ -1,0 +1,14 @@
+{
+  "schema": "lattice.receipt.v1",
+  "id": "F11-EPSILON-0001",
+  "ts": "2026-07-11T00:20:00Z",
+  "actor": "f11-fixture-author",
+  "action": "test.gate-epsilon.first",
+  "permission_class": "read",
+  "verdict": "pass",
+  "evidence": [
+    { "kind": "note", "value": "gate-epsilon fixture: a genuine chain fork -- two receipts sealed against the SAME hash_prev, neither ever recorded as the other's successor (the real gate-ll-9/gate-ll-seal shape, Main-Loop Conduct Ruling 2026-07-11)" }
+  ],
+  "hash_prev": "5555555555555555555555555555555555555555555555555555555555555555",
+  "hash_self": "6666666666666666666666666666666666666666666666666666666666666666"
+}

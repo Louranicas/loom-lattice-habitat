@@ -8,7 +8,7 @@
   "verdict": "pass",
   "gate": "GATE-LL-SEAL",
   "phase": "P8",
-  "hash_method": "sha256(hex) of json.dumps(this object minus hash_self, indent=2, insertion-order, ensure_ascii=False, no trailing newline); hash_prev = predecessor hash_self (GATE-LL-8). Same documented, mechanically-reproducible method as every P0-P7 gate receipt; lineage preserved (Path C, S1009370).",
+  "hash_method": "sha256(hex) of json.dumps(this object minus hash_self, indent=2, insertion-order, ensure_ascii=False, no trailing newline); hash_prev = predecessor hash_self (GATE-LL-SEAL-0001 — re-cut from forked sibling of GATE-LL-8 to tip successor under HL-R5, S1009376). Same documented, mechanically-reproducible method as every P0-P7 gate receipt; lineage preserved (Path C, S1009370).",
   "evidence": [
     {
       "kind": "fresh_clone",
@@ -34,13 +34,21 @@
   "links": [
     {
       "kind": "predecessor",
-      "value": "gates/receipts/gate-ll-8/GATE-LL-8-0001-pass.json"
+      "value": "gates/receipts/gate-ll-seal/GATE-LL-SEAL-0001-pass.json"
     },
     {
       "kind": "ledger",
       "value": "state/loomlattice/campaign-ledger.md"
+    },
+    {
+      "kind": "supersedes",
+      "value": "GATE-LL-SEAL-0001 (provenance-class only: this receipt is the promised post-push true-clone re-cut — fresh_clone true-equivalent vs 0001's fresh_clone=false; 0001 remains the valid spine member this receipt chains from)"
+    },
+    {
+      "kind": "recut_under",
+      "value": "HL-R5 adjudication (grill R2 r4/r30), Session A S1009376, Luke @ 0.A sign-off 2026-07-13; re-filed from forked sibling to chain-tip successor; the forked original is preserved byte-for-byte at superseded/ in this gate directory. Adjudication record: state/ultramap/ADJUDICATION-receipt-chain-fork-PROPOSAL.md (workspace)."
     }
   ],
-  "hash_prev": "3db010319f24a6c6746c9078c027d5e7ac5e7df065efdd93c40be235289e5919",
-  "hash_self": "797a31285cd9e98e2be0fd1e9c820aeb56173ebe5865d497d0e3e8a9e87274b7"
+  "hash_prev": "98a5d8974e4de5bec2fef3fe47f29c2bc6ebafe8f8555f9360cb934097fe0620",
+  "hash_self": "506c42186fb334cf4ad1a6b03076f1e76725cee3c769069841149e5cb2d99db8"
 }

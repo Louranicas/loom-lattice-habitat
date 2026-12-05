@@ -1,0 +1,12 @@
+{
+  "recipes": {
+    "solo-quality-gate": {
+      "name": "solo-quality-gate",
+      "doc": "quality gate check",
+      "private": false,
+      "parameters": [],
+      "dependencies": [],
+      "body": [["@ls -1 ."]]
+    }
+  }
+}

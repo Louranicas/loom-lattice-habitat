@@ -72,6 +72,12 @@ ll-daemon = { path = "../ll-daemon" }
 # `ll_loom::LoomEnvelope` values) continues to use this same dependency,
 # now as a production one rather than dev-only.
 ll-loom = { path = "../ll-loom" }
+# ULTRAMAP/P0 (`DESIGN_ULTRAMAP_P0.md` §18, fiber F14): `cmd::ultramap`
+# composes `ll-ultramap`'s Versioned federation lens directly over the
+# repository discovered at the current working directory -- the same
+# local-file pattern `cmd::{just,runbook,fabric,model,memory,graph}` already
+# established, never the daemon socket.
+ll-ultramap = { path = "../ll-ultramap" }
 
 [[bin]]
 name = "lattice"

@@ -8,7 +8,7 @@
   "verdict": "pass",
   "gate": "GATE-LL-9",
   "phase": "P8",
-  "hash_method": "sha256(hex) of json.dumps(this object minus hash_self, indent=2, insertion-order, ensure_ascii=False, no trailing newline); hash_prev = predecessor hash_self (GATE-LL-7)",
+  "hash_method": "sha256(hex) of json.dumps(this object minus hash_self, indent=2, insertion-order, ensure_ascii=False, no trailing newline); hash_prev = predecessor hash_self (GATE-LL-SEAL-0002 — re-cut from forked sibling of GATE-LL-7 to tip successor under HL-R5, S1009376)",
   "evidence": [
     {
       "kind": "critical_high_count",
@@ -66,9 +66,17 @@
     },
     {
       "kind": "predecessor",
-      "value": "gates/receipts/gate-ll-7/GATE-LL-7-0001-pass.json"
+      "value": "gates/receipts/gate-ll-seal/GATE-LL-SEAL-0002-pass.json"
+    },
+    {
+      "kind": "supersedes",
+      "value": "GATE-LL-9-0001 (authority: this receipt binds reviewed_tree_sha256 3fc3179f038f415e109ddd93e0994d20b5395e27d40e09ce4bf5df090e757fd7, which 0001 lacks — per gate-ll-9/STATUS.md 0001 cannot authorize that tree; 0001 remains the valid spine member GATE-LL-8 chains from)"
+    },
+    {
+      "kind": "recut_under",
+      "value": "HL-R5 adjudication (grill R2 r4/r30), Session A S1009376, Luke @ 0.A sign-off 2026-07-13; re-filed from forked sibling to chain-tip successor; the forked original is preserved byte-for-byte at superseded/ in this gate directory. Adjudication record: state/ultramap/ADJUDICATION-receipt-chain-fork-PROPOSAL.md (workspace)."
     }
   ],
-  "hash_prev": "c42a598b46ce54cfeb1eec22aa8b18de5a774f7dbc70cd4411b928fc2a6e289c",
-  "hash_self": "536fae4f9c63b0036afbf79eb9a5119003a587312d07856cd76c944bc77d69a3"
+  "hash_prev": "506c42186fb334cf4ad1a6b03076f1e76725cee3c769069841149e5cb2d99db8",
+  "hash_self": "8ede88f5ae6fe986b18fc69fb02934f3b9d47ef9711bb2ef2c2e395d0d45e590"
 }

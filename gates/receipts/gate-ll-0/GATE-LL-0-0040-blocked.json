@@ -1,0 +1,36 @@
+{
+  "schema": "fable.receipt.v1",
+  "id": "GATE-LL-0-0040",
+  "ts": "2026-07-11T05:51:39Z",
+  "actor": "gates/gate-ll-0.sh (F1 census fiber, T0.0)",
+  "action": "GATE-LL-0:census-assert",
+  "permission_class": "read",
+  "verdict": "blocked",
+  "gate": "GATE-LL-0",
+  "phase": "P0",
+  "evidence": [
+    {
+      "kind": "validation_cmd",
+      "value": "cargo metadata --format-version 1 --no-deps | jq -r .packages[].name | sort | diff - gates/members.txt"
+    },
+    {
+      "kind": "expected_member_count",
+      "value": "unknown"
+    },
+    {
+      "kind": "actual_member_count",
+      "value": "unknown"
+    },
+    {
+      "kind": "detail",
+      "value": "cargo metadata failed (rc=1) (rust-toolchain.toml pins a named 1.95.0 toolchain missing its cargo component locally — retry with RUSTUP_TOOLCHAIN=stable, which resolves to byte-identical rustc 1.95.0 per that file's own note) — stderr: error: the 'cargo' binary, normally provided by the 'cargo' component, is not applicable to the '1.95.0-x86_64-unknown-linux-gnu' toolchain"
+    },
+    {
+      "kind": "diff",
+      "value": ""
+    }
+  ],
+  "links": [],
+  "hash_prev": "2e71b91a3e51454bc52e59b7b4f3faa52a0b0a107afc6ecf4183044e831a41aa",
+  "hash_self": "0b3f8a44171a68682d8768066c80f1082489259d8c857b7b711dbad5dd421140"
+}

@@ -1,0 +1,14 @@
+{
+  "schema": "lattice.receipt.v1",
+  "id": "F11-ALPHA-0001",
+  "ts": "2026-07-11T00:00:00Z",
+  "actor": "f11-fixture-author",
+  "action": "test.gate-alpha",
+  "permission_class": "read",
+  "verdict": "pass",
+  "evidence": [
+    { "kind": "note", "value": "gate-alpha fixture: no seals_module evidence" }
+  ],
+  "hash_prev": "0000000000000000000000000000000000000000000000000000000000000000",
+  "hash_self": "1111111111111111111111111111111111111111111111111111111111111111"
+}

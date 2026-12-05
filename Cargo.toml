@@ -2,13 +2,17 @@
 # LoomLattice Habitat — workspace root · LL-GENESIS-20260705
 # ═══════════════════════════════════════════════════════════════════════════
 # Member census SSOT: loom-lattice/gates/member-manifest.toml (18 canonical
-# members: 13 lib + 3 ops + 2 wasm). GATE-LL-0 asserts the cargo-metadata
-# package set == that manifest byte-exact. TBC rows (ll-stack, extra glass-*
-# packages, spike plugin) are NOT scaffolded — see DESIGN_P0.md §2.
+# members: 13 lib + 3 ops + 2 wasm, plus the additive post-genesis rows
+# ll-observe and ll-ultramap). GATE-LL-0 asserts the cargo-metadata package
+# set == gates/members.txt (the manifest's derived flat form, 20 names)
+# byte-exact. TBC rows (ll-stack, extra glass-* packages, spike plugin) are
+# NOT scaffolded — see DESIGN_P0.md §2.
 #
 # Lint wall (LL-GENESIS BUILD LAW): unsafe forbidden, clippy::all -D, selected
 # pedantic set -D, unwrap/expect denied outside tests (clippy.toml allows them
-# in #[cfg(test)]). Every member opts in via `[lints] workspace = true`.
+# in #[cfg(test)]). Every member opts in via `[lints] workspace = true`
+# (ll-ultramap alone mirrors that table verbatim in-crate instead, to carry
+# one scoped allow — see its own Cargo.toml header for the disclosure).
 
 [workspace]
 resolver = "2"
@@ -35,6 +39,10 @@ members = [
     # ── 2 WASM plugin packages (zellij-tile 0.43.1 pinned at P1; wasm32-wasip1)
     "crates/glass-spine",
     "crates/lattice-navigator",
+    # ── ULTRAMAP derived federation lens (P0 spike; ULTRAMAP-20260711 —
+    # additive to the original 18-canonical set; census row in
+    # gates/member-manifest.toml, contract in DESIGN_ULTRAMAP_P0.md)
+    "crates/ll-ultramap",
 ]
 # spike/ is a THROWAWAY out-of-workspace scratch tree (T0.7/F8, GATE-LL-SPIKE);
 # it carries its own [workspace] manifest which already detaches it — this line

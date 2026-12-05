@@ -1,0 +1,69 @@
+{
+  "source": "/nonexistent/example/justfile",
+  "recipes": {
+    "demo-arm-check": {
+      "name": "demo-arm-check",
+      "doc": "Verify a dev deploy arm grant.",
+      "private": false,
+      "parameters": [],
+      "dependencies": [],
+      "body": [["@atuin kv get factory.authorize.demo"]]
+    },
+    "wfe2-runs-gate": {
+      "name": "wfe2-runs-gate",
+      "doc": "front door with loom-triad-gate",
+      "private": false,
+      "parameters": [],
+      "dependencies": [],
+      "body": [["@ls -1 ."]]
+    },
+    "factory-emit-stage": {
+      "name": "factory-emit-stage",
+      "doc": "Emit a campaign-scoped factory stage event.",
+      "private": false,
+      "parameters": [],
+      "dependencies": [],
+      "body": [["@ls -1 ."]]
+    },
+    "factory-deploy-dev": {
+      "name": "factory-deploy-dev",
+      "doc": "Arena-only armed dev deploy proof.",
+      "private": false,
+      "parameters": [],
+      "dependencies": [],
+      "body": [["@bin/factory-deploy-dev"]]
+    },
+    "factory-rollback-drill": {
+      "name": "factory-rollback-drill",
+      "doc": "Dry-run rollback drill verifier.",
+      "private": false,
+      "parameters": [],
+      "dependencies": [],
+      "body": [["@bin/factory-rollback-drill --json"]]
+    },
+    "mystery-op": {
+      "name": "mystery-op",
+      "doc": "Does something mysterious.",
+      "private": false,
+      "parameters": [],
+      "dependencies": [],
+      "body": [["@bin/mystery-tool"]]
+    },
+    "private-helper": {
+      "name": "private-helper",
+      "doc": "Internal helper.",
+      "private": true,
+      "parameters": [],
+      "dependencies": [],
+      "body": [["@ls -1 ."]]
+    },
+    "params-and-deps-demo": {
+      "name": "params-and-deps-demo",
+      "doc": "Demonstrates parameters and dependencies without mutating state.",
+      "private": false,
+      "parameters": [{"name": "target", "default": "default-target"}],
+      "dependencies": [{"recipe": "wfe2-runs-gate", "arguments": []}],
+      "body": [["@ls -1 ."]]
+    }
+  }
+}

@@ -51,3 +51,11 @@ mechanical layer above stands on its own, is fully reproducible (workspace
 `state/loomlattice/g6/` artifacts + the commands in §Method), and is the audit of record
 until a cross-family seat renders — re-dispatch at will; append the ruling verbatim below
 when it lands.
+
+## Corpus growth note (2026-07-13)
+
+The LL corpus measured above (320 `*.rs` files) is the 2026-07-10 tree. The additive
+ULTRAMAP campaign (`crates/ll-ultramap` + the `lattice ultramap` CLI module, ~45k lines
+of Rust) landed after this audit ran and is not covered by the metrics above; the
+mechanical conclusion should not be cited for that code until §Method is re-run over the
+grown corpus.

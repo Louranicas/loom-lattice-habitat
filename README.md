@@ -20,8 +20,8 @@ permission-classed and every mutating action minting a hash-chain receipt.
 > **Maturity: MVP hermetic gate chain SEALED.** All build phases P0–P8 are
 > implemented and individually gated; the full gate chain
 > (`GATE-LL-0 … GATE-LL-9 → GATE-LL-SEAL`) is minted and independently
-> re-verifiable from the receipts in `gates/receipts/`. **19 workspace
-> packages · 8,101 tests / 0 failures · ~156k lines of Rust ·
+> re-verifiable from the receipts in `gates/receipts/`. **20 workspace
+> packages · 10,313 tests / 0 failures · ~201k lines of Rust ·
 > `#![forbid(unsafe_code)]` everywhere · zero clippy warnings at pedantic.**
 > Toolchain pinned (Rust 1.95.0, edition 2021). MIT licensed.
 
@@ -185,13 +185,23 @@ whole-tree integration assertion.
 **Evolution & session restore** (`ll-evolution`) — the P8 layer: evolution
 plumbing and session-restore, plus the final seal assembler.
 
+**The ULTRAMAP lens** (`ll-ultramap`, CLI noun `lattice ultramap`) — an
+additive, derived federation lens over the habitat's own surfaces: typed
+anchors and edges in a `FederatedGraph`, `Versioned` surface extractors
+(code / just / runbook / receipt / census), symbol `resolve` with an honest
+per-source `Freshness` stamp (a stale surface is disclosed, never guessed
+fresh), and a typed-multigraph `audit` (bidirectional reciprocity, dangling
+edges, derived tombstones) minting its own additive receipt chain segment
+(`GATE-ULTRAMAP` — post-MVP armed-only, never part of the MVP hermetic set).
+Local-file by construction: the noun never touches the daemon socket.
+
 ## Capacity at a glance
 
 | Dimension | Measure |
 | --- | --- |
-| Workspace packages | **19** (14 library crates · 3 ops crates · 2 WASM plugins) |
-| Tests | **8,101 passed / 0 failed** (workspace, host target) |
-| Rust source | ~156,000 lines |
+| Workspace packages | **20** (15 library crates · 3 ops crates · 2 WASM plugins) |
+| Tests | **10,313 passed / 0 failed** (10,283 host + 30 doctests, `cargo test --workspace`) |
+| Rust source | ~201,000 lines |
 | Unsafe code | **zero** — `#![forbid(unsafe_code)]` in every crate |
 | Lint wall | `clippy::all` + selected pedantic set, `-D warnings`; `unwrap`/`expect` denied outside tests |
 | Gate chain | 10 hermetic gates + seal (`GATE-LL-0…9 → GATE-LL-SEAL`), receipts independently re-verifiable |
@@ -277,7 +287,8 @@ crates/
 ├── ll-runbook         # runbook FSM + deterministic gate checks
 ├── ll-fabric          # pattern/pin inventory (bounded, fd-relative reads)
 ├── glass-spine        # WASM plugin: the 4-line Universal Spine
-└── lattice-navigator  # WASM plugin: the Sidebar rail
+├── lattice-navigator  # WASM plugin: the Sidebar rail
+└── ll-ultramap        # ULTRAMAP derived federation lens: anchors/edges, extractors, resolve + audit
 ```
 
 Boundary laws are compile-enforced: `ll-core` does no I/O; the navigator
@@ -292,8 +303,10 @@ zero tolerance at every stage, and sealed by a **hermetic gate chain**: each
 `GATE-LL-*` run mints a `fable.receipt.v1` receipt hash-chained to its
 predecessor, and `scripts/fable_chain.py` re-verifies the whole chain
 byte-exactly from disk. The chain, the per-gate status files, and the as-built
-design records (`DESIGN_P0.md` … `DESIGN_P8.md`) live in-repo, so the build's
-history is auditable without trusting anyone's summary of it.
+design records (`DESIGN_P0.md` … `DESIGN_P8.md`, plus `DESIGN_ULTRAMAP_P0.md`
+for the additive ULTRAMAP lens, which mints its own `GATE-ULTRAMAP` receipt
+segment outside the MVP hermetic set) live in-repo, so the build's history is
+auditable without trusting anyone's summary of it.
 
 Independent adversarial review is part of the ritual, not an afterthought:
 every phase was judged by a reviewer from a *different model family* than the

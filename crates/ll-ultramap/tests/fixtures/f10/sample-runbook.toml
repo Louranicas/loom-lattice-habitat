@@ -1,0 +1,34 @@
+id = "sample-runbook"
+mutating = false
+
+[authority]
+who = "operator"
+role = "ops"
+
+[boundary]
+scope = "ll-ultramap F10 fixture scope"
+
+[[preconditions]]
+id = "p1"
+description = "fixture precondition"
+checked_by_step = "step-1"
+
+[[steps]]
+id = "step-1"
+description = "fixture step"
+idempotent = true
+
+[[verification]]
+step_id = "step-1"
+description = "fixture verification"
+evidence = "fixture evidence"
+
+[receipt]
+action = "runbook.sample-runbook.run"
+
+[rollback]
+description = "fixture rollback"
+
+[abort]
+description = "fixture abort"
+safe_stop = true

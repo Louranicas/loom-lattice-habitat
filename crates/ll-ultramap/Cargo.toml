@@ -1,0 +1,78 @@
+[package]
+name = "ll-ultramap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "LoomLattice Habitat: ll-ultramap (build phase P0 — derived federation lens, Versioned surfaces)"
+publish = false
+
+[dependencies]
+# ll-ultramap boundary (DESIGN_ULTRAMAP_P0.md §19/§21, F0 scaffold lease):
+# every dependency below is pinned to the exact version already resolved in
+# the workspace `Cargo.lock` (ll-core/ll-just/ll-runbook/toml = path/external
+# deps already resolved elsewhere in this workspace; serde/serde_json/
+# thiserror/rustix/syn = already-locked external versions), EXCEPT blake3,
+# which is net-new to the workspace (clean-room, open crate — §3b) and
+# resolves to whatever cargo picks at F0 scaffold time. No `ll-memory`
+# dependency: `fdio.rs` is a net-new pattern-copy of its read side, never an
+# import — the frozen crate is never touched. No `tempfile` dep — later
+# fibers' tests use `std::env::temp_dir` scratch dirs (the `ll_memory::fdio`
+# test posture).
+#
+# `cargo_metadata` REMOVED (code.rs H1 hardening pass, 2026-07): it shelled
+# `cargo metadata` to discover workspace members, which honours the `$CARGO`
+# environment variable to locate the binary it spawns — a documented
+# never-actuates verb (`lattice ultramap audit/resolve`) must never execute
+# attacker-controlled code via an env var, and the invocation itself ran
+# unfrozen (free to mutate `Cargo.lock`/reach the network). Replaced with
+# direct, in-process `toml` parsing of the workspace root `Cargo.toml`
+# (`extract/code.rs::discover_member_roots`) — zero process execution, zero
+# writes, zero network reachability from this crate's member-discovery path.
+ll-core    = { path = "../ll-core" }       # ReceiptChain (receipt.rs, fiber F12)
+ll-just    = { path = "../ll-just" }       # classifier (just.rs, fiber F10)
+ll-runbook = { path = "../ll-runbook" }    # FSM (runbook.rs, fiber F11)
+serde      = { version = "1.0.228", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0.150", default-features = false, features = ["std"] }
+thiserror  = { version = "2.0.18", default-features = false }
+rustix     = { version = "0.38", features = ["fs"] }            # fdio (locked 0.38.44)
+syn        = { version = "2.0.118", features = ["full", "visit", "extra-traits", "parsing"] }  # already in lock
+toml       = "0.8.23"        # already resolved in the workspace lock (ll-just et al.); workspace-manifest member discovery, H1 fix
+blake3     = "1.5"          # NET-NEW to the workspace (G6-safe open crate, §3b); pin what cargo resolves
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+# Mirrors the workspace `[workspace.lints.clippy]` table verbatim (Cargo does
+# not allow `workspace = true` to be combined with a package-local override in
+# the same `[lints]` table), plus ONE additive, narrowly-scoped allow:
+# `unneeded_struct_pattern`. `tests/kill_test.rs` is the P0 pre-registered,
+# md5-frozen kill-test oracle (`DESIGN_ULTRAMAP_P0.md` §17) — editing it is a
+# tranche-failing act, per the campaign's own Goodhart guard, regardless of
+# how trivial the edit — and line 1251's
+# `matches!(freshness, Freshness::InFlight { .. })` (valid, semantically
+# inert struct-pattern syntax over a bare unit variant) trips this specific
+# style lint under the pinned rustc/clippy 1.95.0 toolchain. There is no
+# in-`src/**` or per-line mechanism to silence a lint inside a *different*
+# compilation unit (an integration test is its own crate root) — a
+# `Cargo.toml` `[lints]` entry is the only scoped lever Cargo exposes, so this
+# is deliberately a single-lint, single-crate `"allow"`, not a broader
+# `clippy::all`/pedantic relaxation. It changes no assertion, no runtime
+# behavior, and no test outcome — every other lint below stays byte-identical
+# to the workspace table.
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+semicolon_if_nothing_returned = "deny"
+uninlined_format_args = "deny"
+explicit_iter_loop = "deny"
+redundant_closure_for_method_calls = "deny"
+needless_pass_by_value = "deny"
+items_after_statements = "deny"
+missing_errors_doc = "deny"
+missing_panics_doc = "deny"
+match_wildcard_for_single_variants = "deny"
+unneeded_struct_pattern = "allow"

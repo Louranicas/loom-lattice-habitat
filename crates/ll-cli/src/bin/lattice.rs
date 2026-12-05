@@ -228,6 +228,13 @@ enum TopCommand {
         #[command(subcommand)]
         action: cmd::watch::WatchAction,
     },
+    /// Derived federation lens resolution (`DESIGN_ULTRAMAP_P0.md` §18 —
+    /// see `ll_cli::cmd::ultramap`). Local-file, never the daemon socket.
+    Ultramap {
+        /// The `ultramap` verb to run.
+        #[command(subcommand)]
+        action: cmd::ultramap::UltramapAction,
+    },
 }
 
 /// `lattice bay <action>`.
@@ -289,6 +296,7 @@ fn main() -> ExitCode {
         TopCommand::Metabolize { re_audit, dry_run } => cmd::metabolize::run(json, re_audit, dry_run),
         TopCommand::Snapshot { action } => cmd::snapshot::run(json, &action),
         TopCommand::Watch { action } => cmd::watch::run(json, &action),
+        TopCommand::Ultramap { action } => cmd::ultramap::run(json, &action),
     }
 }
 
