@@ -1,3 +1,4 @@
 target/
 *.bak
 bench-results/
+docs/graph/.habitat-graph-state.json

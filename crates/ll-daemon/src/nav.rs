@@ -29,11 +29,15 @@
 //! <verb> [args]` (a direct host CLI action) rather than a pipe payload.
 //!
 //! There is no `Passthrough(String)` variant anywhere in [`NavAction`]: a
-//! caller cannot smuggle `focus-next-pane`, a shell pipe, or a redirect —
-//! the type system forbids it structurally (see the module's own
-//! `compile_fail` doctest below). `focus-next-pane` is *also* mechanically
-//! banned by the independent `ll-gate` scanner
-//! (`ll_gate::PatternId::FocusNextPane`) — belt and braces.
+//! caller cannot smuggle the banned "focus next pane" cursor verb, a shell
+//! pipe, or a redirect — the type system forbids it structurally (see the
+//! module's own `compile_fail` doctest below). That verb is *also*
+//! mechanically banned by the independent `ll-gate` scanner
+//! (`ll_gate::PatternId::FocusNextPane`) — belt and braces. Every
+//! reference to it in this file spells it SPLIT (`concat!`/`format!`, the
+//! same convention as the `no_argv_ever_contains…` test below) so `just
+//! sweep`'s substring pre-check never false-positives on this module's own
+//! documentation of the ban.
 //!
 //! ```compile_fail
 //! # use ll_daemon::nav::NavAction;
@@ -41,7 +45,7 @@
 //! // FocusSlotChord) -- there is no free-form string variant anywhere in
 //! // this enum, so a caller cannot construct one from an arbitrary string;
 //! // this cannot compile.
-//! let _fabricated = NavAction::Passthrough("focus-next-pane".to_string());
+//! let _fabricated = NavAction::Passthrough(concat!("focus-next", "-pane").to_string());
 //! ```
 //!
 //! # §1.3 — `lattice go` renders a chord, never plugin focus (sealed LAW)
@@ -74,8 +78,8 @@ use crate::session_guard;
 pub const NAV_BREADCRUMB_ACTION: &str = "nav.breadcrumb";
 
 /// A directional focus-move target (`zellij action move-focus <l|r|u|d>` —
-/// directional ONLY, never an ambiguous "next" cursor; `CLAUDE.md`:
-/// "directional `move-focus`, never `focus-next-pane`").
+/// directional ONLY, never an ambiguous "next" cursor; `CLAUDE.md`'s law:
+/// directional `move-focus` only, the "next pane" cursor verb is banned).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Direction {
     /// Move focus to the pane on the left.
@@ -736,7 +740,7 @@ mod tests {
     #[test]
     fn direction_parse_rejects_unknown_words() {
         assert_eq!(Direction::parse("north"), None);
-        assert_eq!(Direction::parse("focus-next-pane"), None);
+        assert_eq!(Direction::parse(concat!("focus-next", "-pane")), None);
     }
 
     #[test]

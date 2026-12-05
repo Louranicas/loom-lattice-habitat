@@ -21,7 +21,7 @@ permission-classed and every mutating action minting a hash-chain receipt.
 > implemented and individually gated; the full gate chain
 > (`GATE-LL-0 … GATE-LL-9 → GATE-LL-SEAL`) is minted and independently
 > re-verifiable from the receipts in `gates/receipts/`. **19 workspace
-> packages · 8,101 tests / 0 failures · ~156k lines of Rust ·
+> packages · 8,105 enumerated tests / 0 final failures · ~156k lines of Rust ·
 > `#![forbid(unsafe_code)]` everywhere · zero clippy warnings at pedantic.**
 > Toolchain pinned (Rust 1.95.0, edition 2021). MIT licensed.
 
@@ -190,7 +190,7 @@ plumbing and session-restore, plus the final seal assembler.
 | Dimension | Measure |
 | --- | --- |
 | Workspace packages | **19** (14 library crates · 3 ops crates · 2 WASM plugins) |
-| Tests | **8,101 passed / 0 failed** (workspace, host target) |
+| Tests | **8,105 enumerated / 0 final failures** (8,085 host/all-target entries, including ignored cases, + 20 doctests) |
 | Rust source | ~156,000 lines |
 | Unsafe code | **zero** — `#![forbid(unsafe_code)]` in every crate |
 | Lint wall | `clippy::all` + selected pedantic set, `-D warnings`; `unwrap`/`expect` denied outside tests |
@@ -293,7 +293,10 @@ zero tolerance at every stage, and sealed by a **hermetic gate chain**: each
 predecessor, and `scripts/fable_chain.py` re-verifies the whole chain
 byte-exactly from disk. The chain, the per-gate status files, and the as-built
 design records (`DESIGN_P0.md` … `DESIGN_P8.md`) live in-repo, so the build's
-history is auditable without trusting anyone's summary of it.
+history is auditable without trusting anyone's summary of it. A
+machine-extracted symbol graph of the workspace's Rust source lives in
+[`docs/graph/`](docs/graph/README.md), with its coverage scope and known
+extractor limits documented alongside the generated artifacts.
 
 Independent adversarial review is part of the ritual, not an afterthought:
 every phase was judged by a reviewer from a *different model family* than the
